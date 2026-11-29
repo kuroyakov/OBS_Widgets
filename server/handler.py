@@ -139,6 +139,7 @@ from .voicevox import (
 )
 from .youtube_chat import YOUTUBE_MANAGER, validate_youtube_handle
 from .event_log import log_event
+from .feed_log import is_off_stream_comments_enabled as feed_log_off_stream_comments_enabled
 from .feed_log import record_events as feed_log_record_events
 from .feed_log import session_open as feed_log_session_open
 from .extensions import (
@@ -1597,11 +1598,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json(_load_avatar_layouts())
             return
 
-        # 5-A2. feed ログのセッション状態取得 (Issue #179)。
+        # 5-A2. feed ログのセッション状態取得 (Issue #179 / Issue #83)。
         #       配信中に CommentViewer がリロードされても、クライアントが
         #       記録状態を復元できるようサーバー側の状態を返す。
         if parsed.path == "/api/feed-log/status":
-            self.send_json({"session_open": feed_log_session_open()})
+            self.send_json({
+                "session_open": feed_log_session_open(),
+                "record_off_stream_comments": feed_log_off_stream_comments_enabled(),
+            })
             return
 
         # 5-B. クライアント死活監視ハートビートエンドポイント

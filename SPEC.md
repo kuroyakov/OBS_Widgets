@@ -28,6 +28,10 @@
   ことで行い、サーバーはファイルの変更を自動検出して反映します。
 - ログ: サーバーイベントは `logs/event-YYYYMMDD.jsonl`（14 日保持）、
   コメント・アラート履歴は `logs/feed-YYYYMMDD.jsonl` に記録します。どちらも git 管理外です。
+  履歴ログは既定で配信中のみ記録しますが、`twitch_config.json` の
+  `feed_log.record_off_stream_comments` を `true` にした場合のみ、配信外のコメントを
+  `"off_stream": true` 付きで記録します（この設定は設定ファイルの直接編集のみで切り替え、
+  `POST /api/twitch/save-config` からは変更できません）。
 
 ## 3. 主要 API 契約（本体）
 
@@ -49,7 +53,7 @@
 | `POST /api/translate` | サーバーサイド翻訳（Google Translate GTX + MyMemory フォールバック） |
 | `POST /api/youtube/reconnect` / `POST /api/youtube/test` | YouTube 接続先の保存・再検出 / テスト注入 |
 | `POST /api/voicevox/tts` (`/api/voicevox/synthesis`) | VOICEVOX WAV 音声合成 |
-| `GET /api/feed-log/status` / `POST /api/feed-log` | コメント・アラート履歴ログのセッション状態取得・追記 |
+| `GET /api/feed-log/status` / `POST /api/feed-log` | コメント・アラート履歴ログのセッション状態・配信外コメント記録設定取得 / 追記 |
 | `GET/POST /api/voice-command/config` / `obs-resources` / `history` / `utterance` / `test` | 音声コマンド設定・OBS リソース取得・発話判定/テスト実行（認証必須） |
 | `GET /api/away-state` / `POST /api/away-state` | 離席状態の現在値取得 / 状態更新（POST は localhost または API トークン必須） |
 | `GET /api/tts/status` / `POST /api/tts/state` | TTS 読み上げ状態の集約取得 / クライアント状態更新（POST は localhost または API トークン必須） |

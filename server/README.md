@@ -21,6 +21,7 @@ server/
 ├── pngtuber_audio.py # PNGTuber 用 OBS 音声レベル計測・設定/画像パス解決 (pngtuber_config.json 駆動)
 ├── extensions.py     # 拡張ディレクトリ機構 (静的マウント・任意モジュールの読み込み)
 ├── test_extensions.py # extensions.py の単体テスト
+├── test_feed_log.py  # feed_log.py および /api/feed-log* の単体・統合テスト
 ├── test_pngtuber_settings.py # PNGTuber 設定保存・画像アップロード API のテスト
 ├── test_pngtuber_mic_assignment_hook.py # PNGTuber マイク割当拡張フックのテスト
 └── handler.py        # UnifiedWidgetHandler (静的ファイル配信・403保護・GET/POST API ルーティング)
@@ -43,6 +44,7 @@ server/
 * **[tts_state.py](tts_state.py)**: クライアント ID 単位で TTS 読み上げ状態（`speaking` / `queue_len` / `seq` / `updated_at`）をインメモリ管理し、TTL（既定 25 秒）自動失効と複数クライアント集約結果を返すモジュール（`GET /api/tts/status`・`POST /api/tts/state`）。
 * **[voicevox.py](voicevox.py)**: VOICEVOX Engine (`127.0.0.1:50021`) の話者一覧取得・WAV 音声合成。
 * **[youtube_chat.py](youtube_chat.py)**: InnerTube 方式による YouTube Live チャット・スパチャ・メンバーシップ監視およびテスト注入 (`inject_test_innertube_event`)。非公式 API のため仕様変更で動作しなくなる場合があります。
+* **[feed_log.py](feed_log.py)**: コメント・アラート履歴ログ（`logs/feed-YYYYMMDD.jsonl`）。既定では配信中（`stream` の `start`〜`end` 間）のみ記録します。`twitch_config.json` に `"feed_log": {"record_off_stream_comments": true}` が設定されている場合のみ、配信外の `comment` を `"off_stream": true` 付きで重複排除しつつ記録します（`alert` / `deletion` は配信外では記録しません。`feed_log` キーは `POST /api/twitch/save-config` の書き込み対象外で、設定ファイル編集により即時反映されます）。
 * **[pngtuber_audio.py](pngtuber_audio.py)**: `PngTuber/` 向けの OBS 音声レベル計測・SSE ストリーム配信と設定管理（`pngtuber_config.json` → `pngtuber_config.example.json` → 既定値の順に読み込み）。外部 CLI/ライブラリを使わず、[obs_ws.py](obs_ws.py) 経由で obs-websocket (v5) の `InputVolumeMeters` を購読して対象ソース（`obs_input_name` 指定またはマイク入力自動選択）のレベル値を保持・通知します（録音・保存は行いません）。`GET /api/pngtuber/stream` (SSE) で即時プッシュし、`GET /api/pngtuber/level` の単発取得も維持します。ローカル画像パスはクライアントへ生パスを出さず `/api/pngtuber/image/<slot>` 経由で配信します。入力は設定ファイルのみで、ファイルの変更は自動検出して反映します（実行時の割当変更は外部ツールが設定を書き換える形で行います）。
 * **[extensions.py](extensions.py)**: 拡張ディレクトリの解決、静的マウントの発見、任意モジュールの読み込み、任意モジュール不在時の警告補助を提供します。
 * **[handler.py](handler.py)**: `/api/*` のルーティングと静的ファイル配信（機密ファイルへの直接 HTTP アクセスは `403 Forbidden` で保護）。`/api/status` では `tls_store_ok` をトップレベルに、詳細 `tls_store` を `can_write` 時のみ返します。任意モジュールが不在の場合、関連 API は無効化されます（page_ready の合図だけは 200 で受け流します）。
