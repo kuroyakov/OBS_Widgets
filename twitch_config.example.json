@@ -42,5 +42,8 @@
       "default_title": "【雑談】まったりおしゃべり配信"
     }
   },
-  "x_share_prefix": "🔴Twitchで配信開始しました！気軽に遊びに来てください✨"
+  "x_share_prefix": "🔴Twitchで配信開始しました！気軽に遊びに来てください✨",
+  "feed_log": {
+    "record_off_stream_comments": false
+  }
 }

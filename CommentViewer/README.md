@@ -15,7 +15,7 @@ CommentViewer/
     ├── translator-jimaku.js # Chrome内蔵翻訳(直接＆OBS WebSocket×Chrome拡張ブリッジ)・Webフォールバック・字幕ちゃん連動 (~575行)
     ├── voicevox-tts.js      # VOICEVOX話者リスト取得・読み上げテキスト整形・音声合成再生キュー・読み上げ状態通知 (~270行)
     ├── feed-renderer.js     # Twitch/YouTubeバッジ生成・コメント/アラートDOM描画・重複耐性テスト発火 (~310行)
-    ├── feed-logger.js       # 配信中のコメント・アラート履歴送信 (/api/feed-log) とセッション状態復元 (~80行)
+    ├── feed-logger.js       # コメント・アラート履歴送信 (/api/feed-log) とセッション状態復元 (~85行)
     ├── twitch-client.js     # Twitch IRC ＆ EventSub 接続・全イベント横断重複排除・マルチパケットテスト注入 (~640行)
     └── youtube-poller.js    # YouTube Live ポーリング (/api/youtube/poll)・リロード時過去コメスキップ (~135行)
 ```
@@ -39,7 +39,7 @@ CommentViewer/
 4. **[js/feed-renderer.js](js/feed-renderer.js)**
    * プラットフォーム識別バッジ（🟣 Twitch / 🔴 YouTube）のSVG生成、コメントカード描画 (`handleIncomingChat`)、アラートカード描画 (`handleIncomingAlert`)、および全14種イベントの重複耐性テスト発火 (`runTestTrigger`)。
 5. **[js/feed-logger.js](js/feed-logger.js)**
-   * 配信開始／終了マーカーに連動してコメント・アラート履歴を `POST /api/feed-log` へ送信し、リロード時は `GET /api/feed-log/status` からセッション状態を復元。
+   * 配信開始／終了マーカーに連動して `alert` / `deletion` を配信中のみ送信し、`comment` はサーバー側の設定変更（`twitch_config.json` の `feed_log.record_off_stream_comments`）をリロードなしで反映するため配信外でも `POST /api/feed-log` へ送信します（記録可否と `off_stream` 印の付与はサーバー側で判定）。リロード時は `GET /api/feed-log/status` からセッション状態を復元します。
 6. **[js/twitch-client.js](js/twitch-client.js)**
    * Twitch IRC WebSocket と Twitch EventSub WebSocket の同時接続および横断的な重複排除（チャネポ・ビッツ・継続サブスクの通常チャット混入防止、および IRC `USERNOTICE` と EventSub の二重発火防止）。
 7. **[js/youtube-poller.js](js/youtube-poller.js)**

@@ -9,8 +9,11 @@ UC-09 (Issue #133)。CommentViewer が受信したコメント・アラート・
 - 追記型のみ (既存行は書き換えない)。削除マーカーも別行として追記する
 - 保持は無期限。event_log の自動掃除 (14日) の対象には含めない
   (ファイル名が event-/diag- の正規表現に一致しないことで自然に外れる)
-- 記録は配信中のみ。stream マーカー (start/end) でセッションを開閉し、
-  セッション外の comment / alert / deletion は受け付けない
+- 記録は既定で配信中のみ。stream マーカー (start/end) でセッションを開閉し、
+  セッション外の alert / deletion は受け付けない。
+  ただし twitch_config.json の feed_log.record_off_stream_comments が厳密に
+  true のときに限り、配信外の comment のみ "off_stream": true を付与して記録する
+  (Issue #83)
 - セッション状態は再起動時に直近のログ末尾から復元する (Issue #179)。
   最後のマーカーが start で 24 時間以内なら開いた状態に戻し、その
   セッション内の id も重複排除用に復元する。終了マーカーを取りこぼした
@@ -28,6 +31,7 @@ UC-09 (Issue #133)。CommentViewer が受信したコメント・アラート・
   例外は握り潰す (event_log と同じ方針)
 """
 
+from collections import OrderedDict
 import json
 import os
 import threading
@@ -46,10 +50,33 @@ _RESTORE_MAX_AGE = timedelta(hours=24)
 # ファイルにある場合に備える)
 _RESTORE_FILE_COUNT = 2
 
+# 配信外コメント重複排除の FIFO 上限件数 (Issue #83)
+_OFF_STREAM_SEEN_MAX = 500
+
 _lock = threading.Lock()
 _session_open = False
 _seen_ids = set()
+_off_stream_seen_ids = OrderedDict()
 _state_restored = False
+
+
+def is_off_stream_comments_enabled():
+    """配信外コメントの記録オプションが有効かを返す (Issue #83)。
+
+    twitch_config.json の feed_log.record_off_stream_comments が厳密に
+    bool の True のときのみ True を返す。未設定・型不正・読込例外時は
+    安全側 False を返す。
+    """
+    try:
+        config = load_twitch_config()
+    except Exception:
+        return False
+    if not isinstance(config, dict):
+        return False
+    feed_cfg = config.get("feed_log")
+    if not isinstance(feed_cfg, dict):
+        return False
+    return feed_cfg.get("record_off_stream_comments") is True
 
 
 def _append_line(entry):
@@ -197,6 +224,20 @@ def record_events(records):
                     continue
 
                 if not _session_open:
+                    if kind != "comment" or not is_off_stream_comments_enabled():
+                        continue
+                    rec_id = rec.get("id")
+                    if rec_id:
+                        rec_id_str = str(rec_id)
+                        if rec_id_str in _off_stream_seen_ids:
+                            continue
+                        _off_stream_seen_ids[rec_id_str] = None
+                        while len(_off_stream_seen_ids) > _OFF_STREAM_SEEN_MAX:
+                            _off_stream_seen_ids.popitem(last=False)
+                    entry = _with_ts(rec)
+                    entry["off_stream"] = True
+                    _append_line(entry)
+                    recorded += 1
                     continue
 
                 rec_id = rec.get("id")
@@ -205,7 +246,9 @@ def record_events(records):
                         continue
                     _seen_ids.add(str(rec_id))
 
-                _append_line(_with_ts(rec))
+                entry = _with_ts(rec)
+                entry.pop("off_stream", None)
+                _append_line(entry)
                 recorded += 1
             except Exception:
                 continue

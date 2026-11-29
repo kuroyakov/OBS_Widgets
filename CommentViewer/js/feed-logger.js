@@ -5,8 +5,10 @@
  * 削除マーカーを、ウィジェットサーバーの POST /api/feed-log へ
  * 送り、サーバー側の logs/feed-YYYYMMDD.jsonl に保持する。
  *
- * - 記録するのは配信中のみ (stream.online 〜 stream.offline)。
- *   ゲートはここ (送信側) とサーバー側の二重で持つ
+ * - 既定で記録するのは配信中のみ (stream.online 〜 stream.offline)。
+ *   alert / deletion は送信側とサーバー側の二重ゲートで配信中のみ扱い、
+ *   comment は設定編集の即時反映 (SSOT=サーバー側) のため配信外でも送信し、
+ *   記録可否と off_stream 印の付与はサーバー側で判定する (Issue #83)
  * - 配信中のリロード対策として、起動時にサーバー側のセッション状態
  *   (GET /api/feed-log/status) を取得し、開いていれば記録を再開する
  *   (Issue #179)。サーバー側も再起動時にログ末尾から状態を復元する
@@ -22,8 +24,10 @@
   let markerSeen = false;
 
   function send(record) {
-    // 配信マーカーはゲート外でも送る (ゲートを開閉する側なので)
-    if (record.kind !== 'stream' && !streamLive) return;
+    // 配信マーカーはゲート開閉のため常時送る。
+    // コメントも配信外記録設定をサーバー側で即時判定できるよう常時送り、
+    // alert / deletion は従来どおり配信中のみ送る (Issue #83)。
+    if (record.kind !== 'stream' && record.kind !== 'comment' && !streamLive) return;
     try {
       authFetch(`${API_BASE}/api/feed-log`, {
         method: 'POST',
