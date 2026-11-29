@@ -52,6 +52,7 @@
 | `GET /api/feed-log/status` / `POST /api/feed-log` | コメント・アラート履歴ログのセッション状態取得・追記 |
 | `GET/POST /api/voice-command/config` / `obs-resources` / `history` / `utterance` / `test` | 音声コマンド設定・OBS リソース取得・発話判定/テスト実行（認証必須） |
 | `GET /api/away-state` / `POST /api/away-state` | 離席状態の現在値取得 / 状態更新（POST は localhost または API トークン必須） |
+| `GET /api/tts/status` / `POST /api/tts/state` | TTS 読み上げ状態の集約取得 / クライアント状態更新（POST は localhost または API トークン必須） |
 
 拡張モジュールが有効な場合、上記に加えてモジュール固有のエンドポイントが追加されます。
 

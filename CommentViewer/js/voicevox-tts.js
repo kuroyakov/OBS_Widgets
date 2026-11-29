@@ -9,6 +9,89 @@
 const ttsQueue = [];
 let isPlayingTts = false;
 
+function createTtsClientId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `cv-${crypto.randomUUID().replace(/[^A-Za-z0-9_-]/g, '')}`.slice(0, 64);
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `cv-${Date.now().toString(36)}-${rand}`.slice(0, 64);
+}
+
+const TTS_STATE_CLIENT_ID = createTtsClientId();
+const TTS_STATE_HEARTBEAT_MS = 5000;
+let ttsStateSeq = 0;
+let ttsStateSpeaking = false;
+let ttsHeartbeatTimer = null;
+
+function notifyTtsState(speaking, options) {
+  const fetcher = (typeof authFetch === 'function')
+    ? authFetch
+    : ((typeof fetch === 'function') ? fetch : null);
+  if (!fetcher) return;
+
+  ttsStateSeq += 1;
+  const payload = {
+    client_id: TTS_STATE_CLIENT_ID,
+    speaking: Boolean(speaking),
+    queue_len: ttsQueue.length,
+    seq: ttsStateSeq
+  };
+  const fetchOpts = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  };
+  if (options && options.keepalive) {
+    fetchOpts.keepalive = true;
+  }
+  try {
+    const req = fetcher(`${API_BASE}/api/tts/state`, fetchOpts);
+    if (req && typeof req.catch === 'function') {
+      req.catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function stopTtsHeartbeat() {
+  if (ttsHeartbeatTimer !== null) {
+    clearInterval(ttsHeartbeatTimer);
+    ttsHeartbeatTimer = null;
+  }
+}
+
+function startTtsHeartbeat() {
+  if (ttsHeartbeatTimer !== null) return;
+  ttsHeartbeatTimer = setInterval(() => {
+    if (!ttsStateSpeaking) {
+      stopTtsHeartbeat();
+      return;
+    }
+    notifyTtsState(true);
+  }, TTS_STATE_HEARTBEAT_MS);
+}
+
+function setTtsSpeakingState(speaking, options) {
+  ttsStateSpeaking = Boolean(speaking);
+  if (ttsStateSpeaking) {
+    startTtsHeartbeat();
+    notifyTtsState(true, options);
+  } else {
+    stopTtsHeartbeat();
+    notifyTtsState(false, options);
+  }
+}
+
+function notifyTtsIdleOnUnload() {
+  if (!ttsStateSpeaking) return;
+  ttsQueue.length = 0;
+  setTtsSpeakingState(false, { keepalive: true });
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', notifyTtsIdleOnUnload);
+  window.addEventListener('beforeunload', notifyTtsIdleOnUnload);
+}
+
 async function loadVoicevoxSpeakers() {
   // 1. まずローカルの VOICEVOX Engine (127.0.0.1:50021) に直接接続を試行、失敗時は server.py 経由
   let speakersList = null;
@@ -98,6 +181,7 @@ function enqueueTts(japaneseText) {
   const cleaned = sanitizeTextForTts(japaneseText);
   if (!cleaned) return;
   ttsQueue.push(cleaned);
+  setTtsSpeakingState(true);
   processTtsQueue();
 }
 
@@ -181,6 +265,8 @@ async function processTtsQueue() {
     isPlayingTts = false;
     if (ttsQueue.length > 0) {
       processTtsQueue();
+    } else {
+      setTtsSpeakingState(false);
     }
   }
 }

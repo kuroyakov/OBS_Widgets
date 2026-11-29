@@ -27,6 +27,7 @@ if REPO_ROOT not in sys.path:
 
 from server import config as server_config  # noqa: E402
 from server import handler as server_handler  # noqa: E402
+from server import tts_state as server_tts_state  # noqa: E402
 from server import voicevox as server_voicevox  # noqa: E402
 from server import youtube_chat as server_youtube  # noqa: E402
 
@@ -154,11 +155,13 @@ class TestSecurityPhase1aHttp(unittest.TestCase):
 
         # State-changing POST with Origin: null -> 403 and no side effects
         before_cfg = self._read_config_file()
+        before_tts = server_tts_state.get_tts_status()
         for ep, payload in (
             ("/api/twitch/save-config", {"current_ticker": "hacked"}),
             ("/api/youtube/reconnect", {"youtube_handle": "@hacked"}),
             ("/api/voicevox/tts", {"text": "hello"}),
             ("/api/away-state", {"active": True, "source": "csrf"}),
+            ("/api/tts/state", {"client_id": "csrf", "speaking": True, "seq": 1}),
         ):
             status, hdrs, _ = _raw_http_request(
                 self.port,
@@ -170,10 +173,12 @@ class TestSecurityPhase1aHttp(unittest.TestCase):
             self.assertEqual(status, 403, f"POST {ep} with Origin: null should be 403")
             self.assertNotIn("access-control-allow-origin", hdrs)
         self.assertEqual(self._read_config_file(), before_cfg)
+        self.assertEqual(server_tts_state.get_tts_status(), before_tts)
 
     # 3. POST Content-Type validation
     def test_post_rejects_non_json_content_type_without_side_effects(self):
         before_cfg = self._read_config_file()
+        before_tts = server_tts_state.get_tts_status()
         for ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data", ""):
             for ep, payload in (
                 ("/api/twitch/save-config", {"current_ticker": "csrf"}),
@@ -181,6 +186,7 @@ class TestSecurityPhase1aHttp(unittest.TestCase):
                 ("/api/voicevox/tts", {"text": "csrf"}),
                 ("/api/voice-command/utterance", {"text": "csrf"}),
                 ("/api/away-state", {"active": True, "source": "csrf"}),
+                ("/api/tts/state", {"client_id": "csrf", "speaking": True, "seq": 1}),
             ):
                 hdrs = {"Content-Type": ct} if ct else {}
                 status, _, _ = _raw_http_request(
@@ -192,6 +198,7 @@ class TestSecurityPhase1aHttp(unittest.TestCase):
                 )
                 self.assertEqual(status, 415, f"POST {ep} with Content-Type={ct!r} should be 415")
         self.assertEqual(self._read_config_file(), before_cfg)
+        self.assertEqual(server_tts_state.get_tts_status(), before_tts)
 
         # Valid Content-Type with charset parameter succeeds
         status, _, _ = _raw_http_request(

@@ -115,6 +115,23 @@ except ImportError as e:
     _stop_away_reactors = None
     _AWAY_REACTORS_ENABLED = False
 
+try:
+    from .tts_state import (
+        get_tts_status as _get_tts_status,
+        update_tts_state as _update_tts_state,
+    )
+    _TTS_STATE_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "tts_state.py")):
+        print(
+            f"[handler] 警告: server/tts_state.py は存在しますが import に失敗しました"
+            f" (TTS 読み上げ状態 API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _get_tts_status = None
+    _update_tts_state = None
+    _TTS_STATE_ENABLED = False
+
 from .voicevox import (
     fetch_voicevox_speakers,
     synthesize_voicevox_wav,
@@ -769,6 +786,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     or "GET /api/config" in req_line
                     or "GET /api/pngtuber/level" in req_line
                     or "GET /api/pngtuber/stream" in req_line
+                    or "GET /api/tts/status" in req_line
                     or "favicon.ico" in req_line
                     or "apple-touch-icon" in req_line
                     or "onesdk.js" in req_line
@@ -1832,6 +1850,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json(_get_away_state())
             return
 
+        # 12. TTS 読み上げ状態の集約取得 (読み取り専用 GET, Issue #81)
+        if parsed.path == "/api/tts/status":
+            if not _TTS_STATE_ENABLED or _get_tts_status is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            self.send_json(_get_tts_status())
+            return
+
         static_unquoted_path = urllib.parse.unquote(parsed.path)
         if not self._is_static_request_allowed(static_unquoted_path):
             self.send_json({"error": "Forbidden"}, 403)
@@ -1983,6 +2009,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/voice-command/utterance",
             "/api/voice-command/test",
             "/api/away-state",
+            "/api/tts/state",
         )
         if parsed.path in state_changing_paths and self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
@@ -2011,6 +2038,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/voice-command/utterance",
             "/api/voice-command/test",
             "/api/away-state",
+            "/api/tts/state",
         ) and (not json_valid or not isinstance(req_data, dict)):
             self.send_json({"error": "Invalid JSON body"}, 400)
             return
@@ -2039,6 +2067,34 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 return
             try:
                 updated = _set_away_state(active, source=source, reason=reason)
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+                return
+            self.send_json(updated)
+            return
+
+        # 0.36 TTS 読み上げ状態の更新 (Issue #81)
+        if parsed.path == "/api/tts/state":
+            if not _TTS_STATE_ENABLED or _update_tts_state is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if "client_id" not in req_data:
+                self.send_json({"error": "client_id is required"}, 400)
+                return
+            if "speaking" not in req_data:
+                self.send_json({"error": "speaking is required"}, 400)
+                return
+            client_id = req_data.get("client_id")
+            speaking = req_data.get("speaking")
+            queue_len = req_data.get("queue_len") if "queue_len" in req_data else 0
+            seq = req_data.get("seq") if "seq" in req_data else 0
+            try:
+                updated = _update_tts_state(
+                    client_id=client_id,
+                    speaking=speaking,
+                    queue_len=queue_len,
+                    seq=seq,
+                )
             except ValueError as e:
                 self.send_json({"error": str(e)}, 400)
                 return
