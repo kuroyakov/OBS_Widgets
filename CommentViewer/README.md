@@ -13,7 +13,7 @@ CommentViewer/
 └── js/
     ├── state-settings.js    # DOM参照・設定(settings)の読込/保存・重複ID排除・HキーHUD表示切替 (~155行)
     ├── translator-jimaku.js # Chrome内蔵翻訳(直接＆OBS WebSocket×Chrome拡張ブリッジ)・Webフォールバック・字幕ちゃん連動 (~575行)
-    ├── voicevox-tts.js      # VOICEVOX話者リスト取得・読み上げテキスト整形・音声合成再生キュー (~180行)
+    ├── voicevox-tts.js      # VOICEVOX話者リスト取得・読み上げテキスト整形・音声合成再生キュー・読み上げ状態通知 (~270行)
     ├── feed-renderer.js     # Twitch/YouTubeバッジ生成・コメント/アラートDOM描画・重複耐性テスト発火 (~310行)
     ├── feed-logger.js       # 配信中のコメント・アラート履歴送信 (/api/feed-log) とセッション状態復元 (~80行)
     ├── twitch-client.js     # Twitch IRC ＆ EventSub 接続・全イベント横断重複排除・マルチパケットテスト注入 (~640行)
@@ -35,6 +35,7 @@ CommentViewer/
    * 外国語コメントを翻訳した際、OBS WebSocket `BroadcastCustomEvent` と `POST /api/subtitle/lang` の両方で「音声認識字幕ちゃん」の翻訳先言語を該当言語へ切り替え、5分無発言で英語 (`en`) に自動復帰する `notifyForeignCommentToJimakuChan()`。
 3. **[js/voicevox-tts.js](js/voicevox-tts.js)**
    * ローカル VOICEVOX Engine (`127.0.0.1:50021` 直接または `/api/voicevox/*` 経由) から話者一覧を取得し、コメントやアラートを順番に音声合成して再生するキュー (`enqueueTts`, `processTtsQueue`)。
+   * 読み上げ開始・継続中ハートビート（5 秒間隔）・キュー完了・ページ離脱（`pagehide` / `beforeunload`）のタイミングで `POST /api/tts/state` へ best-effort で読み上げ状態（`speaking` / `idle`）を通知します。
 4. **[js/feed-renderer.js](js/feed-renderer.js)**
    * プラットフォーム識別バッジ（🟣 Twitch / 🔴 YouTube）のSVG生成、コメントカード描画 (`handleIncomingChat`)、アラートカード描画 (`handleIncomingAlert`)、および全14種イベントの重複耐性テスト発火 (`runTestTrigger`)。
 5. **[js/feed-logger.js](js/feed-logger.js)**

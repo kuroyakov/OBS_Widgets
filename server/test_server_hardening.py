@@ -101,6 +101,7 @@ class TestServerHardeningHttp(unittest.TestCase):
             "/api/voicevox/tts",
             "/api/voicevox/synthesis",
             "/api/away-state",
+            "/api/tts/state",
         )
         for ep in endpoints:
             for raw_body in (b"[]", b'"string"', b"{not-json"):
