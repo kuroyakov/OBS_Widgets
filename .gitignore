@@ -12,6 +12,7 @@ certs/
 extensions/
 twitch_config.json
 twitch_config.json.corrupt*
+comment_viewer_users.json
 pngtuber_config.json
 voice_command_config.json
 voice_command_config.json.corrupt*

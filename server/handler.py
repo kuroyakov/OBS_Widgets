@@ -25,6 +25,12 @@ import urllib.parse
 from http.server import SimpleHTTPRequestHandler
 
 from . import config as _server_config
+from .comment_viewer_users import (
+    delete_user as delete_comment_viewer_user,
+    list_users as list_comment_viewer_users,
+    record_visit as record_comment_viewer_visit,
+    upsert_user as upsert_comment_viewer_user,
+)
 from .config import (
     PORT,
     TLS_PORT,
@@ -493,8 +499,8 @@ def _oauth_retry_guide_prefix():
     チャンネル不一致は「認可をやり直してください」(従来文言をそのまま維持する)。
     """
     if _CONTROLLER_ENABLED:
-        return "Controller の「⚙️ Twitch設定」から"
-    return "CommentViewer の管理パネルにある認可ボタンから"
+        return "Controller の「⚙️ Twitch設定」または CommentViewer 管理ページ (/CommentViewer/settings.html) から"
+    return "CommentViewer の管理ページ (/CommentViewer/settings.html) にある認可ボタンから"
 
 
 # --- Twitch OAuth の state 管理 (Issue #92) ---
@@ -724,6 +730,7 @@ _BLOCKED_STATIC_FILENAMES = frozenset({
     "voice_command_config.json",
     "subtitle_mute_link_state.json",
     "away_mic_mute_state.json",
+    "comment_viewer_users.json",
 })
 _BLOCKED_STATIC_FILENAME_PREFIXES = (
     "twitch_config.json.",
@@ -1067,7 +1074,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         basename = lower_path.rsplit("/", 1)[-1]
         path_segments = [seg for seg in lower_path.split("/") if seg]
         if (
-            basename in ("twitch_config.json", "launcher_config.json", "avatar_layouts.json", "pngtuber_config.json", "cubase_bridge_config.json", "voice_command_config.json", "subtitle_mute_link_state.json", "away_mic_mute_state.json")
+            basename in ("twitch_config.json", "launcher_config.json", "avatar_layouts.json", "pngtuber_config.json", "cubase_bridge_config.json", "voice_command_config.json", "subtitle_mute_link_state.json", "away_mic_mute_state.json", "comment_viewer_users.json")
             or basename.startswith("twitch_config.json.")
             or basename.startswith("pngtuber_config.json.")
             or basename.startswith("voice_command_config.json.")
@@ -1847,6 +1854,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
 
         # 11. 離席状態の現在値取得 (読み取り専用 GET)
+        if parsed.path == "/api/comment-viewer/users":
+            self.send_json({"users": list_comment_viewer_users()})
+            return
+
         if parsed.path == "/api/away-state":
             if not _AWAY_STATE_ENABLED:
                 self.send_json({"error": "Not Found"}, 404)
@@ -2014,6 +2025,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/voice-command/test",
             "/api/away-state",
             "/api/tts/state",
+            "/api/comment-viewer/users/visit",
+            "/api/comment-viewer/users/update",
+            "/api/comment-viewer/users/delete",
         )
         if parsed.path in state_changing_paths and self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
@@ -2043,11 +2057,55 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/voice-command/test",
             "/api/away-state",
             "/api/tts/state",
+            "/api/comment-viewer/users/visit",
+            "/api/comment-viewer/users/update",
+            "/api/comment-viewer/users/delete",
         ) and (not json_valid or not isinstance(req_data, dict)):
             self.send_json({"error": "Invalid JSON body"}, 400)
             return
 
         # 0.35 離席状態の単一更新窓口 (Issue #75)
+        if parsed.path == "/api/comment-viewer/users/visit":
+            try:
+                entry, deduplicated = record_comment_viewer_visit(
+                    platform=req_data.get("platform"),
+                    user_id=req_data.get("user_id"),
+                    display_name=req_data.get("display_name", ""),
+                    message_id=req_data.get("message_id", ""),
+                )
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+                return
+            self.send_json({"ok": True, "user": entry, "deduplicated": deduplicated})
+            return
+
+        if parsed.path == "/api/comment-viewer/users/update":
+            try:
+                entry = upsert_comment_viewer_user(
+                    platform=req_data.get("platform"),
+                    user_id=req_data.get("user_id"),
+                    call_name=req_data.get("call_name"),
+                    memo=req_data.get("memo"),
+                    display_name=req_data.get("display_name"),
+                )
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+                return
+            self.send_json({"ok": True, "user": entry})
+            return
+
+        if parsed.path == "/api/comment-viewer/users/delete":
+            try:
+                deleted = delete_comment_viewer_user(
+                    platform=req_data.get("platform"),
+                    user_id=req_data.get("user_id"),
+                )
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+                return
+            self.send_json({"ok": True, "deleted": deleted})
+            return
+
         if parsed.path == "/api/away-state":
             if not _AWAY_STATE_ENABLED:
                 self.send_json({"error": "Not Found"}, 404)

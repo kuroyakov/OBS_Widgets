@@ -210,6 +210,7 @@ class YouTubeLiveChatManager:
                 if self._mark_seen(msg_id) or first_fetch:
                     continue
                 author = (r.get("authorName") or {}).get("simpleText") or "YouTubeユーザー"
+                author_channel_id = r.get("authorExternalChannelId") or ""
                 badges, user_color = self._parse_badges(r.get("authorBadges"))
                 fragments, raw_text = self._parse_runs((r.get("message") or {}).get("runs"))
                 if not fragments and not raw_text:
@@ -219,6 +220,7 @@ class YouTubeLiveChatManager:
                     "platform": "youtube",
                     "messageId": f"yt-{msg_id}",
                     "userName": author,
+                    "authorChannelId": author_channel_id,
                     "avatarUrl": self._extract_photo(r),
                     "userColor": user_color,
                     "badges": badges,
@@ -233,6 +235,7 @@ class YouTubeLiveChatManager:
                 if self._mark_seen(msg_id) or first_fetch:
                     continue
                 author = (r.get("authorName") or {}).get("simpleText") or "YouTubeユーザー"
+                author_channel_id = r.get("authorExternalChannelId") or ""
                 amount = (r.get("purchaseAmountText") or {}).get("simpleText") or ""
                 _, msg_text = self._parse_runs((r.get("message") or {}).get("runs"))
                 self._append_event({
@@ -240,6 +243,8 @@ class YouTubeLiveChatManager:
                     "platform": "youtube",
                     "alertId": f"yt-sc-{msg_id}",
                     "kind": "cheer",
+                    "userName": author,
+                    "authorChannelId": author_channel_id,
                     "typeLabel": f"💴 SUPER CHAT ({amount})" if amount else "💴 SUPER CHAT",
                     "titleText": f"{author} さんがスパチャを送りました！ {amount}",
                     "avatarUrl": self._extract_photo(r),
@@ -254,6 +259,7 @@ class YouTubeLiveChatManager:
                 if self._mark_seen(msg_id) or first_fetch:
                     continue
                 author = (r.get("authorName") or {}).get("simpleText") or "YouTubeユーザー"
+                author_channel_id = r.get("authorExternalChannelId") or ""
                 _, header_sub = self._parse_runs((r.get("headerSubtext") or {}).get("runs"))
                 _, msg_text = self._parse_runs((r.get("message") or {}).get("runs"))
                 self._append_event({
@@ -261,6 +267,8 @@ class YouTubeLiveChatManager:
                     "platform": "youtube",
                     "alertId": f"yt-mem-{msg_id}",
                     "kind": "sub",
+                    "userName": author,
+                    "authorChannelId": author_channel_id,
                     "typeLabel": "⭐ YOUTUBE MEMBER",
                     "titleText": f"{author} さん ({header_sub or 'メンバーシップ'})",
                     "avatarUrl": self._extract_photo(r),

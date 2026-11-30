@@ -36,11 +36,8 @@ const chkReadAlerts = document.getElementById('chk-read-alerts');
 const btnClearFeed = document.getElementById('btn-clear-feed');
 const selTheme = document.getElementById('sel-theme');
 
-// URLパラメータ (?hud=0 なら初期状態で管理パネルを非表示, ?theme=comic / ?theme=default でスタイル指定)
+// URLパラメータ (?theme=comic / ?theme=default でスタイル指定。?hud=0 等の旧パラメータは無視して互換維持)
 const urlParams = new URLSearchParams(window.location.search);
-if (urlParams.get('hud') === '0' || urlParams.get('overlay') === '1') {
-  hudPanel.classList.add('hidden');
-}
 
 // URLパラメータからテーマを取得（大文字小文字 ?Theme= / ?theme= / ?style= / ?Style= に完全対応）
 function getUrlTheme() {
@@ -115,6 +112,8 @@ try {
       runTestTrigger(data.testKind);
     } else if (data.type === 'clear_feed') {
       stage.innerHTML = '';
+    } else if (data.type === 'users_updated') {
+      if (typeof refreshUserLedger === 'function') refreshUserLedger();
     }
   };
   authChannel = new BroadcastChannel('obs_widgets_twitch_auth_v1');
@@ -127,17 +126,13 @@ try {
 } catch (e) {}
 
 function setLog(text) {
-  hudLog.textContent = text;
-}
-
-// Hキーでパネル表示切替
-window.addEventListener('keydown', (e) => {
-  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
-  if (e.key === 'h' || e.key === 'H') {
-    hudPanel.classList.toggle('hidden');
+  if (hudLog) hudLog.textContent = text;
+  if (controlChannel) {
+    try {
+      controlChannel.postMessage({ type: 'viewer_log', text, timestamp: Date.now() });
+    } catch (e) {}
   }
-});
-btnHideHud.addEventListener('click', () => hudPanel.classList.add('hidden'));
+}
 
 /* ========================================================
  * 設定の同期・保存
@@ -156,17 +151,17 @@ function applySettingsToUI(newSettings, saveRemote = true) {
 
   applyTheme(settings.theme);
 
-  chkTtsEnabled.checked = Boolean(settings.tts_enabled);
-  chkTranslateEnabled.checked = Boolean(settings.translate_enabled);
-  if (settings.speaker_id !== undefined) {
+  if (chkTtsEnabled) chkTtsEnabled.checked = Boolean(settings.tts_enabled);
+  if (chkTranslateEnabled) chkTranslateEnabled.checked = Boolean(settings.translate_enabled);
+  if (selSpeaker && settings.speaker_id !== undefined) {
     selSpeaker.value = String(settings.speaker_id);
   }
-  rngSpeed.value = String(settings.tts_speed ?? 1.05);
-  lblSpeed.textContent = Number(settings.tts_speed ?? 1.05).toFixed(2);
-  rngVolume.value = String(settings.tts_volume ?? 1.0);
-  lblVolume.textContent = Number(settings.tts_volume ?? 1.0).toFixed(1);
-  chkReadUser.checked = Boolean(settings.read_username);
-  chkReadAlerts.checked = Boolean(settings.read_alerts);
+  if (rngSpeed) rngSpeed.value = String(settings.tts_speed ?? 1.05);
+  if (lblSpeed) lblSpeed.textContent = Number(settings.tts_speed ?? 1.05).toFixed(2);
+  if (rngVolume) rngVolume.value = String(settings.tts_volume ?? 1.0);
+  if (lblVolume) lblVolume.textContent = Number(settings.tts_volume ?? 1.0).toFixed(1);
+  if (chkReadUser) chkReadUser.checked = Boolean(settings.read_username);
+  if (chkReadAlerts) chkReadAlerts.checked = Boolean(settings.read_alerts);
 
   try {
     localStorage.setItem('obs_comment_viewer_settings_v1', JSON.stringify(settings));
@@ -205,5 +200,5 @@ function onSettingInputChanged() {
 [selTheme, chkTtsEnabled, chkTranslateEnabled, selSpeaker, rngSpeed, rngVolume, chkReadUser, chkReadAlerts].filter(Boolean).forEach(el => {
   el.addEventListener('change', onSettingInputChanged);
 });
-rngSpeed.addEventListener('input', () => { lblSpeed.textContent = Number(rngSpeed.value).toFixed(2); });
-rngVolume.addEventListener('input', () => { lblVolume.textContent = Number(rngVolume.value).toFixed(1); });
+if (rngSpeed) rngSpeed.addEventListener('input', () => { if (lblSpeed) lblSpeed.textContent = Number(rngSpeed.value).toFixed(2); });
+if (rngVolume) rngVolume.addEventListener('input', () => { if (lblVolume) lblVolume.textContent = Number(rngVolume.value).toFixed(1); });
