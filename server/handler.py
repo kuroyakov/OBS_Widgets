@@ -25,12 +25,20 @@ import urllib.parse
 from http.server import SimpleHTTPRequestHandler
 
 from . import config as _server_config
-from .comment_viewer_users import (
-    delete_user as delete_comment_viewer_user,
-    list_users as list_comment_viewer_users,
-    record_visit as record_comment_viewer_visit,
-    upsert_user as upsert_comment_viewer_user,
-)
+try:
+    from .comment_viewer_users import (
+        delete_user as delete_comment_viewer_user,
+        list_users as list_comment_viewer_users,
+        record_visit as record_comment_viewer_visit,
+        upsert_user as upsert_comment_viewer_user,
+    )
+    _COMMENT_VIEWER_USERS_ENABLED = True
+except ImportError:
+    delete_comment_viewer_user = None
+    list_comment_viewer_users = None
+    record_comment_viewer_visit = None
+    upsert_comment_viewer_user = None
+    _COMMENT_VIEWER_USERS_ENABLED = False
 from .config import (
     PORT,
     TLS_PORT,
@@ -1855,6 +1863,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         # 11. 離席状態の現在値取得 (読み取り専用 GET)
         if parsed.path == "/api/comment-viewer/users":
+            if not _COMMENT_VIEWER_USERS_ENABLED or list_comment_viewer_users is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
             self.send_json({"users": list_comment_viewer_users()})
             return
 
@@ -2066,6 +2077,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         # 0.35 離席状態の単一更新窓口 (Issue #75)
         if parsed.path == "/api/comment-viewer/users/visit":
+            if not _COMMENT_VIEWER_USERS_ENABLED or record_comment_viewer_visit is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
             try:
                 entry, deduplicated = record_comment_viewer_visit(
                     platform=req_data.get("platform"),
@@ -2080,6 +2094,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/comment-viewer/users/update":
+            if not _COMMENT_VIEWER_USERS_ENABLED or upsert_comment_viewer_user is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
             try:
                 entry = upsert_comment_viewer_user(
                     platform=req_data.get("platform"),
@@ -2095,6 +2112,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/comment-viewer/users/delete":
+            if not _COMMENT_VIEWER_USERS_ENABLED or delete_comment_viewer_user is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
             try:
                 deleted = delete_comment_viewer_user(
                     platform=req_data.get("platform"),
