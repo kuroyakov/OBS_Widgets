@@ -307,7 +307,8 @@ function processRawIrcData(rawData, chName = channelName) {
       continue;
     }
     if (line.includes(`JOIN #${ch}`) || line.includes(':End of /NAMES list')) {
-      dotIrc.className = 'dot ok';
+      if (dotIrc) dotIrc.className = 'dot ok';
+      if (typeof updateViewerStatus === 'function') updateViewerStatus({ irc: 'ok' });
       setLog(`✓ Chat接続完了 (#${ch})`);
     }
 
@@ -378,7 +379,8 @@ function connectIrcChat(channel) {
   const ch = (channel || channelName || '').trim().toLowerCase();
   if (!ch) {
     // サーバー起動直後等でチャンネル名がまだ取得できていない場合は2秒後に再試行（空の # へJOINして放置されるのを防止）
-    dotIrc.className = 'dot warn';
+    if (dotIrc) dotIrc.className = 'dot warn';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ irc: 'warn' });
     setLog('⏳ Twitchチャンネル設定の読み込みを待機しています...');
     ircReconnectTimer = setTimeout(() => {
       ircReconnectTimer = null;
@@ -386,7 +388,8 @@ function connectIrcChat(channel) {
     }, 2000);
     return;
   }
-  dotIrc.className = 'dot warn';
+  if (dotIrc) dotIrc.className = 'dot warn';
+  if (typeof updateViewerStatus === 'function') updateViewerStatus({ irc: 'warn' });
   ircWs = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
 
   ircWs.onopen = () => {
@@ -401,7 +404,8 @@ function connectIrcChat(channel) {
   };
 
   ircWs.onclose = () => {
-    dotIrc.className = 'dot';
+    if (dotIrc) dotIrc.className = 'dot';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ irc: 'err' });
     if (ircReconnectTimer) clearTimeout(ircReconnectTimer);
     ircReconnectTimer = setTimeout(() => {
       ircReconnectTimer = null;
@@ -739,7 +743,8 @@ function connectEventSubWebSocket() {
     } catch (e) {}
     eventSubWs = null;
   }
-  dotEventSub.className = 'dot warn';
+  if (dotEventSub) dotEventSub.className = 'dot warn';
+  if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
   eventSubWs = new WebSocket('wss://eventsub.wss.twitch.tv/ws');
   attachEventSubSocketHandlers(eventSubWs, null);
 }
@@ -782,7 +787,8 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
           migrationFrom.onmessage = null;
           migrationFrom.close();
         } catch (e) {}
-        dotEventSub.className = 'dot ok';
+        if (dotEventSub) dotEventSub.className = 'dot ok';
+        if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'ok' });
         setLog('🔄 EventSub セッションを移行しました（購読は自動で引き継がれます）');
         return;
       }
@@ -807,9 +813,11 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
             eventSubReconnectTimer = null;
           }
           eventSubAuthBlocked = true;
-          dotEventSub.className = 'dot';
-          dotEventSub.title = 'EventSub 未認可（トークン未設定・失効）';
-          scopeWarningBox.style.display = 'block';
+          if (dotEventSub) dotEventSub.className = 'dot';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'err' });
+          if (dotEventSub) dotEventSub.title = 'EventSub 未認可（トークン未設定・失効）';
+          if (scopeWarningBox) scopeWarningBox.style.display = 'block';
+          if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: true });
           setLog('🔑 EventSub の認可が必要です。Twitch 認可を完了すると自動で再接続します');
           if (eventSubWs === ws) {
             try { ws.onclose = null; ws.close(); } catch (e) {}
@@ -822,12 +830,13 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
           try {
             errData = await res.json();
           } catch (_) {}
-          dotEventSub.className = 'dot warn';
+          if (dotEventSub) dotEventSub.className = 'dot warn';
+  if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
           if (errData && (errData.code === 'tls_store_unavailable' || errData.tls_store_ok === false)) {
-            dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
+            if (dotEventSub) dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
             setLog('⚠️ サーバーの TLS 証明書ストアを確保できないため外部 HTTPS 通信ができません（サーバーの起動ログ・Python 環境を確認してください）');
           } else {
-            dotEventSub.title = `EventSub 一時エラー (HTTP ${res.status})`;
+            if (dotEventSub) dotEventSub.title = `EventSub 一時エラー (HTTP ${res.status})`;
             setLog(`⚠️ Twitch 検証サーバーとの通信に失敗しました (HTTP ${res.status})。再接続します...`);
           }
           scheduleEventSubReconnect(4000);
@@ -838,37 +847,47 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
           const okCount = subData.results.filter(r => r.success).length;
           const total = subData.results.length;
           if (okCount === total) {
-            dotEventSub.className = 'dot ok';
-            dotEventSub.title = `EventSub全${total}種 購読完了`;
-            scopeWarningBox.style.display = 'none';
+            if (dotEventSub) dotEventSub.className = 'dot ok';
+        if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'ok' });
+            if (dotEventSub) dotEventSub.title = `EventSub全${total}種 購読完了`;
+            if (scopeWarningBox) scopeWarningBox.style.display = 'none';
+            if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: false });
             setLog(`✓ EventSub 全${total}種アラート＆チャット購読完了！`);
           } else if (okCount > 0) {
             // 一部失敗は終状態（再接続しても直らない）。失敗の内訳に応じて表示を分ける:
             // 403 が含まれるときだけスコープ不足として再認可案内を出し、それ以外は失敗タイプをログに残す
             const failed = subData.results.filter(r => !r.success);
             const hasScopeFailure = failed.some(r => r.code === 403);
-            dotEventSub.className = 'dot warn';
+            if (dotEventSub) dotEventSub.className = 'dot warn';
+  if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
             if (hasScopeFailure) {
-              dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部スコープ不足）`;
-              scopeWarningBox.style.display = 'block';
+              if (dotEventSub) dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部スコープ不足）`;
+              if (scopeWarningBox) scopeWarningBox.style.display = 'block';
+          if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: true });
             } else {
-              dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部購読失敗）`;
-              scopeWarningBox.style.display = 'none';
+              if (dotEventSub) dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部購読失敗）`;
+              if (scopeWarningBox) scopeWarningBox.style.display = 'none';
+            if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: false });
             }
             setLog(`⚠️ EventSub 購読失敗: ${failed.map(r => `${r.type} (HTTP ${r.code})`).join(', ')}`);
           } else {
-            dotEventSub.className = 'dot';
-            scopeWarningBox.style.display = 'block';
+            if (dotEventSub) dotEventSub.className = 'dot';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'err' });
+            if (scopeWarningBox) scopeWarningBox.style.display = 'block';
+          if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: true });
           }
         } else {
-          dotEventSub.className = 'dot';
-          scopeWarningBox.style.display = 'block';
+          if (dotEventSub) dotEventSub.className = 'dot';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'err' });
+          if (scopeWarningBox) scopeWarningBox.style.display = 'block';
+          if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: true });
           scheduleEventSubReconnect(4000);
         }
       } catch (e) {
         // OBS起動直後でローカルサーバー(server.py)がまだ立ち上がりきっていない場合、
         // Twitch EventSub の10秒制限が切れる前にソケットを作り直して自動リトライする
-        dotEventSub.className = 'dot warn';
+        if (dotEventSub) dotEventSub.className = 'dot warn';
+  if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
         setLog('⏳ ローカルサーバー起動待機中... EventSubを再接続します');
         scheduleEventSubReconnect(2500);
       }
@@ -900,7 +919,8 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
       return;
     }
     if (eventSubWs !== ws) return;
-    dotEventSub.className = 'dot';
+    if (dotEventSub) dotEventSub.className = 'dot';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'err' });
     scheduleEventSubReconnect(4000);
   };
 }
@@ -1094,7 +1114,7 @@ function simulateTwitchEventPacketBurst(kind) {
 /* ========================================================
  * ワンクリック OAuth スコープ拡張ボタン
  * ======================================================== */
-btnOauthUpgrade.addEventListener('click', () => {
+if (btnOauthUpgrade) btnOauthUpgrade.addEventListener('click', () => {
   window.open(`${API_BASE}/api/twitch/auth`, '_blank', 'width=560,height=720,noopener,noreferrer');
 });
 
@@ -1116,9 +1136,6 @@ async function fetchConfigWithRetry(maxAttempts = 8, intervalMs = 1200) {
           try { localStorage.setItem('obs_comment_viewer_channel_v1', channelName); } catch (_) {}
         }
         if (cfgData.viewer_settings) {
-          if (!lockedUrlTheme && localStorage.getItem('theme_explicitly_selected') !== '1') {
-            cfgData.viewer_settings.theme = 'default';
-          }
           applySettingsToUI(cfgData.viewer_settings, false);
         }
         return true;
@@ -1147,9 +1164,6 @@ async function initViewer() {
       const localSaved = localStorage.getItem('obs_comment_viewer_settings_v1');
       if (localSaved) {
         const parsed = JSON.parse(localSaved);
-        if (!lockedUrlTheme && localStorage.getItem('theme_explicitly_selected') !== '1') {
-          parsed.theme = 'default';
-        }
         applySettingsToUI(parsed, false);
       }
     } catch (e) {}
@@ -1184,8 +1198,9 @@ async function initViewer() {
         .then(data => {
           if (!data) return;
           if (data.tls_store_ok === false) {
-            dotEventSub.className = 'dot warn';
-            dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
+            if (dotEventSub) dotEventSub.className = 'dot warn';
+  if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
+            if (dotEventSub) dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
             setLog('⚠️ サーバーの TLS 証明書ストアを確保できないため外部 HTTPS 通信ができません（サーバーの起動ログ・Python 環境を確認してください）');
           }
           if (data.channel_name && data.channel_name !== channelName) {
@@ -1199,9 +1214,11 @@ async function initViewer() {
             Array.isArray(data.token_info.missing_scopes) &&
             data.token_info.missing_scopes.length > 0
           ) {
-            scopeWarningBox.style.display = 'block';
+            if (scopeWarningBox) scopeWarningBox.style.display = 'block';
+          if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: true });
           } else if (data.configured && !(data.token_info && 'error' in data.token_info)) {
-            scopeWarningBox.style.display = 'none';
+            if (scopeWarningBox) scopeWarningBox.style.display = 'none';
+            if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: false });
           }
         })
         .catch(() => {});
@@ -1215,7 +1232,7 @@ async function initViewer() {
 
 // 6. 定期ヘルスチェック（万が一IRCまたはEventSubが未接続のままだった場合に自動復旧）
 setInterval(() => {
-  if (!channelName || !ircWs || !dotIrc.classList.contains('ok')) {
+  if (!channelName || !ircWs || ircWs.readyState !== WebSocket.OPEN) {
     fetch(`${API_BASE}/api/config`, { cache: 'no-store' })
       .then(r => r.ok ? r.json() : null)
       .then(d => {

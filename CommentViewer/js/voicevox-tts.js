@@ -122,33 +122,41 @@ async function loadVoicevoxSpeakers() {
   }
 
   if (speakersList && speakersList.length > 0) {
-    dotVoicevox.className = 'dot ok';
-    dotVoicevox.title = `VOICEVOX 接続完了 (${speakersList.length}スタイル)`;
-    const currentVal = String(settings.speaker_id || selSpeaker.value || '3');
-    selSpeaker.innerHTML = '';
-    speakersList.forEach(sp => {
-      const opt = document.createElement('option');
-      opt.value = String(sp.id);
-      opt.textContent = sp.name;
-      selSpeaker.appendChild(opt);
-    });
-    if (Array.from(selSpeaker.options).some(o => o.value === currentVal)) {
-      selSpeaker.value = currentVal;
+    if (dotVoicevox) {
+      dotVoicevox.className = 'dot ok';
+      dotVoicevox.title = `VOICEVOX 接続完了 (${speakersList.length}スタイル)`;
+    }
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ voicevox: 'ok' });
+    if (selSpeaker) {
+      const currentVal = String(settings.speaker_id || selSpeaker.value || '3');
+      selSpeaker.innerHTML = '';
+      speakersList.forEach(sp => {
+        const opt = document.createElement('option');
+        opt.value = String(sp.id);
+        opt.textContent = sp.name;
+        selSpeaker.appendChild(opt);
+      });
+      if (Array.from(selSpeaker.options).some(o => o.value === currentVal)) {
+        selSpeaker.value = currentVal;
+      }
     }
   } else {
-    dotVoicevox.className = 'dot warn';
-    dotVoicevox.title = 'VOICEVOX未起動 (起動検知で自動接続します)';
+    if (dotVoicevox) {
+      dotVoicevox.className = 'dot warn';
+      dotVoicevox.title = 'VOICEVOX未起動 (起動検知で自動接続します)';
+    }
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ voicevox: 'warn' });
   }
 }
 
 // VOICEVOX が後から起動された場合でも自動で話者リストを取得して緑ドットにする定期チェック
 setInterval(() => {
-  if (!dotVoicevox.classList.contains('ok')) {
+  if (typeof viewerStatus === 'undefined' || viewerStatus.voicevox !== 'ok') {
     loadVoicevoxSpeakers();
   }
 }, 6000);
 
-btnReloadSpeakers.addEventListener('click', loadVoicevoxSpeakers);
+if (btnReloadSpeakers) btnReloadSpeakers.addEventListener('click', loadVoicevoxSpeakers);
 
 function sanitizeUsernameForSpeech(name) {
   if (!name) return '';
@@ -238,7 +246,8 @@ async function processTtsQueue() {
 
   try {
     const blob = await synthesizeAudioBlob(nextText);
-    dotVoicevox.className = 'dot ok';
+    if (dotVoicevox) dotVoicevox.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ voicevox: 'ok' });
     const audioUrl = URL.createObjectURL(blob);
     const audio = new Audio(audioUrl);
     await new Promise((resolve) => {
@@ -259,7 +268,8 @@ async function processTtsQueue() {
       audio.play().catch(cleanup);
     });
   } catch (e) {
-    dotVoicevox.className = 'dot warn';
+    if (dotVoicevox) dotVoicevox.className = 'dot warn';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ voicevox: 'warn' });
     console.warn('VOICEVOX TTS skipped:', e);
   } finally {
     isPlayingTts = false;

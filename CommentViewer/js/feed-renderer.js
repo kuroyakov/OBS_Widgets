@@ -193,6 +193,91 @@ function appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapanes
   }
 }
 
+// ユーザー台帳キャッシュ（呼び方解決用・読み上げ専用、画面表示名には使わない）
+const userLedgerMap = new Map();
+
+function resolveLedgerUserId(platform, userLogin, authorChannelId) {
+  const plat = String(platform || '').trim().toLowerCase();
+  if (plat === 'twitch') {
+    return String(userLogin || '').trim().toLowerCase();
+  }
+  if (plat === 'youtube') {
+    return String(authorChannelId || '').trim();
+  }
+  return '';
+}
+
+function resolveSpokenUserName(platform, userId, fallbackDisplayName) {
+  const plat = String(platform || '').trim().toLowerCase();
+  if (plat && userId) {
+    const entry = userLedgerMap.get(`${plat}:${userId}`);
+    if (entry && typeof entry.call_name === 'string' && entry.call_name.trim()) {
+      return { name: entry.call_name.trim(), hasCallName: true };
+    }
+  }
+  return { name: sanitizeUsernameForSpeech(fallbackDisplayName), hasCallName: false };
+}
+
+function formatSpokenUserNameForComment(platform, userId, fallbackDisplayName) {
+  const { name, hasCallName } = resolveSpokenUserName(platform, userId, fallbackDisplayName);
+  return hasCallName ? name : `${name}さん`;
+}
+
+function replaceAlertUserName(text, userName, callName) {
+  if (!text || !callName || !userName) return text;
+  for (const pat of [`${userName} さん`, `${userName}さん`, userName]) {
+    const idx = text.indexOf(pat);
+    if (idx !== -1) {
+      return text.slice(0, idx) + callName + text.slice(idx + pat.length);
+    }
+  }
+  return text;
+}
+
+async function refreshUserLedger() {
+  try {
+    const fetcher = (typeof authFetch === 'function') ? authFetch : fetch;
+    const res = await fetcher(`${API_BASE}/api/comment-viewer/users`, { cache: 'no-store' });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!Array.isArray(data.users)) return false;
+    userLedgerMap.clear();
+    for (const u of data.users) {
+      if (u && u.platform && u.user_id) {
+        userLedgerMap.set(`${u.platform}:${u.user_id}`, u);
+      }
+    }
+    return true;
+  } catch (e) {
+    // 台帳取得失敗時もコメント表示・読み上げは継続する
+    return false;
+  }
+}
+
+refreshUserLedger();
+setInterval(refreshUserLedger, 60000);
+
+function reportUserVisitAsync(platform, userId, displayName, messageId) {
+  if (!platform || !userId || typeof authFetch !== 'function') return;
+  authFetch(`${API_BASE}/api/comment-viewer/users/visit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      platform,
+      user_id: userId,
+      display_name: displayName || '',
+      message_id: messageId || ''
+    })
+  })
+    .then((res) => (res && res.ok ? res.json() : null))
+    .then((data) => {
+      if (data && data.user && data.user.platform && data.user.user_id) {
+        userLedgerMap.set(`${data.user.platform}:${data.user.user_id}`, data.user);
+      }
+    })
+    .catch(() => {});
+}
+
 // 非同期翻訳待ちによるコメント表示順の逆転を防ぐ直列処理チェーン
 let chatProcessingChain = Promise.resolve();
 
@@ -207,6 +292,7 @@ async function processIncomingChatInternal({
   platform = 'twitch',
   messageId,
   userLogin,
+  authorChannelId,
   userName,
   userColor,
   avatarUrl,
@@ -215,6 +301,9 @@ async function processIncomingChatInternal({
   rawText = ''
 }) {
   if (messageId && markProcessed(messageId)) return;
+
+  const ledgerUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
+  reportUserVisitAsync(platform, ledgerUserId, userName, messageId);
 
   // Twitch でアバター未取得なら事前フェッチ（キャッシュがあれば即座にURLが入る）
   if (platform === 'twitch' && !avatarUrl) {
@@ -356,9 +445,9 @@ async function processIncomingChatInternal({
 
   // 3B. 変換済みの日本語テキストを VOICEVOX 読み上げへ流す
   if (finalJapaneseText) {
-    const spokenName = sanitizeUsernameForSpeech(userName);
+    const spokenName = formatSpokenUserNameForComment(platform, ledgerUserId, userName);
     const speech = settings.read_username
-      ? `${spokenName}さん。${finalJapaneseText}`
+      ? `${spokenName}。${finalJapaneseText}`
       : finalJapaneseText;
     enqueueTts(speech);
   }
@@ -378,6 +467,7 @@ async function handleIncomingAlert({
   ttsText = '',
   userName = '',
   userLogin = '',
+  authorChannelId = '',
   userColor = '',
   avatarUrl = '',
   badges = []
@@ -524,7 +614,15 @@ async function handleIncomingAlert({
   appendFeedElement(card);
 
   if (settings.read_alerts) {
-    const speech = ttsText || (finalInputJa ? `${titleText}。${finalInputJa}` : titleText);
+    const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
+    const entry = alertUserId ? userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`) : null;
+    const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
+    let speech = ttsText
+      ? replaceAlertUserName(ttsText, userName, callName)
+      : (() => {
+          const baseTitle = replaceAlertUserName(titleText, userName, callName);
+          return finalInputJa ? `${baseTitle}。${finalInputJa}` : baseTitle;
+        })();
     enqueueTts(speech);
   }
 }
@@ -668,4 +766,4 @@ async function runTestTrigger(kind) {
 document.querySelectorAll('[data-test]').forEach(btn => {
   btn.addEventListener('click', () => runTestTrigger(btn.getAttribute('data-test')));
 });
-btnClearFeed.addEventListener('click', () => { stage.innerHTML = ''; });
+if (btnClearFeed) btnClearFeed.addEventListener('click', () => { stage.innerHTML = ''; });

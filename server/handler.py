@@ -25,6 +25,20 @@ import urllib.parse
 from http.server import SimpleHTTPRequestHandler
 
 from . import config as _server_config
+try:
+    from .comment_viewer_users import (
+        delete_user as delete_comment_viewer_user,
+        list_users as list_comment_viewer_users,
+        record_visit as record_comment_viewer_visit,
+        upsert_user as upsert_comment_viewer_user,
+    )
+    _COMMENT_VIEWER_USERS_ENABLED = True
+except ImportError:
+    delete_comment_viewer_user = None
+    list_comment_viewer_users = None
+    record_comment_viewer_visit = None
+    upsert_comment_viewer_user = None
+    _COMMENT_VIEWER_USERS_ENABLED = False
 from .config import (
     PORT,
     TLS_PORT,
@@ -493,8 +507,42 @@ def _oauth_retry_guide_prefix():
     チャンネル不一致は「認可をやり直してください」(従来文言をそのまま維持する)。
     """
     if _CONTROLLER_ENABLED:
-        return "Controller の「⚙️ Twitch設定」から"
-    return "CommentViewer の管理パネルにある認可ボタンから"
+        return "Controller の「⚙️ Twitch設定」または CommentViewer 管理ページ (/CommentViewer/settings.html) から"
+    return "CommentViewer の管理ページ (/CommentViewer/settings.html) にある認可ボタンから"
+
+
+_comment_viewer_status_lock = threading.Lock()
+_comment_viewer_status = {
+    "irc": "unknown",
+    "eventsub": "unknown",
+    "voicevox": "unknown",
+    "translate": "unknown",
+    "scope_warning": False,
+    "updated_at": 0.0,
+}
+_viewer_settings_seq = 0
+_viewer_users_seq = 0
+_viewer_command_seq = 0
+_viewer_commands = []  # list of {"seq": int, "type": str, "testKind": str}
+_VALID_VIEWER_STATUS_VALUES = ("unknown", "ok", "warn", "err")
+_COMMENT_VIEWER_STATUS_TTL = 30.0
+
+
+def _get_comment_viewer_status_snapshot():
+    with _comment_viewer_status_lock:
+        snap = dict(_comment_viewer_status)
+        seq = _viewer_settings_seq
+        users_seq = _viewer_users_seq
+        commands = list(_viewer_commands)
+    now = time.time()
+    updated_at = float(snap.get("updated_at") or 0.0)
+    alive = updated_at > 0.0 and (now - updated_at) <= _COMMENT_VIEWER_STATUS_TTL
+    snap["alive"] = alive
+    snap["stale"] = not alive
+    snap["viewer_settings_seq"] = seq
+    snap["users_seq"] = users_seq
+    snap["commands"] = commands
+    return snap
 
 
 # --- Twitch OAuth の state 管理 (Issue #92) ---
@@ -724,6 +772,7 @@ _BLOCKED_STATIC_FILENAMES = frozenset({
     "voice_command_config.json",
     "subtitle_mute_link_state.json",
     "away_mic_mute_state.json",
+    "comment_viewer_users.json",
 })
 _BLOCKED_STATIC_FILENAME_PREFIXES = (
     "twitch_config.json.",
@@ -1067,12 +1116,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         basename = lower_path.rsplit("/", 1)[-1]
         path_segments = [seg for seg in lower_path.split("/") if seg]
         if (
-            basename in ("twitch_config.json", "launcher_config.json", "avatar_layouts.json", "pngtuber_config.json", "cubase_bridge_config.json", "voice_command_config.json", "subtitle_mute_link_state.json", "away_mic_mute_state.json")
+            basename in ("twitch_config.json", "launcher_config.json", "avatar_layouts.json", "pngtuber_config.json", "cubase_bridge_config.json", "voice_command_config.json", "subtitle_mute_link_state.json", "away_mic_mute_state.json", "comment_viewer_users.json")
             or basename.startswith("twitch_config.json.")
             or basename.startswith("pngtuber_config.json.")
             or basename.startswith("voice_command_config.json.")
             or basename.startswith("subtitle_mute_link_state.json.")
             or basename.startswith("away_mic_mute_state.json.")
+            or basename.startswith("comment_viewer_users.json.")
             or (path_segments and path_segments[0] in ("server", "server_modules", "certs", "logs", "tools"))
             or lower_path.endswith((".py", ".pyc", ".command", ".sh", ".lua", ".pem", ".key", ".jsonl"))
             or any(seg.startswith(".") and seg != ".well-known" for seg in path_segments)
@@ -1847,6 +1897,23 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
 
         # 11. 離席状態の現在値取得 (読み取り専用 GET)
+        if parsed.path == "/api/comment-viewer/users":
+            if self._is_null_origin():
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            if not self._can_write():
+                self.send_json({"error": "unauthorized: API token required"}, 401)
+                return
+            if not _COMMENT_VIEWER_USERS_ENABLED or list_comment_viewer_users is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
+            self.send_json({"users": list_comment_viewer_users()})
+            return
+
+        if parsed.path == "/api/comment-viewer/status":
+            self.send_json(_get_comment_viewer_status_snapshot())
+            return
+
         if parsed.path == "/api/away-state":
             if not _AWAY_STATE_ENABLED:
                 self.send_json({"error": "Not Found"}, 404)
@@ -2014,6 +2081,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/voice-command/test",
             "/api/away-state",
             "/api/tts/state",
+            "/api/comment-viewer/users/visit",
+            "/api/comment-viewer/users/update",
+            "/api/comment-viewer/users/delete",
+            "/api/comment-viewer/status",
+            "/api/comment-viewer/command",
         )
         if parsed.path in state_changing_paths and self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
@@ -2043,11 +2115,110 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/voice-command/test",
             "/api/away-state",
             "/api/tts/state",
+            "/api/comment-viewer/users/visit",
+            "/api/comment-viewer/users/update",
+            "/api/comment-viewer/users/delete",
+            "/api/comment-viewer/status",
+            "/api/comment-viewer/command",
         ) and (not json_valid or not isinstance(req_data, dict)):
             self.send_json({"error": "Invalid JSON body"}, 400)
             return
 
         # 0.35 離席状態の単一更新窓口 (Issue #75)
+        if parsed.path == "/api/comment-viewer/status":
+            validated = {}
+            for k in ("irc", "eventsub", "voicevox", "translate"):
+                if k in req_data:
+                    val = req_data[k]
+                    if not isinstance(val, str) or val.strip() not in _VALID_VIEWER_STATUS_VALUES:
+                        self.send_json({"error": f"invalid status value for {k}"}, 400)
+                        return
+                    validated[k] = val.strip()
+            if "scope_warning" in req_data:
+                if not isinstance(req_data["scope_warning"], bool):
+                    self.send_json({"error": "scope_warning must be a boolean"}, 400)
+                    return
+                validated["scope_warning"] = req_data["scope_warning"]
+            with _comment_viewer_status_lock:
+                _comment_viewer_status.update(validated)
+                _comment_viewer_status["updated_at"] = time.time()
+            self.send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/comment-viewer/command":
+            cmd_type = req_data.get("type")
+            if cmd_type not in ("test_trigger", "clear_feed"):
+                self.send_json({"error": "invalid command type"}, 400)
+                return
+            test_kind = str(req_data.get("testKind") or "").strip()[:64]
+            if cmd_type == "test_trigger" and not test_kind:
+                self.send_json({"error": "testKind is required"}, 400)
+                return
+            global _viewer_command_seq
+            with _comment_viewer_status_lock:
+                _viewer_command_seq += 1
+                _viewer_commands.append({"seq": _viewer_command_seq, "type": cmd_type, "testKind": test_kind})
+                if len(_viewer_commands) > 32:
+                    del _viewer_commands[:-32]
+            self.send_json({"ok": True, "seq": _viewer_command_seq})
+            return
+
+        if parsed.path == "/api/comment-viewer/users/visit":
+            if not _COMMENT_VIEWER_USERS_ENABLED or record_comment_viewer_visit is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
+            try:
+                entry, deduplicated = record_comment_viewer_visit(
+                    platform=req_data.get("platform"),
+                    user_id=req_data.get("user_id"),
+                    display_name=req_data.get("display_name", ""),
+                    message_id=req_data.get("message_id", ""),
+                )
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+                return
+            self.send_json({"ok": True, "user": entry, "deduplicated": deduplicated})
+            return
+
+        if parsed.path == "/api/comment-viewer/users/update":
+            if not _COMMENT_VIEWER_USERS_ENABLED or upsert_comment_viewer_user is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
+            try:
+                entry = upsert_comment_viewer_user(
+                    platform=req_data.get("platform"),
+                    user_id=req_data.get("user_id"),
+                    call_name=req_data.get("call_name"),
+                    memo=req_data.get("memo"),
+                    display_name=req_data.get("display_name"),
+                )
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+                return
+            global _viewer_users_seq
+            with _comment_viewer_status_lock:
+                _viewer_users_seq += 1
+            self.send_json({"ok": True, "user": entry})
+            return
+
+        if parsed.path == "/api/comment-viewer/users/delete":
+            if not _COMMENT_VIEWER_USERS_ENABLED or delete_comment_viewer_user is None:
+                self.send_json({"error": "comment_viewer_users is not available"}, 404)
+                return
+            try:
+                deleted = delete_comment_viewer_user(
+                    platform=req_data.get("platform"),
+                    user_id=req_data.get("user_id"),
+                )
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+                return
+            if deleted:
+                with _comment_viewer_status_lock:
+                    _viewer_users_seq += 1
+            self.send_json({"ok": True, "deleted": deleted})
+            return
+
         if parsed.path == "/api/away-state":
             if not _AWAY_STATE_ENABLED:
                 self.send_json({"error": "Not Found"}, 404)
@@ -2285,6 +2456,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         self.send_json({"error": str(exc)}, 400)
                         return
             config = save_twitch_config(req_data, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+            if isinstance(vs_in, dict):
+                global _viewer_settings_seq
+                with _comment_viewer_status_lock:
+                    _viewer_settings_seq += 1
             b_id = config.get("broadcaster_id")
             token_info = validate_twitch_token(config)
             if token_info.get("valid") and token_info.get("user_id"):
