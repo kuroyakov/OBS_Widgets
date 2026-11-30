@@ -291,7 +291,11 @@ PACKAGE_SPECS = {
         "pages": [
             {
                 "path": "CommentViewer/index.html",
-                "selectors": ["#viewer-stage", "#hud-panel", "#sel-theme"],
+                "selectors": ["#viewer-stage"],
+            },
+            {
+                "path": "CommentViewer/settings.html",
+                "selectors": ["#sel-theme", "#hud-log"],
             },
         ],
     },
