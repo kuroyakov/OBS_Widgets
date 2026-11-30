@@ -345,13 +345,15 @@ for (const rel of [
 ]) {
   vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), ctx, { filename: rel });
 }
-ctx.userLedgerMap.set('twitch:alice', { platform: 'twitch', user_id: 'alice', call_name: 'ありすちゃん' });
-if (ctx.formatSpokenUserNameForComment('twitch', 'alice', 'Alice') !== 'ありすちゃん') {
-  throw new Error('registered call_name must not append san');
-}
-if (ctx.formatSpokenUserNameForComment('twitch', 'bob', 'Bob') !== 'Bobさん') {
-  throw new Error('unregistered user must append san');
-}
+vm.runInContext(`
+  userLedgerMap.set('twitch:alice', { platform: 'twitch', user_id: 'alice', call_name: 'ありすちゃん' });
+  if (formatSpokenUserNameForComment('twitch', 'alice', 'Alice') !== 'ありすちゃん') {
+    throw new Error('registered call_name must not append san');
+  }
+  if (formatSpokenUserNameForComment('twitch', 'bob', 'Bob') !== 'Bobさん') {
+    throw new Error('unregistered user must append san');
+  }
+`, ctx);
 """
         proc = subprocess.run([node_bin, "-e", script, repo_root], capture_output=True, text=True, check=False, timeout=10)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
