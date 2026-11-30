@@ -2126,16 +2126,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         # 0.35 離席状態の単一更新窓口 (Issue #75)
         if parsed.path == "/api/comment-viewer/status":
+            validated = {}
+            for k in ("irc", "eventsub", "voicevox", "translate"):
+                if k in req_data:
+                    val = req_data[k]
+                    if not isinstance(val, str) or val.strip() not in _VALID_VIEWER_STATUS_VALUES:
+                        self.send_json({"error": f"invalid status value for {k}"}, 400)
+                        return
+                    validated[k] = val.strip()
+            if "scope_warning" in req_data:
+                if not isinstance(req_data["scope_warning"], bool):
+                    self.send_json({"error": "scope_warning must be a boolean"}, 400)
+                    return
+                validated["scope_warning"] = req_data["scope_warning"]
             with _comment_viewer_status_lock:
-                for k in ("irc", "eventsub", "voicevox", "translate"):
-                    if k in req_data:
-                        val = req_data[k]
-                        if not isinstance(val, str) or val.strip() not in _VALID_VIEWER_STATUS_VALUES:
-                            self.send_json({"error": f"invalid status value for {k}"}, 400)
-                            return
-                        _comment_viewer_status[k] = val.strip()
-                if "scope_warning" in req_data:
-                    _comment_viewer_status["scope_warning"] = bool(req_data["scope_warning"])
+                _comment_viewer_status.update(validated)
                 _comment_viewer_status["updated_at"] = time.time()
             self.send_json({"ok": True})
             return
@@ -2190,10 +2195,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             except ValueError as e:
                 self.send_json({"error": str(e)}, 400)
                 return
-            self.send_json({"ok": True, "user": entry})
             global _viewer_users_seq
             with _comment_viewer_status_lock:
                 _viewer_users_seq += 1
+            self.send_json({"ok": True, "user": entry})
             return
 
         if parsed.path == "/api/comment-viewer/users/delete":
@@ -2208,10 +2213,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             except ValueError as e:
                 self.send_json({"error": str(e)}, 400)
                 return
-            self.send_json({"ok": True, "deleted": deleted})
             if deleted:
                 with _comment_viewer_status_lock:
                     _viewer_users_seq += 1
+            self.send_json({"ok": True, "deleted": deleted})
             return
 
         if parsed.path == "/api/away-state":

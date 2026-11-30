@@ -4,8 +4,11 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest import mock
@@ -224,8 +227,10 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
             status, _ = self._req("POST", "/api/comment-viewer/status", {"irc": "ok"})
             self.assertEqual(status, 401)
 
-        # ホワイトリスト外のステータス値は 400
-        status, _ = self._req("POST", "/api/comment-viewer/status", {"irc": "bogus"})
+        # ホワイトリスト外のステータス値は 400 かつ部分更新されない
+        status, _ = self._req("POST", "/api/comment-viewer/status", {"irc": "ok", "eventsub": "bogus"})
+        self.assertEqual(status, 400)
+        status, _ = self._req("POST", "/api/comment-viewer/status", {"scope_warning": "false"})
         self.assertEqual(status, 400)
 
         status, body = self._req(
@@ -241,9 +246,25 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
         self.assertEqual(data["irc"], "ok")
         self.assertEqual(data["eventsub"], "ok")
 
+        # TTL 期限切れで alive=False, stale=True
+        with srv_handler._comment_viewer_status_lock:
+            srv_handler._comment_viewer_status["updated_at"] = time.time() - 60.0
+        status, body = self._req("GET", "/api/comment-viewer/status")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertFalse(data["alive"])
+        self.assertTrue(data["stale"])
+
         # .corrupt.* 静的アクセスは 403 遮断
         status, _ = self._req("GET", "/comment_viewer_users.json.corrupt.123")
         self.assertEqual(status, 403)
+
+        # /api/comment-viewer/command の 401 / 400 / 200
+        with mock.patch.object(srv_handler.UnifiedWidgetHandler, "_can_write", return_value=False):
+            status, _ = self._req("POST", "/api/comment-viewer/command", {"type": "clear_feed"})
+            self.assertEqual(status, 401)
+        status, _ = self._req("POST", "/api/comment-viewer/command", {"type": "invalid_cmd"})
+        self.assertEqual(status, 400)
 
         # コマンド送信が status に反映される
         status, body = self._req("POST", "/api/comment-viewer/command", {"type": "test_trigger", "testKind": "jp-chat"})
@@ -252,6 +273,72 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
         self.assertEqual(status, 200)
         cmds = json.loads(body)["commands"]
         self.assertTrue(any(c["type"] == "test_trigger" and c["testKind"] == "jp-chat" for c in cmds))
+
+    def test_viewer_settings_seq_only_increments_on_valid_save(self):
+        status, body = self._req("GET", "/api/comment-viewer/status")
+        self.assertEqual(status, 200)
+        seq_before = json.loads(body)["viewer_settings_seq"]
+
+        # バリデーション失敗時は seq が増えない
+        status, _ = self._req(
+            "POST",
+            "/api/twitch/save-config",
+            {"viewer_settings": {"voicevox_url": "ftp://invalid.example"}},
+        )
+        self.assertEqual(status, 400)
+        status, body = self._req("GET", "/api/comment-viewer/status")
+        self.assertEqual(json.loads(body)["viewer_settings_seq"], seq_before)
+
+        # 正常保存時は seq が増える
+        status, _ = self._req(
+            "POST",
+            "/api/twitch/save-config",
+            {"viewer_settings": {"theme": "comic"}},
+        )
+        self.assertEqual(status, 200)
+        status, body = self._req("GET", "/api/comment-viewer/status")
+        self.assertEqual(json.loads(body)["viewer_settings_seq"], seq_before + 1)
+
+    def test_hud_less_core_js_boots_without_errors(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed in PATH")
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const root = process.argv[1];
+const stageEl = { classList: { remove(){}, add(){}, contains(){ return false; } }, innerHTML: '', appendChild(){}, children: [] };
+const ctx = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams, Promise, Map, Set,
+  window: { location: { protocol: 'http:', search: '' }, addEventListener(){} },
+  document: {
+    getElementById: (id) => (id === 'viewer-stage' ? stageEl : null),
+    body: { classList: { remove(){}, add(){} } },
+    createElement: () => ({ className: '', style: {}, appendChild(){}, setAttribute(){} })
+  },
+  localStorage: { getItem: () => null, setItem(){}, removeItem(){} },
+  fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  authFetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  BroadcastChannel: function() { return { postMessage(){}, close(){} }; }
+};
+ctx.window.document = ctx.document;
+vm.createContext(ctx);
+for (const rel of [
+  'CommentViewer/js/state-settings.js',
+  'CommentViewer/js/feed-logger.js',
+  'CommentViewer/js/translator-jimaku.js',
+  'CommentViewer/js/voicevox-tts.js',
+  'CommentViewer/js/feed-renderer.js',
+  'CommentViewer/js/twitch-client.js',
+  'CommentViewer/js/youtube-poller.js'
+]) {
+  vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), ctx, { filename: rel });
+}
+"""
+        proc = subprocess.run([node_bin, "-e", script, repo_root], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 if __name__ == "__main__":

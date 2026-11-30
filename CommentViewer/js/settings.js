@@ -216,24 +216,6 @@ async function pollYouTubeStatus() {
   }
 }
 
-async function pollVoicevoxStatus() {
-  try {
-    const res = await fetch(`${API_BASE}/api/voicevox/status`, { cache: 'no-store' });
-    if (!res.ok) {
-      setDot(dotVoicevox, 'warn', 'VOICEVOX 未起動');
-      return;
-    }
-    const data = await res.json();
-    if (Array.isArray(data.speakers) && data.speakers.length > 0) {
-      setDot(dotVoicevox, 'ok', `VOICEVOX 接続済み (${data.speakers.length}話者)`);
-    } else {
-      setDot(dotVoicevox, 'warn', 'VOICEVOX 応答あり');
-    }
-  } catch (e) {
-    setDot(dotVoicevox, 'warn', 'VOICEVOX 未接続');
-  }
-}
-
 async function reloadSpeakers() {
   try {
     const res = await fetch(`${API_BASE}/api/voicevox/speakers`, { cache: 'no-store' });
@@ -341,33 +323,34 @@ if (btnResetJimakuLang) {
   });
 }
 
+async function sendViewerCommand(payload, successMsg) {
+  try {
+    const res = await authFetch(`${API_BASE}/api/comment-viewer/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      setLog(`⚠️ コマンド送信に失敗しました (HTTP ${res.status})`);
+      return;
+    }
+    setLog(successMsg);
+  } catch (e) {
+    setLog(`⚠️ コマンド送信エラー: ${e.message}`);
+  }
+}
+
 document.querySelectorAll('[data-test]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const testKind = btn.getAttribute('data-test');
     if (!testKind) return;
-    if (controlChannel) {
-      controlChannel.postMessage({ type: 'test_trigger', testKind });
-    }
-    authFetch(`${API_BASE}/api/comment-viewer/command`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'test_trigger', testKind })
-    }).catch(() => {});
-    setLog(`🧪 テスト発火を送信しました: ${testKind}`);
+    sendViewerCommand({ type: 'test_trigger', testKind }, `🧪 テスト発火を送信しました: ${testKind}`);
   });
 });
 
 if (btnClearFeed) {
   btnClearFeed.addEventListener('click', () => {
-    if (controlChannel) {
-      controlChannel.postMessage({ type: 'clear_feed' });
-    }
-    authFetch(`${API_BASE}/api/comment-viewer/command`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'clear_feed' })
-    }).catch(() => {});
-    setLog('🧹 画面クリアを送信しました');
+    sendViewerCommand({ type: 'clear_feed' }, '🧹 画面クリアを送信しました');
   });
 }
 

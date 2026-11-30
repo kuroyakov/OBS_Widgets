@@ -644,7 +644,6 @@ function normalizeJimakuLang(rawCode) {
 }
 
 function renderJimakuLangStatus() {
-  if (!lblJimakuLang) return;
   const now = Date.now();
   if (jimakuLangState.lastForeignCommentMs > 0) {
     const elapsed = now - jimakuLangState.lastForeignCommentMs;
@@ -653,6 +652,7 @@ function renderJimakuLangStatus() {
       notifyForeignCommentToJimakuChan('en', true);
       return;
     }
+    if (!lblJimakuLang) return;
     const remSec = Math.max(0, Math.ceil((JIMAKU_TIMEOUT_MS - elapsed) / 1000));
     const m = Math.floor(remSec / 60);
     const s = remSec % 60;
@@ -660,6 +660,7 @@ function renderJimakuLangStatus() {
     lblJimakuLang.textContent = `🎬 字幕ちゃん翻訳: ${jaName} (${jimakuLangState.lang.toUpperCase()}) ⏱ ${m}:${String(s).padStart(2, '0')}`;
     lblJimakuLang.style.color = '#fde047';
   } else {
+    if (!lblJimakuLang) return;
     lblJimakuLang.textContent = '🎬 字幕ちゃん翻訳: 英語 (EN / デフォルト)';
     lblJimakuLang.style.color = '#7dd3fc';
   }

@@ -222,17 +222,19 @@ async function refreshUserLedger() {
   try {
     const fetcher = (typeof authFetch === 'function') ? authFetch : fetch;
     const res = await fetcher(`${API_BASE}/api/comment-viewer/users`, { cache: 'no-store' });
-    if (!res.ok) return;
+    if (!res.ok) return false;
     const data = await res.json();
-    if (!Array.isArray(data.users)) return;
+    if (!Array.isArray(data.users)) return false;
     userLedgerMap.clear();
     for (const u of data.users) {
       if (u && u.platform && u.user_id) {
         userLedgerMap.set(`${u.platform}:${u.user_id}`, u);
       }
     }
+    return true;
   } catch (e) {
     // 台帳取得失敗時もコメント表示・読み上げは継続する
+    return false;
   }
 }
 
@@ -596,19 +598,20 @@ async function handleIncomingAlert({
   appendFeedElement(card);
 
   if (settings.read_alerts) {
-    const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
-    const entry = alertUserId ? userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`) : null;
-    const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
-    let baseTitle = ttsText || titleText;
-    if (callName && userName) {
-      const idx = baseTitle.indexOf(userName);
-      if (idx !== -1) {
-        baseTitle = baseTitle.slice(0, idx) + callName + baseTitle.slice(idx + userName.length);
+    let speech = ttsText;
+    if (!speech) {
+      const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
+      const entry = alertUserId ? userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`) : null;
+      const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
+      let baseTitle = titleText;
+      if (callName && userName) {
+        const idx = baseTitle.indexOf(userName);
+        if (idx !== -1) {
+          baseTitle = baseTitle.slice(0, idx) + callName + baseTitle.slice(idx + userName.length);
+        }
       }
+      speech = finalInputJa ? `${baseTitle}。${finalInputJa}` : baseTitle;
     }
-    const speech = ttsText
-      ? baseTitle
-      : (finalInputJa ? `${baseTitle}。${finalInputJa}` : baseTitle);
     enqueueTts(speech);
   }
 }

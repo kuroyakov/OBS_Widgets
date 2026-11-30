@@ -108,10 +108,6 @@ try {
     const data = ev.data || {};
     if (data.type === 'update_settings' && data.settings) {
       applySettingsToUI(data.settings, false);
-    } else if (data.type === 'test_trigger' && data.testKind) {
-      runTestTrigger(data.testKind);
-    } else if (data.type === 'clear_feed') {
-      stage.innerHTML = '';
     } else if (data.type === 'users_updated') {
       if (typeof refreshUserLedger === 'function') refreshUserLedger();
     }
@@ -183,9 +179,11 @@ async function syncSettingsFromServerIfChanged() {
     const usersSeq = typeof data.users_seq === 'number' ? data.users_seq : -1;
     if (usersSeq > 0 && usersSeq !== lastKnownUsersSeq) {
       if (typeof refreshUserLedger === 'function') {
-        await refreshUserLedger();
+        const ok = await refreshUserLedger();
+        if (ok) lastKnownUsersSeq = usersSeq;
+      } else {
+        lastKnownUsersSeq = usersSeq;
       }
-      lastKnownUsersSeq = usersSeq;
     }
 
     if (Array.isArray(data.commands)) {
