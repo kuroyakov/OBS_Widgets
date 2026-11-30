@@ -311,7 +311,8 @@ const path = require('path');
 const root = process.argv[1];
 const stageEl = { classList: { remove(){}, add(){}, contains(){ return false; } }, innerHTML: '', appendChild(){}, children: [] };
 const ctx = {
-  console, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams, Promise, Map, Set,
+  console, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams, URL, AbortController, Promise, Map, Set,
+  WebSocket: function() { return { readyState: 3, close(){}, send(){} }; },
   window: {
     location: { protocol: 'http:', search: '' },
     addEventListener(){},
