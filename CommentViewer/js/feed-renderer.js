@@ -212,10 +212,15 @@ function resolveSpokenUserName(platform, userId, fallbackDisplayName) {
   if (plat && userId) {
     const entry = userLedgerMap.get(`${plat}:${userId}`);
     if (entry && typeof entry.call_name === 'string' && entry.call_name.trim()) {
-      return entry.call_name.trim();
+      return { name: entry.call_name.trim(), hasCallName: true };
     }
   }
-  return sanitizeUsernameForSpeech(fallbackDisplayName);
+  return { name: sanitizeUsernameForSpeech(fallbackDisplayName), hasCallName: false };
+}
+
+function formatSpokenUserNameForComment(platform, userId, fallbackDisplayName) {
+  const { name, hasCallName } = resolveSpokenUserName(platform, userId, fallbackDisplayName);
+  return hasCallName ? name : `${name}さん`;
 }
 
 async function refreshUserLedger() {
@@ -429,9 +434,9 @@ async function processIncomingChatInternal({
 
   // 3B. 変換済みの日本語テキストを VOICEVOX 読み上げへ流す
   if (finalJapaneseText) {
-    const spokenName = resolveSpokenUserName(platform, ledgerUserId, userName);
+    const spokenName = formatSpokenUserNameForComment(platform, ledgerUserId, userName);
     const speech = settings.read_username
-      ? `${spokenName}さん。${finalJapaneseText}`
+      ? `${spokenName}。${finalJapaneseText}`
       : finalJapaneseText;
     enqueueTts(speech);
   }
@@ -605,9 +610,12 @@ async function handleIncomingAlert({
       const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
       let baseTitle = titleText;
       if (callName && userName) {
-        const idx = baseTitle.indexOf(userName);
-        if (idx !== -1) {
-          baseTitle = baseTitle.slice(0, idx) + callName + baseTitle.slice(idx + userName.length);
+        for (const pat of [`${userName} さん`, `${userName}さん`, userName]) {
+          const idx = baseTitle.indexOf(pat);
+          if (idx !== -1) {
+            baseTitle = baseTitle.slice(0, idx) + callName + baseTitle.slice(idx + pat.length);
+            break;
+          }
         }
       }
       speech = finalInputJa ? `${baseTitle}。${finalInputJa}` : baseTitle;
