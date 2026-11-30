@@ -311,7 +311,9 @@ const path = require('path');
 const root = process.argv[1];
 const stageEl = { classList: { remove(){}, add(){}, contains(){ return false; } }, innerHTML: '', appendChild(){}, children: [] };
 const ctx = {
-  console, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams, URL, AbortController, Promise, Map, Set,
+  console,
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  URLSearchParams, URL, AbortController, Promise, Map, Set,
   WebSocket: function() { return { readyState: 3, close(){}, send(){} }; },
   window: {
     location: { protocol: 'http:', search: '' },
@@ -344,7 +346,7 @@ for (const rel of [
   vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), ctx, { filename: rel });
 }
 """
-        proc = subprocess.run([node_bin, "-e", script, repo_root], capture_output=True, text=True, check=False)
+        proc = subprocess.run([node_bin, "-e", script, repo_root], capture_output=True, text=True, check=False, timeout=10)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
