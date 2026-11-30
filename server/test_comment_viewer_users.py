@@ -312,7 +312,11 @@ const root = process.argv[1];
 const stageEl = { classList: { remove(){}, add(){}, contains(){ return false; } }, innerHTML: '', appendChild(){}, children: [] };
 const ctx = {
   console, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams, Promise, Map, Set,
-  window: { location: { protocol: 'http:', search: '' }, addEventListener(){} },
+  window: {
+    location: { protocol: 'http:', search: '' },
+    addEventListener(){},
+    OBSWidgetsClient: { createManagedObsClient: () => ({ connect(){}, disconnect(){}, call: async () => ({}) }) }
+  },
   document: {
     getElementById: (id) => (id === 'viewer-stage' ? stageEl : null),
     body: { classList: { remove(){}, add(){} } },
