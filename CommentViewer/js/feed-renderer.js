@@ -602,24 +602,27 @@ async function handleIncomingAlert({
 
   appendFeedElement(card);
 
-  if (settings.read_alerts) {
-    let speech = ttsText;
-    if (!speech) {
-      const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
-      const entry = alertUserId ? userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`) : null;
-      const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
-      let baseTitle = titleText;
-      if (callName && userName) {
-        for (const pat of [`${userName} さん`, `${userName}さん`, userName]) {
-          const idx = baseTitle.indexOf(pat);
-          if (idx !== -1) {
-            baseTitle = baseTitle.slice(0, idx) + callName + baseTitle.slice(idx + pat.length);
-            break;
-          }
-        }
-      }
-      speech = finalInputJa ? `${baseTitle}。${finalInputJa}` : baseTitle;
+function replaceAlertUserName(text, userName, callName) {
+  if (!text || !callName || !userName) return text;
+  for (const pat of [`${userName} さん`, `${userName}さん`, userName]) {
+    const idx = text.indexOf(pat);
+    if (idx !== -1) {
+      return text.slice(0, idx) + callName + text.slice(idx + pat.length);
     }
+  }
+  return text;
+}
+
+  if (settings.read_alerts) {
+    const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
+    const entry = alertUserId ? userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`) : null;
+    const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
+    let speech = ttsText
+      ? replaceAlertUserName(ttsText, userName, callName)
+      : (() => {
+          const baseTitle = replaceAlertUserName(titleText, userName, callName);
+          return finalInputJa ? `${baseTitle}。${finalInputJa}` : baseTitle;
+        })();
     enqueueTts(speech);
   }
 }

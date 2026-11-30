@@ -353,6 +353,9 @@ vm.runInContext(`
   if (formatSpokenUserNameForComment('twitch', 'bob', 'Bob') !== 'Bobさん') {
     throw new Error('unregistered user must append san');
   }
+  if (replaceAlertUserName('Aliceさんがチャンネルポイントを使いました', 'Alice', 'ありすちゃん') !== 'ありすちゃんがチャンネルポイントを使いました') {
+    throw new Error('ttsText alert must replace userName+san with call_name');
+  }
 `, ctx);
 """
         proc = subprocess.run([node_bin, "-e", script, repo_root], capture_output=True, text=True, check=False, timeout=10)
