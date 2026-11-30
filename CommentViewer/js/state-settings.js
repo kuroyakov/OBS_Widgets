@@ -125,6 +125,62 @@ try {
   };
 } catch (e) {}
 
+let viewerStatus = {
+  irc: 'unknown',
+  eventsub: 'unknown',
+  voicevox: 'unknown',
+  translate: 'ok',
+  scope_warning: false
+};
+let lastKnownSettingsSeq = -1;
+let statusReportTimer = null;
+
+function reportViewerStatusToServer() {
+  if (typeof authFetch !== 'function') return;
+  authFetch(`${API_BASE}/api/comment-viewer/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(viewerStatus)
+  }).catch(() => {});
+}
+
+function updateViewerStatus(partial) {
+  let changed = false;
+  for (const [k, v] of Object.entries(partial || {})) {
+    if (viewerStatus[k] !== v) {
+      viewerStatus[k] = v;
+      changed = true;
+    }
+  }
+  if (changed) {
+    if (statusReportTimer) clearTimeout(statusReportTimer);
+    statusReportTimer = setTimeout(reportViewerStatusToServer, 150);
+  }
+}
+
+setInterval(reportViewerStatusToServer, 10000);
+
+async function syncSettingsFromServerIfChanged() {
+  try {
+    const res = await fetch(`${API_BASE}/api/comment-viewer/status`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const seq = typeof data.viewer_settings_seq === 'number' ? data.viewer_settings_seq : -1;
+    if (seq > 0 && seq !== lastKnownSettingsSeq) {
+      lastKnownSettingsSeq = seq;
+      const cfgRes = await fetch(`${API_BASE}/api/config`, { cache: 'no-store' });
+      if (cfgRes.ok) {
+        const cfg = await cfgRes.json();
+        if (cfg && cfg.viewer_settings) {
+          applySettingsToUI(cfg.viewer_settings, false);
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+setInterval(syncSettingsFromServerIfChanged, 5000);
+
 function setLog(text) {
   if (hudLog) hudLog.textContent = text;
   if (controlChannel) {
@@ -179,26 +235,5 @@ function applySettingsToUI(newSettings, saveRemote = true) {
   }
 }
 
-function onSettingInputChanged() {
-  const chosenTheme = selTheme ? selTheme.value : settings.theme;
-  try {
-    localStorage.setItem('theme_explicitly_selected', '1');
-  } catch (e) {}
-
-  applySettingsToUI({
-    theme: chosenTheme,
-    tts_enabled: chkTtsEnabled.checked,
-    translate_enabled: chkTranslateEnabled.checked,
-    speaker_id: parseInt(selSpeaker.value, 10) || 3,
-    tts_speed: parseFloat(rngSpeed.value) || 1.05,
-    tts_volume: parseFloat(rngVolume.value) || 1.0,
-    read_username: chkReadUser.checked,
-    read_alerts: chkReadAlerts.checked
-  }, true);
-}
-
-[selTheme, chkTtsEnabled, chkTranslateEnabled, selSpeaker, rngSpeed, rngVolume, chkReadUser, chkReadAlerts].filter(Boolean).forEach(el => {
-  el.addEventListener('change', onSettingInputChanged);
-});
 if (rngSpeed) rngSpeed.addEventListener('input', () => { if (lblSpeed) lblSpeed.textContent = Number(rngSpeed.value).toFixed(2); });
 if (rngVolume) rngVolume.addEventListener('input', () => { if (lblVolume) lblVolume.textContent = Number(rngVolume.value).toFixed(1); });

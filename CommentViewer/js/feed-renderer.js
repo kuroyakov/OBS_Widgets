@@ -196,10 +196,10 @@ function appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapanes
 // ユーザー台帳キャッシュ（呼び方解決用・読み上げ専用、画面表示名には使わない）
 const userLedgerMap = new Map();
 
-function resolveLedgerUserId(platform, userLogin, authorChannelId, userName) {
+function resolveLedgerUserId(platform, userLogin, authorChannelId) {
   const plat = String(platform || '').trim().toLowerCase();
   if (plat === 'twitch') {
-    return String(userLogin || userName || '').trim().toLowerCase();
+    return String(userLogin || '').trim().toLowerCase();
   }
   if (plat === 'youtube') {
     return String(authorChannelId || '').trim();
@@ -283,7 +283,7 @@ async function processIncomingChatInternal({
 }) {
   if (messageId && markProcessed(messageId)) return;
 
-  const ledgerUserId = resolveLedgerUserId(platform, userLogin, authorChannelId, userName);
+  const ledgerUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
   reportUserVisitAsync(platform, ledgerUserId, userName, messageId);
 
   // Twitch でアバター未取得なら事前フェッチ（キャッシュがあれば即座にURLが入る）
@@ -595,14 +595,16 @@ async function handleIncomingAlert({
   appendFeedElement(card);
 
   if (settings.read_alerts) {
-    let speech = ttsText || (finalInputJa ? `${titleText}。${finalInputJa}` : titleText);
-    const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId, userName);
-    if (alertUserId && userName) {
-      const entry = userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`);
-      if (entry && typeof entry.call_name === 'string' && entry.call_name.trim()) {
-        speech = speech.split(userName).join(entry.call_name.trim());
-      }
+    const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
+    const entry = alertUserId ? userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`) : null;
+    const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
+    let baseTitle = ttsText || titleText;
+    if (callName && userName && baseTitle.includes(userName)) {
+      baseTitle = baseTitle.split(userName).join(callName);
     }
+    const speech = ttsText
+      ? baseTitle
+      : (finalInputJa ? `${baseTitle}。${finalInputJa}` : baseTitle);
     enqueueTts(speech);
   }
 }
@@ -746,4 +748,4 @@ async function runTestTrigger(kind) {
 document.querySelectorAll('[data-test]').forEach(btn => {
   btn.addEventListener('click', () => runTestTrigger(btn.getAttribute('data-test')));
 });
-btnClearFeed.addEventListener('click', () => { stage.innerHTML = ''; });
+if (btnClearFeed) btnClearFeed.addEventListener('click', () => { stage.innerHTML = ''; });

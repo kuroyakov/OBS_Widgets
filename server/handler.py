@@ -511,6 +511,32 @@ def _oauth_retry_guide_prefix():
     return "CommentViewer の管理ページ (/CommentViewer/settings.html) にある認可ボタンから"
 
 
+_comment_viewer_status_lock = threading.Lock()
+_comment_viewer_status = {
+    "irc": "unknown",
+    "eventsub": "unknown",
+    "voicevox": "unknown",
+    "translate": "unknown",
+    "scope_warning": False,
+    "updated_at": 0.0,
+}
+_viewer_settings_seq = 0
+_COMMENT_VIEWER_STATUS_TTL = 30.0
+
+
+def _get_comment_viewer_status_snapshot():
+    with _comment_viewer_status_lock:
+        snap = dict(_comment_viewer_status)
+        seq = _viewer_settings_seq
+    now = time.time()
+    updated_at = float(snap.get("updated_at") or 0.0)
+    alive = updated_at > 0.0 and (now - updated_at) <= _COMMENT_VIEWER_STATUS_TTL
+    snap["alive"] = alive
+    snap["stale"] = not alive
+    snap["viewer_settings_seq"] = seq
+    return snap
+
+
 # --- Twitch OAuth の state 管理 (Issue #92) ---
 # 認可開始時に推測困難な state を発行し、コールバックで一度だけ照合することで、
 # 他者の認可コード／トークンを保存させられるログイン CSRF を防ぐ。
@@ -1088,6 +1114,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             or basename.startswith("voice_command_config.json.")
             or basename.startswith("subtitle_mute_link_state.json.")
             or basename.startswith("away_mic_mute_state.json.")
+            or basename.startswith("comment_viewer_users.json.")
             or (path_segments and path_segments[0] in ("server", "server_modules", "certs", "logs", "tools"))
             or lower_path.endswith((".py", ".pyc", ".command", ".sh", ".lua", ".pem", ".key", ".jsonl"))
             or any(seg.startswith(".") and seg != ".well-known" for seg in path_segments)
@@ -1863,10 +1890,20 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         # 11. 離席状態の現在値取得 (読み取り専用 GET)
         if parsed.path == "/api/comment-viewer/users":
+            if self._is_null_origin():
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            if not self._can_write():
+                self.send_json({"error": "unauthorized: API token required"}, 401)
+                return
             if not _COMMENT_VIEWER_USERS_ENABLED or list_comment_viewer_users is None:
                 self.send_json({"error": "comment_viewer_users is not available"}, 404)
                 return
             self.send_json({"users": list_comment_viewer_users()})
+            return
+
+        if parsed.path == "/api/comment-viewer/status":
+            self.send_json(_get_comment_viewer_status_snapshot())
             return
 
         if parsed.path == "/api/away-state":
@@ -2039,6 +2076,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/users/visit",
             "/api/comment-viewer/users/update",
             "/api/comment-viewer/users/delete",
+            "/api/comment-viewer/status",
         )
         if parsed.path in state_changing_paths and self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
@@ -2071,11 +2109,23 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/users/visit",
             "/api/comment-viewer/users/update",
             "/api/comment-viewer/users/delete",
+            "/api/comment-viewer/status",
         ) and (not json_valid or not isinstance(req_data, dict)):
             self.send_json({"error": "Invalid JSON body"}, 400)
             return
 
         # 0.35 離席状態の単一更新窓口 (Issue #75)
+        if parsed.path == "/api/comment-viewer/status":
+            with _comment_viewer_status_lock:
+                for k in ("irc", "eventsub", "voicevox", "translate"):
+                    if k in req_data and isinstance(req_data[k], str):
+                        _comment_viewer_status[k] = req_data[k].strip()[:32]
+                if "scope_warning" in req_data:
+                    _comment_viewer_status["scope_warning"] = bool(req_data["scope_warning"])
+                _comment_viewer_status["updated_at"] = time.time()
+            self.send_json({"ok": True})
+            return
+
         if parsed.path == "/api/comment-viewer/users/visit":
             if not _COMMENT_VIEWER_USERS_ENABLED or record_comment_viewer_visit is None:
                 self.send_json({"error": "comment_viewer_users is not available"}, 404)
@@ -2352,6 +2402,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": str(exc)}, 400)
                     return
             vs_in = req_data.get("viewer_settings")
+            if isinstance(vs_in, dict):
+                global _viewer_settings_seq
+                with _comment_viewer_status_lock:
+                    _viewer_settings_seq += 1
             if isinstance(vs_in, dict) and "voicevox_url" in vs_in:
                 vv_raw = vs_in["voicevox_url"]
                 if vv_raw is None or (isinstance(vv_raw, str) and not vv_raw.strip()):

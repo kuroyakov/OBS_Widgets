@@ -156,21 +156,39 @@ if (rngVolume) rngVolume.addEventListener('input', () => { if (lblVolume) lblVol
 
 async function loadTwitchConfig() {
   try {
-    const res = await fetch(`${API_BASE}/api/twitch/config`, { cache: 'no-store' });
+    const res = await fetch(`${API_BASE}/api/config`, { cache: 'no-store' });
     if (!res.ok) return;
     const cfg = await res.json();
     if (cfg.viewer_settings && typeof cfg.viewer_settings === 'object') {
       applySettingsToForm(cfg.viewer_settings);
     }
-    const hasChannel = Boolean(cfg.channel_name);
-    const hasToken = Boolean(cfg.access_token || cfg.has_access_token);
-    setDot(dotIrc, hasChannel ? 'ok' : 'warn', hasChannel ? `Twitch: ${cfg.channel_name}` : 'チャンネル未設定');
-    setDot(dotEventSub, hasToken ? 'ok' : 'warn', hasToken ? 'トークン設定済み' : 'トークン未設定');
-    if (scopeWarningBox) {
-      scopeWarningBox.classList.toggle('visible', !hasToken);
-    }
     if (inpYtHandle && document.activeElement !== inpYtHandle && !inpYtHandle.dataset.edited) {
       inpYtHandle.value = cfg.youtube_video_id || cfg.youtube_handle || '@your_channel';
+    }
+  } catch (e) {
+    setLog(`⚠️ 設定読み込みエラー: ${e.message}`);
+  }
+}
+
+async function pollViewerStatus() {
+  try {
+    const res = await fetch(`${API_BASE}/api/comment-viewer/status`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const st = await res.json();
+    if (!st.alive) {
+      setDot(dotIrc, '', '本体未起動 / 応答なし (不明・停止)');
+      setDot(dotEventSub, '', '本体未起動 / 応答なし (不明・停止)');
+      setDot(dotVoicevox, '', '本体未起動 / 応答なし (不明・停止)');
+      setDot(dotTranslate, '', '本体未起動 / 応答なし (不明・停止)');
+      return;
+    }
+    const mapState = (s) => (s === 'ok' ? 'ok' : s === 'warn' ? 'warn' : s === 'err' ? 'err' : '');
+    setDot(dotIrc, mapState(st.irc), `Twitch IRC: ${st.irc}`);
+    setDot(dotEventSub, mapState(st.eventsub), `EventSub: ${st.eventsub}`);
+    setDot(dotVoicevox, mapState(st.voicevox), `VOICEVOX: ${st.voicevox}`);
+    setDot(dotTranslate, mapState(st.translate), `翻訳: ${st.translate}`);
+    if (scopeWarningBox) {
+      scopeWarningBox.classList.toggle('visible', Boolean(st.scope_warning));
     }
   } catch (e) {
     setDot(dotIrc, 'err', 'サーバー接続エラー');
@@ -224,12 +242,10 @@ async function reloadSpeakers() {
     const prev = selSpeaker.value;
     selSpeaker.innerHTML = '';
     for (const sp of data.speakers) {
-      for (const st of (sp.styles || [])) {
-        const opt = document.createElement('option');
-        opt.value = String(st.id);
-        opt.textContent = `${sp.name} (${st.name})`;
-        selSpeaker.appendChild(opt);
-      }
+      const opt = document.createElement('option');
+      opt.value = String(sp.id);
+      opt.textContent = sp.name || `${sp.speaker_name || ''} (${sp.style_name || ''})`;
+      selSpeaker.appendChild(opt);
     }
     if (prev) selSpeaker.value = prev;
     setLog('🔊 VOICEVOX 話者リストを更新しました');
@@ -242,7 +258,7 @@ if (btnReloadSpeakers) btnReloadSpeakers.addEventListener('click', reloadSpeaker
 
 if (btnOauthUpgrade) {
   btnOauthUpgrade.addEventListener('click', () => {
-    window.open(`${API_BASE}/api/twitch/oauth/start`, '_blank', 'width=540,height=720');
+    window.open(`${API_BASE}/api/twitch/auth`, '_blank', 'width=540,height=720');
   });
 }
 
@@ -252,28 +268,64 @@ if (inpYtHandle) {
 if (btnYtSave) {
   btnYtSave.addEventListener('click', async () => {
     const val = (inpYtHandle ? inpYtHandle.value : '').trim();
-    const res = await authFetch(`${API_BASE}/api/twitch/save-config`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ youtube_handle: val })
-    });
-    if (res.ok) {
+    const isVideoTarget = val.includes('youtube.com') || val.includes('youtu.be') || (!val.startsWith('@') && val.length === 11);
+    const body = isVideoTarget
+      ? { youtube_video_id: val }
+      : { youtube_handle: val, youtube_video_id: '' };
+    try {
+      const res = await authFetch(`${API_BASE}/api/twitch/save-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        setLog(`⚠️ YouTube 接続先の保存に失敗しました (HTTP ${res.status})`);
+        return;
+      }
       if (inpYtHandle) delete inpYtHandle.dataset.edited;
-      setLog(`▶️ YouTube 接続先を保存しました: ${val}`);
+      await authFetch(`${API_BASE}/api/youtube/reconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      setLog(`▶️ YouTube 接続先を保存・再接続しました: ${val}`);
       pollYouTubeStatus();
+    } catch (e) {
+      setLog(`⚠️ YouTube 接続先保存エラー: ${e.message}`);
     }
   });
 }
 if (btnYtReconnect) {
   btnYtReconnect.addEventListener('click', async () => {
-    await authFetch(`${API_BASE}/api/youtube/reconnect`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}'
-    });
-    setLog('🔄 YouTube Live の再検出を実行しました');
-    pollYouTubeStatus();
+    try {
+      const res = await authFetch(`${API_BASE}/api/youtube/reconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      if (!res.ok) {
+        setLog(`⚠️ YouTube 再検出に失敗しました (HTTP ${res.status})`);
+        return;
+      }
+      setLog('🔄 YouTube Live の再検出を実行しました');
+      pollYouTubeStatus();
+    } catch (e) {
+      setLog(`⚠️ YouTube 再検出エラー: ${e.message}`);
+    }
   });
+}
+
+async function pollSubtitleLang() {
+  try {
+    const res = await fetch(`${API_BASE}/api/subtitle/lang`, { cache: 'no-store' });
+    if (!res.ok || !lblJimakuLang) return;
+    const data = await res.json();
+    if (data && data.label) {
+      lblJimakuLang.textContent = data.label;
+    } else if (data && data.lang) {
+      lblJimakuLang.textContent = `現在: ${String(data.lang).toUpperCase()}`;
+    }
+  } catch (e) {}
 }
 
 if (btnResetJimakuLang) {
@@ -372,7 +424,13 @@ function renderUsersTable() {
     tdMemo.appendChild(inpMemo);
 
     const tdStats = document.createElement('td');
-    tdStats.innerHTML = `<div>${Number(u.comment_count || 0)}回</div><div class="muted">${formatDateShort(u.last_seen_at)}</div>`;
+    const divCount = document.createElement('div');
+    divCount.textContent = `${Number(u.comment_count || 0)}回`;
+    const divDate = document.createElement('div');
+    divDate.className = 'muted';
+    divDate.textContent = formatDateShort(u.last_seen_at);
+    tdStats.appendChild(divCount);
+    tdStats.appendChild(divDate);
 
     const tdOps = document.createElement('td');
     tdOps.style.whiteSpace = 'nowrap';
@@ -419,34 +477,48 @@ async function loadUsers() {
 async function updateUser(platform, userId, callName, memo, displayName) {
   const payload = { platform, user_id: userId, call_name: callName, memo };
   if (displayName !== undefined) payload.display_name = displayName;
-  const res = await authFetch(`${API_BASE}/api/comment-viewer/users/update`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  if (res.ok) {
-    setLog(`✅ 台帳を更新しました: ${platform}:${userId}`);
-    if (controlChannel) {
-      try { controlChannel.postMessage({ type: 'users_updated' }); } catch (e) {}
+  try {
+    const res = await authFetch(`${API_BASE}/api/comment-viewer/users/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (res.ok) {
+      setLog(`✅ 台帳を更新しました: ${platform}:${userId}`);
+      if (controlChannel) {
+        try { controlChannel.postMessage({ type: 'users_updated' }); } catch (e) {}
+      }
+      await loadUsers();
+      return true;
     }
-    await loadUsers();
-  } else {
     setLog(`⚠️ 台帳の更新に失敗しました (HTTP ${res.status})`);
+    return false;
+  } catch (e) {
+    setLog(`⚠️ 台帳の更新エラー: ${e.message}`);
+    return false;
   }
 }
 
 async function deleteUser(platform, userId) {
-  const res = await authFetch(`${API_BASE}/api/comment-viewer/users/delete`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ platform, user_id: userId })
-  });
-  if (res.ok) {
-    setLog(`🗑️ 台帳から削除しました: ${platform}:${userId}`);
-    if (controlChannel) {
-      try { controlChannel.postMessage({ type: 'users_updated' }); } catch (e) {}
+  try {
+    const res = await authFetch(`${API_BASE}/api/comment-viewer/users/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform, user_id: userId })
+    });
+    if (res.ok) {
+      setLog(`🗑️ 台帳から削除しました: ${platform}:${userId}`);
+      if (controlChannel) {
+        try { controlChannel.postMessage({ type: 'users_updated' }); } catch (e) {}
+      }
+      await loadUsers();
+      return true;
     }
-    await loadUsers();
+    setLog(`⚠️ 台帳の削除に失敗しました (HTTP ${res.status})`);
+    return false;
+  } catch (e) {
+    setLog(`⚠️ 台帳の削除エラー: ${e.message}`);
+    return false;
   }
 }
 
@@ -459,8 +531,8 @@ if (formAddUser) {
     const callName = document.getElementById('add-call-name').value.trim();
     const memo = document.getElementById('add-memo').value.trim();
     if (!userId) return;
-    await updateUser(platform, userId, callName, memo, displayName);
-    formAddUser.reset();
+    const ok = await updateUser(platform, userId, callName, memo, displayName);
+    if (ok) formAddUser.reset();
   });
 }
 
@@ -470,8 +542,10 @@ if (btnRefreshUsers) btnRefreshUsers.addEventListener('click', loadUsers);
 
 // 初期ロード
 loadTwitchConfig();
+pollViewerStatus();
 pollYouTubeStatus();
-pollVoicevoxStatus();
+pollSubtitleLang();
 loadUsers();
+setInterval(pollViewerStatus, 5000);
 setInterval(pollYouTubeStatus, 10000);
-setInterval(pollVoicevoxStatus, 15000);
+setInterval(pollSubtitleLang, 10000);

@@ -63,10 +63,13 @@ class TestCommentViewerUsersUnit(unittest.TestCase):
             ledger.upsert_user("youtube", "UC123", call_name=123, users_file=self.users_file)
         self.assertFalse(os.path.exists(self.users_file))
 
-    def test_corrupt_json_file_is_tolerated(self):
+    def test_corrupt_json_file_is_backed_up_and_tolerated(self):
         with open(self.users_file, "w", encoding="utf-8") as f:
             f.write("{broken json")
         self.assertEqual(ledger.list_users(users_file=self.users_file), [])
+        self.assertFalse(os.path.exists(self.users_file))
+        backups = [n for n in os.listdir(self.tmpdir.name) if n.startswith("comment_viewer_users.json.corrupt.")]
+        self.assertEqual(len(backups), 1)
 
     def test_upsert_list_and_delete(self):
         ledger.upsert_user("youtube", "UC_1", call_name="ゆーちゅーぶさん", display_name="YT1", users_file=self.users_file)
@@ -150,15 +153,35 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
         return resp.status, data
 
     def test_crud_and_auth_boundary(self):
-        # 1. トークン必須（非ローカル扱い時）は 401 かつ副作用なし
+        # 1. トークン必須（非ローカル扱い時）は GET / POST とも 401 かつ副作用なし
         with mock.patch.object(srv_handler.UnifiedWidgetHandler, "_can_write", return_value=False):
+            status, _ = self._req("GET", "/api/comment-viewer/users")
+            self.assertEqual(status, 401)
             status, _ = self._req(
                 "POST",
                 "/api/comment-viewer/users/update",
                 {"platform": "twitch", "user_id": "denied_user", "call_name": "だめ"},
             )
             self.assertEqual(status, 401)
+            status, _ = self._req(
+                "POST",
+                "/api/comment-viewer/users/visit",
+                {"platform": "twitch", "user_id": "denied_user"},
+            )
+            self.assertEqual(status, 401)
+            status, _ = self._req(
+                "POST",
+                "/api/comment-viewer/users/delete",
+                {"platform": "twitch", "user_id": "denied_user"},
+            )
+            self.assertEqual(status, 401)
         self.assertEqual(ledger.list_users(users_file=self.users_file), [])
+
+        # 不正入力は 400
+        status, _ = self._req("POST", "/api/comment-viewer/users/visit", {"platform": "invalid", "user_id": "u1"})
+        self.assertEqual(status, 400)
+        status, _ = self._req("POST", "/api/comment-viewer/users/delete", {"platform": "twitch", "user_id": ""})
+        self.assertEqual(status, 400)
 
         # 2. 正常登録・一覧・削除
         status, body = self._req(
@@ -194,6 +217,20 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
         status, body = self._req("GET", "/CommentViewer/index.html")
         self.assertEqual(status, 200)
         self.assertNotIn('id="hud-panel"', body)
+
+    def test_viewer_status_report_and_get(self):
+        status, body = self._req(
+            "POST",
+            "/api/comment-viewer/status",
+            {"irc": "ok", "eventsub": "ok", "voicevox": "warn", "translate": "ok", "scope_warning": False},
+        )
+        self.assertEqual(status, 200)
+        status, body = self._req("GET", "/api/comment-viewer/status")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["alive"])
+        self.assertEqual(data["irc"], "ok")
+        self.assertEqual(data["eventsub"], "ok")
 
 
 if __name__ == "__main__":

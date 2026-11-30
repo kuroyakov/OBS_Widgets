@@ -11,12 +11,16 @@ import json
 import os
 import tempfile
 import threading
+import time
 
 from .config import BASE_DIR
 
 USERS_FILE = os.path.join(BASE_DIR, "comment_viewer_users.json")
 VALID_PLATFORMS = ("twitch", "youtube")
 _MAX_SEEN_MESSAGE_IDS = 500
+_MAX_CALL_NAME_LEN = 200
+_MAX_DISPLAY_NAME_LEN = 200
+_MAX_MEMO_LEN = 1000
 
 _lock = threading.Lock()
 _seen_message_ids_queue: deque[str] = deque()
@@ -53,6 +57,15 @@ def make_user_key(platform: str, user_id: str) -> str:
     return f"{platform}:{user_id}"
 
 
+def _backup_corrupt_file(users_file: str) -> None:
+    corrupt_path = f"{users_file}.corrupt.{int(time.time())}"
+    try:
+        os.replace(users_file, corrupt_path)
+        print(f"[comment_viewer_users] 破損した台帳ファイルを退避しました: {corrupt_path}")
+    except OSError as e:
+        print(f"[comment_viewer_users] 破損した台帳ファイルの退避に失敗しました ({e})")
+
+
 def _load_unlocked(users_file: str) -> dict[str, dict]:
     if not os.path.exists(users_file):
         return {}
@@ -61,9 +74,11 @@ def _load_unlocked(users_file: str) -> dict[str, dict]:
             data = json.load(f)
     except Exception as e:
         print(f"[comment_viewer_users] 台帳ファイルの読み込みに失敗しました ({e})")
+        _backup_corrupt_file(users_file)
         return {}
     if not isinstance(data, dict):
         print("[comment_viewer_users] 台帳ファイルのルートが dict ではありません")
+        _backup_corrupt_file(users_file)
         return {}
     result: dict[str, dict] = {}
     for k, v in data.items():
@@ -112,9 +127,21 @@ def clear_seen_message_ids_for_test() -> None:
         _seen_message_ids_set.clear()
 
 
-def list_users(users_file: str = USERS_FILE) -> list[dict]:
+def _safe_int(value: object, default: int = 0) -> int:
+    try:
+        return max(0, int(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_users_file(users_file: str | None) -> str:
+    return USERS_FILE if users_file is None else users_file
+
+
+def list_users(users_file: str | None = None) -> list[dict]:
+    path = _resolve_users_file(users_file)
     with _lock:
-        data = _load_unlocked(users_file)
+        data = _load_unlocked(path)
         users = [dict(v) for v in data.values()]
     users.sort(key=lambda u: str(u.get("last_seen_at") or ""), reverse=True)
     return users
@@ -125,17 +152,18 @@ def record_visit(
     user_id: object,
     display_name: object = "",
     message_id: object = "",
-    users_file: str = USERS_FILE,
+    users_file: str | None = None,
 ) -> tuple[dict, bool]:
     """コメント到達時に台帳の自動項目を更新する。戻り値は (record, deduplicated)。"""
+    path = _resolve_users_file(users_file)
     plat = normalize_platform(platform)
     uid = normalize_user_id(plat, user_id)
-    disp = display_name.strip() if isinstance(display_name, str) else ""
+    disp = display_name.strip()[:_MAX_DISPLAY_NAME_LEN] if isinstance(display_name, str) else ""
     msg_id = message_id.strip() if isinstance(message_id, str) else ""
     key = make_user_key(plat, uid)
 
     with _lock:
-        data = _load_unlocked(users_file)
+        data = _load_unlocked(path)
         if msg_id and _mark_message_seen_unlocked(msg_id):
             existing = data.get(key)
             if existing is not None:
@@ -158,11 +186,11 @@ def record_visit(
             if disp and disp != entry.get("display_name"):
                 entry["display_name"] = disp
             entry["last_seen_at"] = now
-            entry["comment_count"] = int(entry.get("comment_count") or 0) + 1
+            entry["comment_count"] = _safe_int(entry.get("comment_count"), 0) + 1
             if not entry.get("first_seen_at"):
                 entry["first_seen_at"] = now
         data[key] = entry
-        _save_unlocked(users_file, data)
+        _save_unlocked(path, data)
         return dict(entry), False
 
 
@@ -172,22 +200,32 @@ def upsert_user(
     call_name: object = None,
     memo: object = None,
     display_name: object = None,
-    users_file: str = USERS_FILE,
+    users_file: str | None = None,
 ) -> dict:
     """台帳の手動項目（呼び方・メモ）を作成する/更新する。"""
+    path = _resolve_users_file(users_file)
     plat = normalize_platform(platform)
     uid = normalize_user_id(plat, user_id)
     key = make_user_key(plat, uid)
 
-    if call_name is not None and not isinstance(call_name, str):
-        raise ValueError("call_name must be a string")
-    if memo is not None and not isinstance(memo, str):
-        raise ValueError("memo must be a string")
-    if display_name is not None and not isinstance(display_name, str):
-        raise ValueError("display_name must be a string")
+    if call_name is not None:
+        if not isinstance(call_name, str):
+            raise ValueError("call_name must be a string")
+        if len(call_name.strip()) > _MAX_CALL_NAME_LEN:
+            raise ValueError(f"call_name must be <= {_MAX_CALL_NAME_LEN} chars")
+    if memo is not None:
+        if not isinstance(memo, str):
+            raise ValueError("memo must be a string")
+        if len(memo.strip()) > _MAX_MEMO_LEN:
+            raise ValueError(f"memo must be <= {_MAX_MEMO_LEN} chars")
+    if display_name is not None:
+        if not isinstance(display_name, str):
+            raise ValueError("display_name must be a string")
+        if len(display_name.strip()) > _MAX_DISPLAY_NAME_LEN:
+            raise ValueError(f"display_name must be <= {_MAX_DISPLAY_NAME_LEN} chars")
 
     with _lock:
-        data = _load_unlocked(users_file)
+        data = _load_unlocked(path)
         entry = data.get(key)
         now = _utc_now_iso()
         if entry is None:
@@ -208,22 +246,23 @@ def upsert_user(
         if display_name is not None and display_name.strip():
             entry["display_name"] = display_name.strip()
         data[key] = entry
-        _save_unlocked(users_file, data)
+        _save_unlocked(path, data)
         return dict(entry)
 
 
 def delete_user(
     platform: object,
     user_id: object,
-    users_file: str = USERS_FILE,
+    users_file: str | None = None,
 ) -> bool:
+    path = _resolve_users_file(users_file)
     plat = normalize_platform(platform)
     uid = normalize_user_id(plat, user_id)
     key = make_user_key(plat, uid)
     with _lock:
-        data = _load_unlocked(users_file)
+        data = _load_unlocked(path)
         if key not in data:
             return False
         del data[key]
-        _save_unlocked(users_file, data)
+        _save_unlocked(path, data)
         return True

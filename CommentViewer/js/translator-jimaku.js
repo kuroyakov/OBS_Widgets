@@ -68,6 +68,9 @@ function noteTranslationFailure() {
   if (translationHealth.degraded && dotTranslate) {
     dotTranslate.className = 'dot err';
   }
+  if (translationHealth.degraded && typeof updateViewerStatus === 'function') {
+    updateViewerStatus({ translate: 'err' });
+  }
 }
 
 function saveTranslationCache(rawKey, resultObj) {
@@ -421,7 +424,8 @@ async function convertCommentToJapanese(rawText) {
   // 0. メモリキャッシュに翻訳済み結果があれば即座に返す（同一文面の再翻訳・429を完全防止）
   if (translationMemoryCache.has(trimmed)) {
     const cached = translationMemoryCache.get(trimmed);
-    dotTranslate.className = 'dot ok';
+    if (dotTranslate) dotTranslate.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
     setLog(`🌐 翻訳(キャッシュ/${cached.lang}): "${cached.text.slice(0, 22)}"`);
     return cached;
   }
@@ -433,7 +437,8 @@ async function convertCommentToJapanese(rawText) {
     const resObj = { text: slangJa, isTranslated: true, lang: 'EN' };
     saveTranslationCache(trimmed, resObj);
     setLog(`🌐 翻訳(辞書): "${trimmed}" → "${slangJa}"`);
-    dotTranslate.className = 'dot ok';
+    if (dotTranslate) dotTranslate.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
     return resObj;
   }
 
@@ -454,7 +459,8 @@ async function convertCommentToJapanese(rawText) {
       lang: (chromeBuiltInRes.detectedLang || detectedSourceLang || 'EN').toUpperCase()
     };
     saveTranslationCache(trimmed, resObj);
-    dotTranslate.className = 'dot ok';
+    if (dotTranslate) dotTranslate.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
     noteTranslationStageSuccess('chrome');
     setLog(`🌐 翻訳完了(Chrome内蔵/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
     return resObj;
@@ -471,7 +477,8 @@ async function convertCommentToJapanese(rawText) {
       lang: (bridgeRes.detectedLang || detectedSourceLang || 'EN').toUpperCase()
     };
     saveTranslationCache(trimmed, resObj);
-    dotTranslate.className = 'dot ok';
+    if (dotTranslate) dotTranslate.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
     noteTranslationStageSuccess('bridge');
     setLog(`🌐 翻訳完了(Chrome拡張内蔵/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
     return resObj;
@@ -492,7 +499,8 @@ async function convertCommentToJapanese(rawText) {
           lang: (detectedSourceLang || 'EN').toUpperCase()
         };
         saveTranslationCache(trimmed, resObj);
-        dotTranslate.className = 'dot ok';
+        if (dotTranslate) dotTranslate.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
         noteTranslationStageSuccess('google');
         setLog(`🌐 翻訳完了(${resObj.lang}): "${finalJa.slice(0, 22)}"`);
         return resObj;
@@ -522,7 +530,8 @@ async function convertCommentToJapanese(rawText) {
           lang: (data.detected_lang || detectedSourceLang || 'EN').toUpperCase()
         };
         saveTranslationCache(trimmed, resObj);
-        dotTranslate.className = 'dot ok';
+        if (dotTranslate) dotTranslate.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
         noteTranslationStageSuccess('server');
         setLog(`🌐 翻訳完了(Server/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
         return resObj;
@@ -548,7 +557,8 @@ async function convertCommentToJapanese(rawText) {
           lang: detectedSourceLang.toUpperCase()
         };
         saveTranslationCache(trimmed, resObj);
-        dotTranslate.className = 'dot ok';
+        if (dotTranslate) dotTranslate.className = 'dot ok';
+    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
         noteTranslationStageSuccess('mymemory');
         setLog(`🌐 翻訳完了(MM/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
         return resObj;
@@ -559,7 +569,8 @@ async function convertCommentToJapanese(rawText) {
   // 7. 最終フォールバック: 単語辞書でカタカナ・日本語化
   const fallbackJa = replaceRemainingEnglishWithJapanese(trimmed);
   const changed = isValidJapaneseTranslation(trimmed, fallbackJa);
-  dotTranslate.className = changed ? 'dot ok' : 'dot warn';
+  if (dotTranslate) dotTranslate.className = changed ? 'dot ok' : 'dot warn';
+  if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: changed ? 'ok' : 'warn' });
   // 実ステージは全段失敗した扱い（辞書で拾えても経路の劣化として数える）。
   // ドットの色はこの後に noteTranslationFailure() が劣化状態なら赤へ上書きする。
   noteTranslationFailure();
