@@ -319,6 +319,8 @@ const ctx = {
   },
   document: {
     getElementById: (id) => (id === 'viewer-stage' ? stageEl : null),
+    querySelectorAll: () => [],
+    querySelector: () => null,
     body: { classList: { remove(){}, add(){} } },
     createElement: () => ({ className: '', style: {}, appendChild(){}, setAttribute(){} })
   },
