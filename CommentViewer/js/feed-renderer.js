@@ -223,6 +223,17 @@ function formatSpokenUserNameForComment(platform, userId, fallbackDisplayName) {
   return hasCallName ? name : `${name}さん`;
 }
 
+function replaceAlertUserName(text, userName, callName) {
+  if (!text || !callName || !userName) return text;
+  for (const pat of [`${userName} さん`, `${userName}さん`, userName]) {
+    const idx = text.indexOf(pat);
+    if (idx !== -1) {
+      return text.slice(0, idx) + callName + text.slice(idx + pat.length);
+    }
+  }
+  return text;
+}
+
 async function refreshUserLedger() {
   try {
     const fetcher = (typeof authFetch === 'function') ? authFetch : fetch;
@@ -601,17 +612,6 @@ async function handleIncomingAlert({
   }
 
   appendFeedElement(card);
-
-function replaceAlertUserName(text, userName, callName) {
-  if (!text || !callName || !userName) return text;
-  for (const pat of [`${userName} さん`, `${userName}さん`, userName]) {
-    const idx = text.indexOf(pat);
-    if (idx !== -1) {
-      return text.slice(0, idx) + callName + text.slice(idx + pat.length);
-    }
-  }
-  return text;
-}
 
   if (settings.read_alerts) {
     const alertUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
