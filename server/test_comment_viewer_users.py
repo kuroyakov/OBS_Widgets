@@ -219,6 +219,15 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
         self.assertNotIn('id="hud-panel"', body)
 
     def test_viewer_status_report_and_get(self):
+        # 未認証 POST /api/comment-viewer/status は 401
+        with mock.patch.object(srv_handler.UnifiedWidgetHandler, "_can_write", return_value=False):
+            status, _ = self._req("POST", "/api/comment-viewer/status", {"irc": "ok"})
+            self.assertEqual(status, 401)
+
+        # ホワイトリスト外のステータス値は 400
+        status, _ = self._req("POST", "/api/comment-viewer/status", {"irc": "bogus"})
+        self.assertEqual(status, 400)
+
         status, body = self._req(
             "POST",
             "/api/comment-viewer/status",
@@ -231,6 +240,18 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
         self.assertTrue(data["alive"])
         self.assertEqual(data["irc"], "ok")
         self.assertEqual(data["eventsub"], "ok")
+
+        # .corrupt.* 静的アクセスは 403 遮断
+        status, _ = self._req("GET", "/comment_viewer_users.json.corrupt.123")
+        self.assertEqual(status, 403)
+
+        # コマンド送信が status に反映される
+        status, body = self._req("POST", "/api/comment-viewer/command", {"type": "test_trigger", "testKind": "jp-chat"})
+        self.assertEqual(status, 200)
+        status, body = self._req("GET", "/api/comment-viewer/status")
+        self.assertEqual(status, 200)
+        cmds = json.loads(body)["commands"]
+        self.assertTrue(any(c["type"] == "test_trigger" and c["testKind"] == "jp-chat" for c in cmds))
 
 
 if __name__ == "__main__":

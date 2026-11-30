@@ -180,6 +180,7 @@ async function pollViewerStatus() {
       setDot(dotEventSub, '', '本体未起動 / 応答なし (不明・停止)');
       setDot(dotVoicevox, '', '本体未起動 / 応答なし (不明・停止)');
       setDot(dotTranslate, '', '本体未起動 / 応答なし (不明・停止)');
+      if (scopeWarningBox) scopeWarningBox.classList.remove('visible');
       return;
     }
     const mapState = (s) => (s === 'ok' ? 'ok' : s === 'warn' ? 'warn' : s === 'err' ? 'err' : '');
@@ -343,10 +344,16 @@ if (btnResetJimakuLang) {
 document.querySelectorAll('[data-test]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const testKind = btn.getAttribute('data-test');
-    if (controlChannel && testKind) {
+    if (!testKind) return;
+    if (controlChannel) {
       controlChannel.postMessage({ type: 'test_trigger', testKind });
-      setLog(`🧪 テスト発火を送信しました: ${testKind}`);
     }
+    authFetch(`${API_BASE}/api/comment-viewer/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'test_trigger', testKind })
+    }).catch(() => {});
+    setLog(`🧪 テスト発火を送信しました: ${testKind}`);
   });
 });
 
@@ -354,8 +361,13 @@ if (btnClearFeed) {
   btnClearFeed.addEventListener('click', () => {
     if (controlChannel) {
       controlChannel.postMessage({ type: 'clear_feed' });
-      setLog('🧹 画面クリアを送信しました');
     }
+    authFetch(`${API_BASE}/api/comment-viewer/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'clear_feed' })
+    }).catch(() => {});
+    setLog('🧹 画面クリアを送信しました');
   });
 }
 
@@ -464,7 +476,7 @@ function renderUsersTable() {
 
 async function loadUsers() {
   try {
-    const res = await fetch(`${API_BASE}/api/comment-viewer/users`, { cache: 'no-store' });
+    const res = await authFetch(`${API_BASE}/api/comment-viewer/users`, { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
     allUsers = Array.isArray(data.users) ? data.users : [];

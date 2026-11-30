@@ -815,7 +815,7 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
           eventSubAuthBlocked = true;
           if (dotEventSub) dotEventSub.className = 'dot';
     if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'err' });
-          dotEventSub.title = 'EventSub 未認可（トークン未設定・失効）';
+          if (dotEventSub) dotEventSub.title = 'EventSub 未認可（トークン未設定・失効）';
           if (scopeWarningBox) scopeWarningBox.style.display = 'block';
           if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: true });
           setLog('🔑 EventSub の認可が必要です。Twitch 認可を完了すると自動で再接続します');
@@ -833,10 +833,10 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
           if (dotEventSub) dotEventSub.className = 'dot warn';
   if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
           if (errData && (errData.code === 'tls_store_unavailable' || errData.tls_store_ok === false)) {
-            dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
+            if (dotEventSub) dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
             setLog('⚠️ サーバーの TLS 証明書ストアを確保できないため外部 HTTPS 通信ができません（サーバーの起動ログ・Python 環境を確認してください）');
           } else {
-            dotEventSub.title = `EventSub 一時エラー (HTTP ${res.status})`;
+            if (dotEventSub) dotEventSub.title = `EventSub 一時エラー (HTTP ${res.status})`;
             setLog(`⚠️ Twitch 検証サーバーとの通信に失敗しました (HTTP ${res.status})。再接続します...`);
           }
           scheduleEventSubReconnect(4000);
@@ -849,7 +849,7 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
           if (okCount === total) {
             if (dotEventSub) dotEventSub.className = 'dot ok';
         if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'ok' });
-            dotEventSub.title = `EventSub全${total}種 購読完了`;
+            if (dotEventSub) dotEventSub.title = `EventSub全${total}種 購読完了`;
             if (scopeWarningBox) scopeWarningBox.style.display = 'none';
             if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: false });
             setLog(`✓ EventSub 全${total}種アラート＆チャット購読完了！`);
@@ -861,11 +861,11 @@ function attachEventSubSocketHandlers(ws, migrationFrom) {
             if (dotEventSub) dotEventSub.className = 'dot warn';
   if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
             if (hasScopeFailure) {
-              dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部スコープ不足）`;
+              if (dotEventSub) dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部スコープ不足）`;
               if (scopeWarningBox) scopeWarningBox.style.display = 'block';
           if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: true });
             } else {
-              dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部購読失敗）`;
+              if (dotEventSub) dotEventSub.title = `EventSub ${okCount}/${total}種 購読中（一部購読失敗）`;
               if (scopeWarningBox) scopeWarningBox.style.display = 'none';
             if (typeof updateViewerStatus === 'function') updateViewerStatus({ scope_warning: false });
             }
@@ -1136,9 +1136,6 @@ async function fetchConfigWithRetry(maxAttempts = 8, intervalMs = 1200) {
           try { localStorage.setItem('obs_comment_viewer_channel_v1', channelName); } catch (_) {}
         }
         if (cfgData.viewer_settings) {
-          if (!lockedUrlTheme && localStorage.getItem('theme_explicitly_selected') !== '1') {
-            cfgData.viewer_settings.theme = 'default';
-          }
           applySettingsToUI(cfgData.viewer_settings, false);
         }
         return true;
@@ -1167,9 +1164,6 @@ async function initViewer() {
       const localSaved = localStorage.getItem('obs_comment_viewer_settings_v1');
       if (localSaved) {
         const parsed = JSON.parse(localSaved);
-        if (!lockedUrlTheme && localStorage.getItem('theme_explicitly_selected') !== '1') {
-          parsed.theme = 'default';
-        }
         applySettingsToUI(parsed, false);
       }
     } catch (e) {}
@@ -1206,7 +1200,7 @@ async function initViewer() {
           if (data.tls_store_ok === false) {
             if (dotEventSub) dotEventSub.className = 'dot warn';
   if (typeof updateViewerStatus === 'function') updateViewerStatus({ eventsub: 'warn' });
-            dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
+            if (dotEventSub) dotEventSub.title = 'EventSub エラー: サーバーの TLS 証明書ストア確保失敗';
             setLog('⚠️ サーバーの TLS 証明書ストアを確保できないため外部 HTTPS 通信ができません（サーバーの起動ログ・Python 環境を確認してください）');
           }
           if (data.channel_name && data.channel_name !== channelName) {

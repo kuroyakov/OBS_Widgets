@@ -133,6 +133,8 @@ let viewerStatus = {
   scope_warning: false
 };
 let lastKnownSettingsSeq = -1;
+let lastKnownUsersSeq = -1;
+let lastKnownCommandSeq = -1;
 let statusReportTimer = null;
 
 function reportViewerStatusToServer() {
@@ -165,14 +167,42 @@ async function syncSettingsFromServerIfChanged() {
     const res = await fetch(`${API_BASE}/api/comment-viewer/status`, { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
+
     const seq = typeof data.viewer_settings_seq === 'number' ? data.viewer_settings_seq : -1;
     if (seq > 0 && seq !== lastKnownSettingsSeq) {
-      lastKnownSettingsSeq = seq;
       const cfgRes = await fetch(`${API_BASE}/api/config`, { cache: 'no-store' });
       if (cfgRes.ok) {
         const cfg = await cfgRes.json();
         if (cfg && cfg.viewer_settings) {
           applySettingsToUI(cfg.viewer_settings, false);
+          lastKnownSettingsSeq = seq;
+        }
+      }
+    }
+
+    const usersSeq = typeof data.users_seq === 'number' ? data.users_seq : -1;
+    if (usersSeq > 0 && usersSeq !== lastKnownUsersSeq) {
+      if (typeof refreshUserLedger === 'function') {
+        await refreshUserLedger();
+      }
+      lastKnownUsersSeq = usersSeq;
+    }
+
+    if (Array.isArray(data.commands)) {
+      if (lastKnownCommandSeq < 0) {
+        // 初回同期時は既存コマンドをスキップして最新 seq に合わせる
+        lastKnownCommandSeq = data.commands.reduce((m, c) => Math.max(m, Number(c.seq || 0)), 0);
+      } else {
+        for (const cmd of data.commands) {
+          const cseq = Number(cmd && cmd.seq || 0);
+          if (cseq > lastKnownCommandSeq) {
+            lastKnownCommandSeq = cseq;
+            if (cmd.type === 'test_trigger' && cmd.testKind && typeof runTestTrigger === 'function') {
+              runTestTrigger(cmd.testKind);
+            } else if (cmd.type === 'clear_feed' && stage) {
+              stage.innerHTML = '';
+            }
+          }
         }
       }
     }

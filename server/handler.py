@@ -521,6 +521,10 @@ _comment_viewer_status = {
     "updated_at": 0.0,
 }
 _viewer_settings_seq = 0
+_viewer_users_seq = 0
+_viewer_command_seq = 0
+_viewer_commands = []  # list of {"seq": int, "type": str, "testKind": str}
+_VALID_VIEWER_STATUS_VALUES = ("unknown", "ok", "warn", "err")
 _COMMENT_VIEWER_STATUS_TTL = 30.0
 
 
@@ -528,12 +532,16 @@ def _get_comment_viewer_status_snapshot():
     with _comment_viewer_status_lock:
         snap = dict(_comment_viewer_status)
         seq = _viewer_settings_seq
+        users_seq = _viewer_users_seq
+        commands = list(_viewer_commands)
     now = time.time()
     updated_at = float(snap.get("updated_at") or 0.0)
     alive = updated_at > 0.0 and (now - updated_at) <= _COMMENT_VIEWER_STATUS_TTL
     snap["alive"] = alive
     snap["stale"] = not alive
     snap["viewer_settings_seq"] = seq
+    snap["users_seq"] = users_seq
+    snap["commands"] = commands
     return snap
 
 
@@ -2077,6 +2085,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/users/update",
             "/api/comment-viewer/users/delete",
             "/api/comment-viewer/status",
+            "/api/comment-viewer/command",
         )
         if parsed.path in state_changing_paths and self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
@@ -2110,6 +2119,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/users/update",
             "/api/comment-viewer/users/delete",
             "/api/comment-viewer/status",
+            "/api/comment-viewer/command",
         ) and (not json_valid or not isinstance(req_data, dict)):
             self.send_json({"error": "Invalid JSON body"}, 400)
             return
@@ -2118,12 +2128,34 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/comment-viewer/status":
             with _comment_viewer_status_lock:
                 for k in ("irc", "eventsub", "voicevox", "translate"):
-                    if k in req_data and isinstance(req_data[k], str):
-                        _comment_viewer_status[k] = req_data[k].strip()[:32]
+                    if k in req_data:
+                        val = req_data[k]
+                        if not isinstance(val, str) or val.strip() not in _VALID_VIEWER_STATUS_VALUES:
+                            self.send_json({"error": f"invalid status value for {k}"}, 400)
+                            return
+                        _comment_viewer_status[k] = val.strip()
                 if "scope_warning" in req_data:
                     _comment_viewer_status["scope_warning"] = bool(req_data["scope_warning"])
                 _comment_viewer_status["updated_at"] = time.time()
             self.send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/comment-viewer/command":
+            cmd_type = req_data.get("type")
+            if cmd_type not in ("test_trigger", "clear_feed"):
+                self.send_json({"error": "invalid command type"}, 400)
+                return
+            test_kind = str(req_data.get("testKind") or "").strip()[:64]
+            if cmd_type == "test_trigger" and not test_kind:
+                self.send_json({"error": "testKind is required"}, 400)
+                return
+            global _viewer_command_seq
+            with _comment_viewer_status_lock:
+                _viewer_command_seq += 1
+                _viewer_commands.append({"seq": _viewer_command_seq, "type": cmd_type, "testKind": test_kind})
+                if len(_viewer_commands) > 32:
+                    del _viewer_commands[:-32]
+            self.send_json({"ok": True, "seq": _viewer_command_seq})
             return
 
         if parsed.path == "/api/comment-viewer/users/visit":
@@ -2159,6 +2191,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": str(e)}, 400)
                 return
             self.send_json({"ok": True, "user": entry})
+            global _viewer_users_seq
+            with _comment_viewer_status_lock:
+                _viewer_users_seq += 1
             return
 
         if parsed.path == "/api/comment-viewer/users/delete":
@@ -2174,6 +2209,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": str(e)}, 400)
                 return
             self.send_json({"ok": True, "deleted": deleted})
+            if deleted:
+                with _comment_viewer_status_lock:
+                    _viewer_users_seq += 1
             return
 
         if parsed.path == "/api/away-state":
@@ -2402,10 +2440,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": str(exc)}, 400)
                     return
             vs_in = req_data.get("viewer_settings")
-            if isinstance(vs_in, dict):
-                global _viewer_settings_seq
-                with _comment_viewer_status_lock:
-                    _viewer_settings_seq += 1
             if isinstance(vs_in, dict) and "voicevox_url" in vs_in:
                 vv_raw = vs_in["voicevox_url"]
                 if vv_raw is None or (isinstance(vv_raw, str) and not vv_raw.strip()):
@@ -2417,6 +2451,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         self.send_json({"error": str(exc)}, 400)
                         return
             config = save_twitch_config(req_data, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+            if isinstance(vs_in, dict):
+                global _viewer_settings_seq
+                with _comment_viewer_status_lock:
+                    _viewer_settings_seq += 1
             b_id = config.get("broadcaster_id")
             token_info = validate_twitch_token(config)
             if token_info.get("valid") and token_info.get("user_id"):

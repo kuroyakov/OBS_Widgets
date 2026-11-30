@@ -220,7 +220,8 @@ function resolveSpokenUserName(platform, userId, fallbackDisplayName) {
 
 async function refreshUserLedger() {
   try {
-    const res = await fetch(`${API_BASE}/api/comment-viewer/users`, { cache: 'no-store' });
+    const fetcher = (typeof authFetch === 'function') ? authFetch : fetch;
+    const res = await fetcher(`${API_BASE}/api/comment-viewer/users`, { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
     if (!Array.isArray(data.users)) return;
@@ -599,8 +600,11 @@ async function handleIncomingAlert({
     const entry = alertUserId ? userLedgerMap.get(`${String(platform || '').toLowerCase()}:${alertUserId}`) : null;
     const callName = (entry && typeof entry.call_name === 'string') ? entry.call_name.trim() : '';
     let baseTitle = ttsText || titleText;
-    if (callName && userName && baseTitle.includes(userName)) {
-      baseTitle = baseTitle.split(userName).join(callName);
+    if (callName && userName) {
+      const idx = baseTitle.indexOf(userName);
+      if (idx !== -1) {
+        baseTitle = baseTitle.slice(0, idx) + callName + baseTitle.slice(idx + userName.length);
+      }
     }
     const speech = ttsText
       ? baseTitle
