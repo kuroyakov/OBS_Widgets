@@ -212,7 +212,7 @@
         },
         {
           "name": "obs_widgets:stdlib:json",
-          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_ws.py, server/pngtuber_audio.py, server/subtitle_mute_link.py, server/translator.py, server/twitch_api.py, server/voice_command.py, server/voicevox.py, server/youtube_chat.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py"
+          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_ws.py, server/pngtuber_audio.py, server/subtitle_mute_link.py, server/translator.py, server/twitch_api.py, server/voice_command.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py"
         },
         {
           "name": "obs_widgets:stdlib:secrets",
@@ -240,7 +240,7 @@
         },
         {
           "name": "obs_widgets:stdlib:urllib",
-          "value": "server/extensions.py, server/handler.py, server/pngtuber_audio.py, server/translator.py, server/twitch_api.py, server/voicevox.py, server/youtube_chat.py, tools/e2e_smoke.py"
+          "value": "server/extensions.py, server/handler.py, server/pngtuber_audio.py, server/translator.py, server/twitch_api.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/e2e_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:zipfile",
@@ -254,6 +254,19 @@
     }
   ],
   "services": [
+    {
+      "bom-ref": "service:accounts.google.com",
+      "name": "accounts.google.com",
+      "endpoints": [
+        "https://accounts.google.com"
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:used_in",
+          "value": "server/youtube_live_api.py"
+        }
+      ]
+    },
     {
       "bom-ref": "service:api.mymemory.translated.net",
       "name": "api.mymemory.translated.net",
@@ -385,6 +398,19 @@
       ]
     },
     {
+      "bom-ref": "service:oauth2.googleapis.com",
+      "name": "oauth2.googleapis.com",
+      "endpoints": [
+        "https://oauth2.googleapis.com"
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:used_in",
+          "value": "server/youtube_live_api.py"
+        }
+      ]
+    },
+    {
       "bom-ref": "service:sayonari.github.io",
       "name": "sayonari.github.io",
       "endpoints": [
@@ -424,6 +450,19 @@
       ]
     },
     {
+      "bom-ref": "service:www.googleapis.com",
+      "name": "www.googleapis.com",
+      "endpoints": [
+        "https://www.googleapis.com"
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:used_in",
+          "value": "server/youtube_live_api.py"
+        }
+      ]
+    },
+    {
       "bom-ref": "service:www.sayonari.com",
       "name": "www.sayonari.com",
       "endpoints": [
@@ -445,7 +484,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "server/youtube_chat.py"
+          "value": "server/youtube_chat.py, server/youtube_live_api.py"
         }
       ]
     }

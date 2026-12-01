@@ -8,7 +8,7 @@ Twitch（IRC チャット ＆ EventSub アラート）と YouTube Live（チャ�
 CommentViewer/
 ├── README.md                # 本ドキュメント
 ├── index.html               # ステージ領域 (#viewer-stage) のみの配信オーバーレイ本体
-├── settings.html            # 管理ページ（接続ステータス・設定・ユーザー台帳・テスト発火）
+├── settings.html            # 管理ページ（接続ステータス・設定・YouTube枠作成・ユーザー台帳・テスト発火）
 ├── css/
 │   └── style.css            # コメントカード・アラートカード・アニメーション・HUDパネルのスタイル (~390行)
 └── js/
@@ -27,7 +27,7 @@ CommentViewer/
    * `API_BASE`、`VOICEVOX_DIRECT_URL`、全DOM要素の参照、設定オブジェクト `settings` の `localStorage` ＆ `server.py` 同期を管理。
    * **表示スタイル/テーマ切替 (`settings.theme`)**: `comic`（スト6風コミック吹き出し）と `default`（スタンダード・ダークグラス）をHUD選択またはURLパラメータ（`?theme=comic` / `?theme=default`）で即座に切替可能。
    * IRC と EventSub の二重受信や再送を防ぐ `markProcessed(id)` セットを管理。
-   * 管理ページ（`/CommentViewer/settings.html`）から接続ステータス（Twitch IRC / EventSub / YouTube / VOICEVOX / 翻訳）、各種設定、OAuth 一括認可、ユーザー台帳（呼び方・メモ）を操作可能（配信画面に出る `index.html` からは `#hud-panel` と `H` キー切替を撤去、`?hud=0` は互換維持のため無視）。
+   * 管理ページ（`/CommentViewer/settings.html`）から接続ステータス（Twitch IRC / EventSub / YouTube / VOICEVOX / 翻訳）、各種設定、OAuth 一括認可、YouTube 枠作成（永続ストリーム準備・RTMPS URL/キー確認・自動開始付き枠作成）、ユーザー台帳（呼び方・メモ）を操作可能（配信画面に出る `index.html` からは `#hud-panel` と `H` キー切替を撤去、`?hud=0` は互換維持のため無視）。
 2. **[js/translator-jimaku.js](js/translator-jimaku.js)**
    * **多段翻訳パイプライン (`convertCommentToJapanese`)**:
      * **ステージ0-A（ローカル Chrome 内蔵翻訳）**: CommentViewer 自体を Chrome で開いている場合は、直接 `window.Translator` ＆ `window.LanguageDetector` でオンデバイス翻訳（高速・無料・429なし）。
@@ -59,7 +59,8 @@ CommentViewer/
 4. 初回は CommentViewer の管理パネル（HUD）にある認可ボタンから Twitch 認可を行います。認可が完了するとコメント表示とアラート（EventSub）が有効になります。
 5. 任意機能:
    * 読み上げ: VOICEVOX Engine を起動し、`twitch_config.json` の `viewer_settings`（`tts_enabled` / `speaker_id` 等）を調整します。
-   * YouTube Live 連携: `youtube_handle`（または `youtube_video_id`）を設定します。
+   * YouTube Live 連携（チャット取得）: `youtube_handle`（または `youtube_video_id`）を設定します。
+   * YouTube 枠作成（API 連携・任意）: Google Cloud Console で取得した OAuth クライアント JSON をルート直下に `youtube_api_client_secret.json` として配置し、`http://localhost:8080/CommentViewer/settings.html` から Google 認可・永続ストリーム準備・枠作成を行えます（詳細はリポジトリの `docs/youtube_live_setup.md` を参照。ファイル未配置時は不活性のままです）。
    * 字幕ちゃん連動・Chrome 内蔵翻訳ブリッジ: 同梱の `jimakuChan-auto-lang` 拡張を Chrome に読み込み、字幕ちゃんのページを開いておきます（手順は `jimakuChan-auto-lang/README.md` を参照）。
 6. トラブルシューティング（TLS 証明書ストア警告が出る場合）:
    * 通常は追加パッケージなしで動作しますが、環境によってサーバー起動ログに `[TLS WARNING]` や `CERTIFICATE_VERIFY_FAILED` が出る場合は、macOS（python.org 版 Python）では `Install Certificates.command` を実行するか、`pip3 install certifi` または環境変数 `SSL_CERT_FILE` で CA バンドル（`.pem`）を指定してください。

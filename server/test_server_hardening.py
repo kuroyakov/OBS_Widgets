@@ -81,6 +81,10 @@ class TestServerHardeningHttp(unittest.TestCase):
             "/twitch_config.json.corrupt",
             "/away_mic_mute_state.json",
             "/away_mic_mute_state.json.tmp.9999",
+            "/youtube_api_client_secret.json",
+            "/youtube_api_state.json",
+            "/youtube_api_state.json.corrupt",
+            "/youtube_api_state.json.tmp.9999",
         )
         for path in blocked_paths:
             status_get, _ = _http_request(f"{self.base_url}{path}", method="GET")
@@ -97,6 +101,9 @@ class TestServerHardeningHttp(unittest.TestCase):
             "/api/subtitle/lang",
             "/api/youtube/reconnect",
             "/api/youtube/test",
+            "/api/youtube/live/stream",
+            "/api/youtube/live/stream-credentials",
+            "/api/youtube/live/broadcast",
             "/api/launcher/action",
             "/api/voicevox/tts",
             "/api/voicevox/synthesis",

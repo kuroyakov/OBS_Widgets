@@ -152,6 +152,34 @@ from .voicevox import (
     validate_voicevox_url
 )
 from .youtube_chat import YOUTUBE_MANAGER, validate_youtube_handle
+try:
+    from .youtube_live_api import (
+        YOUTUBE_REDIRECT_URI as _YOUTUBE_REDIRECT_URI,
+        YouTubeLiveApiError as _YouTubeLiveApiError,
+        build_authorization_url as _yt_build_authorization_url,
+        create_and_bind_broadcast as _yt_create_and_bind_broadcast,
+        ensure_reusable_stream as _yt_ensure_reusable_stream,
+        exchange_authorization_code as _yt_exchange_authorization_code,
+        get_stream_credentials as _yt_get_stream_credentials,
+        get_youtube_live_status as _get_youtube_live_status,
+    )
+    _YOUTUBE_LIVE_API_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "youtube_live_api.py")):
+        print(
+            f"[handler] 警告: server/youtube_live_api.py は存在しますが import に失敗しました"
+            f" (YouTube 枠作成 API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _YOUTUBE_REDIRECT_URI = "http://localhost:8080/api/youtube/callback"
+    _YouTubeLiveApiError = None
+    _yt_build_authorization_url = None
+    _yt_create_and_bind_broadcast = None
+    _yt_ensure_reusable_stream = None
+    _yt_exchange_authorization_code = None
+    _yt_get_stream_credentials = None
+    _get_youtube_live_status = None
+    _YOUTUBE_LIVE_API_ENABLED = False
 from .event_log import log_event
 from .feed_log import is_off_stream_comments_enabled as feed_log_off_stream_comments_enabled
 from .feed_log import record_events as feed_log_record_events
@@ -591,6 +619,48 @@ def _consume_oauth_state(provided):
         return now <= expires
 
 
+# --- YouTube OAuth の独立 state 管理 (Issue #92) ---
+# Twitch 側の _pending_oauth_states とは別ストアに分離し、プロバイダ間の state 混同を防ぐ。
+_youtube_oauth_state_lock = threading.Lock()
+_pending_youtube_oauth_states = {}  # state -> expires_timestamp
+
+
+def _purge_expired_youtube_oauth_states(now):
+    expired = [k for k, exp in _pending_youtube_oauth_states.items() if now > exp]
+    for k in expired:
+        del _pending_youtube_oauth_states[k]
+
+
+def _issue_youtube_oauth_state():
+    value = secrets.token_urlsafe(32)
+    now = time.time()
+    with _youtube_oauth_state_lock:
+        _purge_expired_youtube_oauth_states(now)
+        while len(_pending_youtube_oauth_states) >= _OAUTH_STATE_MAX_ENTRIES:
+            oldest_key = min(_pending_youtube_oauth_states, key=_pending_youtube_oauth_states.get)
+            del _pending_youtube_oauth_states[oldest_key]
+        _pending_youtube_oauth_states[value] = now + _OAUTH_STATE_TTL
+    return value
+
+
+def _consume_youtube_oauth_state(provided):
+    """YouTube 用 state を照合し、該当エントリを破棄する（一度だけ有効）。"""
+    if not provided or not isinstance(provided, str):
+        return False
+    now = time.time()
+    with _youtube_oauth_state_lock:
+        _purge_expired_youtube_oauth_states(now)
+        matched_key = None
+        for key in _pending_youtube_oauth_states:
+            if hmac.compare_digest(provided, key):
+                matched_key = key
+                break
+        if matched_key is None:
+            return False
+        expires = _pending_youtube_oauth_states.pop(matched_key)
+        return now <= expires
+
+
 def _oauth_redirect_uri(host_header, server_port):
     """OAuth の戻り先 URL を、フローを開始したリクエストのホストから組み立てる (Issue #136)。
 
@@ -773,6 +843,8 @@ _BLOCKED_STATIC_FILENAMES = frozenset({
     "subtitle_mute_link_state.json",
     "away_mic_mute_state.json",
     "comment_viewer_users.json",
+    "youtube_api_client_secret.json",
+    "youtube_api_state.json",
 })
 _BLOCKED_STATIC_FILENAME_PREFIXES = (
     "twitch_config.json.",
@@ -780,6 +852,9 @@ _BLOCKED_STATIC_FILENAME_PREFIXES = (
     "voice_command_config.json.",
     "subtitle_mute_link_state.json.",
     "away_mic_mute_state.json.",
+    "comment_viewer_users.json.",
+    "youtube_api_client_secret.json.",
+    "youtube_api_state.json.",
 )
 _BLOCKED_STATIC_EXTENSIONS = (
     ".py",
@@ -967,6 +1042,66 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return False
         return self._client_is_local() or self._has_valid_api_token()
 
+    def _is_same_request_origin(self, origin):
+        """Origin ヘッダが現在のリクエスト先 (scheme + Host) と同一オリジンかを検証する。"""
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except Exception:
+            return False
+        if (
+            parsed.scheme not in ("http", "https")
+            or parsed.username
+            or parsed.password
+            or parsed.path not in ("", "/")
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            return False
+        expected_scheme = (
+            "https"
+            if (
+                isinstance(getattr(self, "connection", None), ssl.SSLSocket)
+                or getattr(self.server, "obs_ws_tunnel_enabled", False)
+            )
+            else "http"
+        )
+        if parsed.scheme.lower() != expected_scheme:
+            return False
+        expected_host = (self.headers.get("Host") or "").strip().lower()
+        if not expected_host:
+            return False
+        return parsed.netloc.lower() == expected_host
+
+    def _require_youtube_live_access(self):
+        """/api/youtube/live/* 向けの厳格ガード: _can_write() + 越境 Origin 遮断。"""
+        if self._is_null_origin():
+            self.send_json({"error": "Forbidden"}, 403)
+            return False
+        if not self._can_write():
+            self.send_json({"error": "unauthorized: API token required"}, 401)
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not self._is_same_request_origin(origin) and not self._has_valid_api_token():
+            self.send_json({"error": "Forbidden"}, 403)
+            return False
+        return True
+
+    def _send_youtube_live_api_error(self, exc):
+        if _YouTubeLiveApiError is not None and isinstance(exc, _YouTubeLiveApiError):
+            self.send_json({
+                "error": exc.message,
+                "error_category": exc.category,
+                "error_label": exc.label,
+                "reason": exc.reason,
+            }, exc.status_code)
+            return
+        self.send_json({
+            "error": "YouTube Live API の呼び出しに失敗しました",
+            "error_category": "other",
+            "error_label": "その他",
+        }, 500)
+
     def _visible_obs_password(self, config):
         """OBS パスワードは localhost / トークン所持者にのみ返す (Origin: null やそれ以外は空文字)。"""
         if self._is_null_origin() or not self._can_write():
@@ -1116,13 +1251,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         basename = lower_path.rsplit("/", 1)[-1]
         path_segments = [seg for seg in lower_path.split("/") if seg]
         if (
-            basename in ("twitch_config.json", "launcher_config.json", "avatar_layouts.json", "pngtuber_config.json", "cubase_bridge_config.json", "voice_command_config.json", "subtitle_mute_link_state.json", "away_mic_mute_state.json", "comment_viewer_users.json")
-            or basename.startswith("twitch_config.json.")
-            or basename.startswith("pngtuber_config.json.")
-            or basename.startswith("voice_command_config.json.")
-            or basename.startswith("subtitle_mute_link_state.json.")
-            or basename.startswith("away_mic_mute_state.json.")
-            or basename.startswith("comment_viewer_users.json.")
+            basename in _BLOCKED_STATIC_FILENAMES
+            or basename.startswith(_BLOCKED_STATIC_FILENAME_PREFIXES)
             or (path_segments and path_segments[0] in ("server", "server_modules", "certs", "logs", "tools"))
             or lower_path.endswith((".py", ".pyc", ".command", ".sh", ".lua", ".pem", ".key", ".jsonl"))
             or any(seg.startswith(".") and seg != ".well-known" for seg in path_segments)
@@ -1686,6 +1816,123 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json(res)
             return
 
+        # 6-A. Google OAuth 2.0 認可開始 (YouTube 枠作成 API 用、Mac localhost 専用)
+        if parsed.path == "/api/youtube/auth":
+            if not _YOUTUBE_LIVE_API_ENABLED or _yt_build_authorization_url is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if self._is_null_origin() or not self._client_is_local():
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ ローカルブラウザ専用です</h3>
+                <p style="color:#cbd5e1;">YouTube の Google 認可はサーバーを動かしている Mac 上のブラウザ（<code>http://localhost:8080/CommentViewer/settings.html</code>）から実行してください。</p>
+                </body></html>
+                """, 403)
+                return
+            state = _issue_youtube_oauth_state()
+            try:
+                auth_url = _yt_build_authorization_url(state)
+            except Exception as exc:
+                msg = html.escape(getattr(exc, "message", str(exc)))
+                self.send_html(f"""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ クライアント設定が見つかりません</h3>
+                <p style="color:#cbd5e1;">{msg}</p>
+                <p style="color:#94a3b8;"><code>docs/youtube_live_setup.md</code> の手順に従い、リポジトリ直下に <code>youtube_api_client_secret.json</code> を配置してください。</p>
+                </body></html>
+                """, 400)
+                return
+            self.send_response(302)
+            self.send_header("Location", auth_url)
+            self.end_headers()
+            return
+
+        # 6-B. Google OAuth 2.0 コールバック
+        if parsed.path == "/api/youtube/callback":
+            if not _YOUTUBE_LIVE_API_ENABLED or _yt_exchange_authorization_code is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if self._is_null_origin() or not self._client_is_local():
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ アクセスが拒否されました</h3>
+                <p style="color:#cbd5e1;">YouTube の Google 認可コールバックは localhost からのみ受け付けます。</p>
+                </body></html>
+                """, 403)
+                return
+            state_param = query.get("state", [""])[0]
+            error_param = (query.get("error", [""])[0] or "").strip()
+            if error_param:
+                _consume_youtube_oauth_state(state_param)
+                safe_err = html.escape(error_param)
+                self.send_html(f"""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ Google 認可がキャンセルまたは拒否されました</h3>
+                <p style="color:#cbd5e1;">理由: <code>{safe_err}</code></p>
+                </body></html>
+                """, 400)
+                return
+            code = (query.get("code", [""])[0] or "").strip()
+            if not _consume_youtube_oauth_state(state_param):
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ 認可の検証に失敗しました</h3>
+                <p style="color:#cbd5e1;">認可フローの state が一致しないか有効期限切れです。CommentViewer 管理ページからやり直してください。</p>
+                </body></html>
+                """, 400)
+                return
+            if not code:
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ 認可コードがありません</h3>
+                <p style="color:#cbd5e1;">Google からの応答に code パラメータが含まれていません。やり直してください。</p>
+                </body></html>
+                """, 400)
+                return
+            try:
+                status_info = _yt_exchange_authorization_code(
+                    code,
+                    configured_youtube_handle=load_twitch_config().get("youtube_handle", ""),
+                )
+            except Exception as exc:
+                safe_msg = html.escape(getattr(exc, "message", "認可トークンの交換に失敗しました"))
+                http_code = getattr(exc, "status_code", 500)
+                if http_code < 400 or http_code >= 600:
+                    http_code = 500
+                self.send_html(f"""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ Google 認可を完了できませんでした</h3>
+                <p style="color:#cbd5e1;">{safe_msg}</p>
+                </body></html>
+                """, http_code)
+                return
+            safe_ch = html.escape(status_info.get("channel_title") or status_info.get("channel_id") or "")
+            self.send_html(f"""
+            <html><body style="background:#111216;color:#10b981;font-family:sans-serif;padding:32px;text-align:center;">
+            <h2>✅ YouTube 枠作成用 Google 認可が完了しました！</h2>
+            <p style="color:#cbd5e1;">認可チャンネル: <strong>{safe_ch}</strong></p>
+            <p style="color:#94a3b8;">このタブを閉じて CommentViewer 管理ページに戻ってください。</p>
+            <script>
+              try {{
+                const bc = new BroadcastChannel('obs_widgets_youtube_auth_v1');
+                bc.postMessage({{ type: 'auth_updated', timestamp: Date.now() }});
+              }} catch (e) {{}}
+              setTimeout(() => window.close(), 1500);
+            </script>
+            </body></html>
+            """)
+            return
+
+        # 6-C. YouTube 枠作成 API ステータス取得（秘密情報は含めない、Origin + _can_write 保護）
+        if parsed.path == "/api/youtube/live/status":
+            if not _YOUTUBE_LIVE_API_ENABLED or _get_youtube_live_status is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._require_youtube_live_access():
+                return
+            self.send_json(_get_youtube_live_status())
+            return
+
         # 7. ミニドック用：周辺アプリ（VOICEVOX・veadotube mini・字幕ちゃん・YouTube）稼働ステータス一括取得
         if parsed.path == "/api/launcher/status":
             if get_all_launcher_status is None:
@@ -2067,6 +2314,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/twitch/eventsub/subscribe",
             "/api/youtube/reconnect",
             "/api/youtube/test",
+            "/api/youtube/live/stream",
+            "/api/youtube/live/stream-credentials",
+            "/api/youtube/live/broadcast",
             "/api/subtitle/lang",
             "/api/avatar-layouts",
             "/api/cubase-bridge/event",
@@ -2099,6 +2349,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": "unauthorized: API token required"}, 401)
             return
 
+        if parsed.path.startswith("/api/youtube/live/") and not self._require_youtube_live_access():
+            return
+
         if parsed.path in (
             "/api/feed-log",
             "/api/twitch/save-config",
@@ -2107,6 +2360,12 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/subtitle/lang",
             "/api/youtube/reconnect",
             "/api/youtube/test",
+            "/api/youtube/live/stream",
+            "/api/youtube/live/stream-credentials",
+            "/api/youtube/live/broadcast",
+            "/api/youtube/live/stream",
+            "/api/youtube/live/stream-credentials",
+            "/api/youtube/live/broadcast",
             "/api/launcher/action",
             "/api/voicevox/tts",
             "/api/voicevox/synthesis",
@@ -2656,6 +2915,68 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             kind = str(req_data.get("kind") or "").strip()
             res_info = YOUTUBE_MANAGER.inject_test_innertube_event(kind)
             self.send_json({"status": "ok", "kind": kind, **res_info})
+            return
+
+        # 6-B2. YouTube Live 枠作成 API (永続ストリーム準備・資格情報取得・枠作成＆紐づけ)
+        if parsed.path == "/api/youtube/live/stream":
+            if not _YOUTUBE_LIVE_API_ENABLED or _yt_ensure_reusable_stream is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                stream_title = req_data.get("title")
+                if stream_title is not None and not isinstance(stream_title, str):
+                    self.send_json({
+                        "error": "title は文字列で指定してください",
+                        "error_category": "invalid_input",
+                        "error_label": "入力不正",
+                    }, 400)
+                    return
+                stream_info = _yt_ensure_reusable_stream(
+                    stream_title=stream_title or "OBS_Widgets Reusable Stream"
+                )
+                self.send_json({
+                    "status": "ok",
+                    "reusable_stream": stream_info,
+                    "live_status": _get_youtube_live_status(),
+                })
+            except Exception as exc:
+                self._send_youtube_live_api_error(exc)
+            return
+
+        if parsed.path == "/api/youtube/live/stream-credentials":
+            if not _YOUTUBE_LIVE_API_ENABLED or _yt_get_stream_credentials is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                creds = _yt_get_stream_credentials()
+                self.send_json({"status": "ok", **creds})
+            except Exception as exc:
+                self._send_youtube_live_api_error(exc)
+            return
+
+        if parsed.path == "/api/youtube/live/broadcast":
+            if not _YOUTUBE_LIVE_API_ENABLED or _yt_create_and_bind_broadcast is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                has_privacy = "privacyStatus" in req_data or "privacy_status" in req_data
+                privacy_val = req_data.get(
+                    "privacyStatus",
+                    req_data.get("privacy_status", "public"),
+                )
+                broadcast = _yt_create_and_bind_broadcast(
+                    req_data.get("title"),
+                    req_data.get("description", ""),
+                    privacy_val,
+                    privacy_key_present=has_privacy,
+                )
+                self.send_json({
+                    "status": "ok",
+                    "broadcast": broadcast,
+                    "live_status": _get_youtube_live_status(),
+                })
+            except Exception as exc:
+                self._send_youtube_live_api_error(exc)
             return
 
         # 6-C. ミニドック用：周辺アプリの一括起動・一括終了・個別起動/停止
