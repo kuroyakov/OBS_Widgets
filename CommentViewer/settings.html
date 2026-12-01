@@ -274,6 +274,43 @@
         </div>
       </div>
 
+      <div class="section" id="twitch-channel-section">
+        <div class="row" style="justify-content:space-between;">
+          <div class="section-title">🟣 Twitch 配信情報設定（タイトル・カテゴリ）</div>
+          <button type="button" id="btn-twitch-refresh" class="btn" title="最新の配信情報を再取得">🔄 再取得</button>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <span id="lbl-twitch-auth-status" class="muted">確認中...</span>
+          <button type="button" id="btn-twitch-auth" class="btn btn-primary" style="display:none;">🔑 Twitch 認可</button>
+        </div>
+
+        <div id="twitch-channel-error-box" class="yt-live-error">
+          <div id="lbl-twitch-channel-error"></div>
+        </div>
+
+        <div class="yt-live-guide" style="color:var(--text);">
+          <div>現在のタイトル: <span id="lbl-twitch-current-title" class="muted">-</span></div>
+          <div>現在のカテゴリ: <span id="lbl-twitch-current-category" class="muted">-</span></div>
+        </div>
+
+        <div id="twitch-channel-controls" style="display:none;flex-direction:column;gap:8px;">
+          <form id="form-twitch-title" class="row">
+            <input type="text" id="inp-twitch-title" maxlength="140" placeholder="配信タイトル（1〜140文字）">
+            <button type="submit" id="btn-twitch-set-title" class="btn btn-primary">タイトルを更新</button>
+          </form>
+
+          <div class="row">
+            <input type="text" id="inp-twitch-category-query" maxlength="100" placeholder="カテゴリ名を検索（例: Just Chatting, Street Fighter）">
+            <button type="button" id="btn-twitch-category-search" class="btn">🔍 検索</button>
+          </div>
+          <div id="lbl-twitch-category-search-status" class="muted" style="display:none;"></div>
+          <div id="twitch-category-select-row" class="row" style="display:none;">
+            <select id="sel-twitch-category" style="flex:1;min-width:160px;"></select>
+            <button type="button" id="btn-twitch-set-category" class="btn btn-primary">カテゴリを変更</button>
+          </div>
+        </div>
+      </div>
+
       <div class="section">
         <div class="section-title">▶️ YouTube Live 接続設定</div>
         <div class="row" style="justify-content:space-between;">

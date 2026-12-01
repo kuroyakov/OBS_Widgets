@@ -3,7 +3,7 @@ Twitch Helix API ＆ OAuth 連携モジュール (server/twitch_api.py)
 - アクセストークンの有効性・スコープ検証 (validate_twitch_token)
 - リフレッシュトークンによる自動更新 (refresh_twitch_token)
 - Twitch Helix API 汎用リクエスト (twitch_request)
-- broadcaster_id 解決・EventSub WebSocket サブスクリプション一括登録
+- カテゴリ検索 (search_twitch_categories)・broadcaster_id 解決・EventSub 一括登録
 """
 
 import json
@@ -155,6 +155,52 @@ def get_broadcaster_id_by_login(login_name, config):
     if code == 200 and data.get("data") and len(data["data"]) > 0:
         return data["data"][0]["id"]
     return None
+
+
+def search_twitch_categories(query, first=20, config=None):
+    """Twitch Helix の search/categories でゲーム/カテゴリを検索する。
+
+    401 自動リフレッシュ・SSL_CONTEXT は twitch_request() を経由して利用する。
+    返却候補は [{"id": ..., "name": ...}] のみとし、box_art_url は含めない。
+    """
+    if not isinstance(query, str):
+        return {"error": "検索キーワードは文字列で指定してください。"}, 400
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in query):
+        return {"error": "検索キーワードが不正です。"}, 400
+    q = query.strip()
+    if not q:
+        return {"error": "検索キーワードを指定してください。"}, 400
+    if len(q) > 100:
+        return {"error": "検索キーワードが不正です。"}, 400
+    if isinstance(first, bool) or not isinstance(first, int) or first < 1 or first > 50:
+        return {"error": "first は 1〜50 の整数で指定してください。"}, 400
+
+    params = urllib.parse.urlencode({"query": q, "first": first})
+    res_data, code = twitch_request(f"search/categories?{params}", "GET", config=config)
+
+    if code == 200:
+        if not isinstance(res_data, dict) or not isinstance(res_data.get("data"), list):
+            return {"error": "Twitch API の応答形式が不正です。"}, 502
+        categories = []
+        for item in res_data["data"]:
+            if not isinstance(item, dict):
+                continue
+            cat_id = str(item.get("id") or "").strip()
+            cat_name = str(item.get("name") or "").strip()
+            if cat_id and cat_name:
+                categories.append({"id": cat_id, "name": cat_name})
+        return {"status": "ok", "categories": categories}, 200
+
+    err_msg = res_data.get("error") if isinstance(res_data, dict) else None
+    if code == 400:
+        return {"error": err_msg or "リクエストが不正です。"}, 400
+    if code == 401:
+        return {"error": err_msg or "Access Token が無効または期限切れです。"}, 401
+    if code == 429:
+        return {"error": err_msg or "Twitch API のレート制限に達しました。"}, 429
+    if code >= 500 or code < 200:
+        return {"error": err_msg or "Twitch API への接続に失敗しました。"}, 502
+    return {"error": err_msg or "Twitch API エラーが発生しました。"}, code
 
 
 def register_eventsub_subscriptions(session_id, b_id, user_id, config):
