@@ -201,6 +201,7 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
             # ルート直下ファイル
             "/README.md",
             "/SPEC.md",
+            "/PRIVACY.md",
             "/server.py",
             "/twitch_config.example.json",
             "/twitch_config.json",

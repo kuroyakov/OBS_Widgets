@@ -216,6 +216,8 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         self.assertEqual(st["state"], "unauthorized")
         self.assertFalse(st["active"])
         self.assertTrue(os.path.isfile(self.state_path + ".corrupt"))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(self.state_path + ".corrupt").st_mode), 0o600)
 
         # 別の破損内容なら時刻付き退避ファイルを追加作成
         with open(self.state_path, "w", encoding="utf-8") as f:
@@ -696,10 +698,12 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_oauth_flow_isolation_and_error_callback(self):
-        # 1. 未設定時は 400 HTML
+        # 1. 未設定時は 400 HTML（未使用の state も発行しない）
         st, _, body = _raw_http_request(self.port, "GET", "/api/youtube/auth")
         self.assertEqual(st, 400)
         self.assertIn("youtube_api_client_secret.json", body.decode("utf-8"))
+        with server_handler._youtube_oauth_state_lock:
+            self.assertEqual(len(server_handler._pending_youtube_oauth_states), 0)
 
         # 2. 非ローカルは 403
         with open(self.secret_path, "w", encoding="utf-8") as f:

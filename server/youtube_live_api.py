@@ -262,6 +262,22 @@ def load_client_secret(client_secret_file=None):
     return inspect_client_secret(client_secret_file)["credentials"]
 
 
+def _open_private_exclusive(path, binary=False):
+    """作成瞬間から 0o600（POSIX）の排他ファイルを開いて返す。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        mode = "wb" if binary else "w"
+        if binary:
+            return os.fdopen(fd, mode)
+        return os.fdopen(fd, mode, encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def _backup_corrupt_state_file(state_file):
     try:
         with open(state_file, "rb") as f:
@@ -276,11 +292,14 @@ def _backup_corrupt_state_file(state_file):
             with open(backup, "rb") as f:
                 if f.read() == corrupt:
                     return
-            backup = state_file + ".corrupt-" + time.strftime("%Y%m%d%H%M%S")
-        with open(backup, "wb") as f:
+            base_backup = state_file + ".corrupt-" + time.strftime("%Y%m%d%H%M%S")
+            backup = base_backup
+            suffix = 1
+            while os.path.exists(backup):
+                backup = f"{base_backup}-{suffix}"
+                suffix += 1
+        with _open_private_exclusive(backup, binary=True) as f:
             f.write(corrupt)
-        if os.name == "posix":
-            os.chmod(backup, 0o600)
         print(f"[youtube_live_api] 破損した状態ファイルを退避しました: {backup}")
     except OSError as e:
         print(f"[youtube_live_api] 破損状態ファイルの退避に失敗しました: {type(e).__name__}")
@@ -356,24 +375,24 @@ def load_youtube_api_state(state_file=None):
 
 
 def _write_state_atomic(state, state_file=None):
-    """状態 dict を POSIX 0o600 で一時ファイルに fsync 書き込みし os.replace で置換する。"""
+    """状態 dict を作成瞬間から POSIX 0o600 で一時ファイルに fsync 書き込みし os.replace で置換する。"""
     target = state_file or YOUTUBE_API_STATE_FILE
     parent_dir = os.path.dirname(os.path.abspath(target))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
     tmp_file = f"{target}.tmp.{threading.get_ident()}"
     try:
-        with open(tmp_file, "w", encoding="utf-8") as f:
+        if os.path.lexists(tmp_file):
+            os.remove(tmp_file)
+        with _open_private_exclusive(tmp_file, binary=False) as f:
             json.dump(state, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        if os.name == "posix":
-            os.chmod(tmp_file, 0o600)
         os.replace(tmp_file, target)
     except Exception as e:
         print(f"[youtube_live_api] youtube_api_state.json の保存に失敗しました: {type(e).__name__}")
         try:
-            if os.path.exists(tmp_file):
+            if os.path.lexists(tmp_file):
                 os.remove(tmp_file)
         except OSError:
             pass

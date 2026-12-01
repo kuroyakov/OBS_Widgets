@@ -162,6 +162,7 @@ try:
         exchange_authorization_code as _yt_exchange_authorization_code,
         get_stream_credentials as _yt_get_stream_credentials,
         get_youtube_live_status as _get_youtube_live_status,
+        inspect_client_secret as _yt_inspect_client_secret,
     )
     _YOUTUBE_LIVE_API_ENABLED = True
 except ImportError as e:
@@ -179,6 +180,7 @@ except ImportError as e:
     _yt_exchange_authorization_code = None
     _yt_get_stream_credentials = None
     _get_youtube_live_status = None
+    _yt_inspect_client_secret = None
     _YOUTUBE_LIVE_API_ENABLED = False
 from .event_log import log_event
 from .feed_log import is_off_stream_comments_enabled as feed_log_off_stream_comments_enabled
@@ -1829,10 +1831,22 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 </body></html>
                 """, 403)
                 return
+            secret_info = _yt_inspect_client_secret() if _yt_inspect_client_secret is not None else {"configured": False}
+            if not secret_info.get("configured"):
+                msg = html.escape(secret_info.get("error") or "youtube_api_client_secret.json が未設定または不正です")
+                self.send_html(f"""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ クライアント設定が見つかりません</h3>
+                <p style="color:#cbd5e1;">{msg}</p>
+                <p style="color:#94a3b8;"><code>docs/youtube_live_setup.md</code> の手順に従い、リポジトリ直下に <code>youtube_api_client_secret.json</code> を配置してください。</p>
+                </body></html>
+                """, 400)
+                return
             state = _issue_youtube_oauth_state()
             try:
                 auth_url = _yt_build_authorization_url(state)
             except Exception as exc:
+                _consume_youtube_oauth_state(state)
                 msg = html.escape(getattr(exc, "message", str(exc)))
                 self.send_html(f"""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
@@ -2360,9 +2374,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/subtitle/lang",
             "/api/youtube/reconnect",
             "/api/youtube/test",
-            "/api/youtube/live/stream",
-            "/api/youtube/live/stream-credentials",
-            "/api/youtube/live/broadcast",
             "/api/youtube/live/stream",
             "/api/youtube/live/stream-credentials",
             "/api/youtube/live/broadcast",
