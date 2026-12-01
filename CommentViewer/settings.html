@@ -156,6 +156,17 @@
       color: #fecaca;
     }
     .yt-live-error.visible { display: block; }
+    .yt-live-warning {
+      display: none;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      background: rgba(245, 158, 11, 0.12);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: #fde68a;
+      white-space: pre-line;
+    }
+    .yt-live-warning.visible { display: block; }
     .yt-live-guide {
       border: 1px solid var(--border);
       background: rgba(30, 41, 59, 0.5);
@@ -363,6 +374,12 @@
           <input type="text" id="inp-yt-broadcast-title" maxlength="100" placeholder="配信タイトル（必須・1〜100文字・&lt; &gt; 不可）" required>
           <textarea id="inp-yt-broadcast-desc" rows="3" placeholder="配信の説明（任意・UTF-8 5000バイト以内）"></textarea>
           <div class="row">
+            <span class="muted">カテゴリ:</span>
+            <select id="sel-yt-broadcast-category" style="flex:1;">
+              <option value="" selected>指定しない（チャンネル既定のまま）</option>
+            </select>
+          </div>
+          <div class="row">
             <span class="muted">公開範囲:</span>
             <select id="sel-yt-broadcast-privacy" style="flex:1;">
               <option value="public" selected>公開 (public)</option>
@@ -377,7 +394,13 @@
           <div style="font-weight:700;">✅ 作成した枠</div>
           <div>タイトル: <span id="lbl-yt-bc-title"></span></div>
           <div>状態 / 公開範囲: <span id="lbl-yt-bc-state"></span></div>
+          <div>カテゴリ: <span id="lbl-yt-bc-category"></span></div>
           <div>視聴 URL: <a id="lnk-yt-bc-url" href="#" target="_blank" rel="noopener noreferrer" style="display:none;"></a><span id="lbl-yt-bc-url-text" class="muted"></span></div>
+        </div>
+
+        <div id="yt-live-warning-box" class="yt-live-warning">
+          <div id="lbl-yt-live-warning-title" style="font-weight:700;margin-bottom:2px;">⚠️ 注意</div>
+          <div id="lbl-yt-live-warning-msg"></div>
         </div>
       </div>
 

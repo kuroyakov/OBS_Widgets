@@ -844,6 +844,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         self.assertFalse(st["stream_selected"])
         self.assertIsNone(st["selected_stream"])
         self.assertEqual(st["last_broadcast"]["broadcast_id"], "legacy-bc-1")
+        self.assertEqual(st["last_broadcast"]["category_id"], "")
+        self.assertEqual(st["last_broadcast"]["category_title"], "")
+        self.assertIsNone(st["last_broadcast"]["category_applied"])
         # 破損退避やファイル削除を起こさず、既存の認可情報を保持する
         self.assertTrue(os.path.isfile(self.state_path))
         corrupt_files = [
@@ -939,7 +942,338 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         self.assertEqual(bc["watch_url"], "https://www.youtube.com/watch?v=bc-created-1")
         self.assertEqual(bc["privacy_status"], "public")
         self.assertEqual(bc["stream_id"], "stream-selected-1")
+        self.assertEqual(bc["category_id"], "")
+        self.assertEqual(bc["category_title"], "")
+        self.assertIsNone(bc["category_applied"])
+        self.assertEqual(bc["warnings"], [])
         self.assertEqual([c["method"] for c in transport.calls], ["POST", "POST", "POST"])
+        self.assertFalse(any("/videos" in c["url"] for c in transport.calls))
+        raw_lb = self._read_state_raw()["last_broadcast"]
+        self.assertIsNone(raw_lb["category_applied"])
+        self.assertNotIn("warnings", raw_lb)
+
+    def test_get_youtube_live_status_includes_14_standard_categories(self):
+        st = yt_api.get_youtube_live_status(
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+        )
+        cats = st["categories"]
+        self.assertEqual(len(cats), 14)
+        by_id = {c["id"]: c["title"] for c in cats}
+        self.assertEqual(
+            set(by_id.keys()),
+            {"1", "2", "10", "15", "17", "19", "20", "22", "23", "24", "25", "26", "27", "28"},
+        )
+        self.assertEqual(by_id["20"], "ゲーム")
+        self.assertEqual(set(by_id.keys()), set(yt_api.ALLOWED_YOUTUBE_CATEGORY_IDS))
+
+    def test_create_and_bind_broadcast_with_category_preserves_writable_snippet_and_excludes_readonly(self):
+        self._write_secret(_make_web_client_secret())
+        self._write_state({
+            "refresh_token": "ref-1",
+            "channel_id": "UC111",
+            "reauth_required": False,
+            "selected_stream": {
+                "stream_id": "stream-selected-1",
+                "title": "OBS Primary",
+            },
+        })
+        now_box = [1_700_000_000.0]
+
+        def handler_fn(url, method, headers, body_bytes, call_idx):
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "acc-ok", "expires_in": 3600}).encode("utf-8")
+            if "liveBroadcasts?" in url:
+                return 200, json.dumps({
+                    "id": "bc-cat-1",
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "unlisted"},
+                }).encode("utf-8")
+            if "liveBroadcasts/bind?" in url:
+                return 200, json.dumps({
+                    "id": "bc-cat-1",
+                    "snippet": {"title": "ゲーム配信", "description": "概要文"},
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "unlisted"},
+                }).encode("utf-8")
+            if "videos?part=snippet&id=" in url:
+                self.assertEqual(method, "GET")
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+                self.assertEqual(qs["id"], ["bc-cat-1"])
+                return 200, json.dumps({
+                    "items": [{
+                        "id": "bc-cat-1",
+                        "snippet": {
+                            "title": "ゲーム配信",
+                            "description": "概要文",
+                            "categoryId": "22",
+                            "tags": ["OBS", "ゲーム"],
+                            "defaultLanguage": "ja",
+                            "defaultAudioLanguage": "ja",
+                            "publishedAt": "2023-11-14T22:13:20Z",
+                            "channelId": "UC111",
+                            "channelTitle": "TestChannel",
+                            "thumbnails": {"default": {"url": "https://example.com/t.jpg"}},
+                            "localized": {"title": "ゲーム配信", "description": "概要文"},
+                        },
+                    }],
+                }).encode("utf-8")
+            if url.endswith("videos?part=snippet"):
+                self.assertEqual(method, "PUT")
+                body = json.loads(body_bytes.decode("utf-8"))
+                self.assertEqual(body["id"], "bc-cat-1")
+                snip = body["snippet"]
+                self.assertEqual(snip["title"], "ゲーム配信")
+                self.assertEqual(snip["description"], "概要文")
+                self.assertEqual(snip["categoryId"], "20")
+                self.assertEqual(snip["tags"], ["OBS", "ゲーム"])
+                self.assertEqual(snip["defaultLanguage"], "ja")
+                self.assertEqual(snip["defaultAudioLanguage"], "ja")
+                for readonly_key in ("publishedAt", "channelId", "channelTitle", "thumbnails", "localized"):
+                    self.assertNotIn(readonly_key, snip)
+                return 200, json.dumps({"id": "bc-cat-1", "snippet": snip}).encode("utf-8")
+            raise AssertionError(f"unexpected {method} {url}")
+
+        transport = _RecordingTransport(handler_fn)
+        bc = yt_api.create_and_bind_broadcast(
+            "ゲーム配信",
+            "概要文",
+            "unlisted",
+            category_id=" 20 ",
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+            transport=transport,
+            time_fn=lambda: now_box[0],
+        )
+        self.assertEqual(bc["category_id"], "20")
+        self.assertEqual(bc["category_title"], "ゲーム")
+        self.assertTrue(bc["category_applied"])
+        self.assertEqual(bc["warnings"], [])
+        self.assertEqual([c["method"] for c in transport.calls], ["POST", "POST", "POST", "GET", "PUT"])
+
+        raw = self._read_state_raw()
+        self.assertEqual(raw["last_broadcast"]["category_id"], "20")
+        self.assertEqual(raw["last_broadcast"]["category_title"], "ゲーム")
+        self.assertTrue(raw["last_broadcast"]["category_applied"])
+        self.assertNotIn("warnings", raw["last_broadcast"])
+
+    def test_category_input_validation_t3_rejects_without_api_calls_or_state_change(self):
+        self._write_secret(_make_web_client_secret())
+        initial_state = {
+            "refresh_token": "ref-1",
+            "channel_id": "UC111",
+            "reauth_required": False,
+            "selected_stream": {"stream_id": "str-1", "title": "Main"},
+            "last_broadcast": {
+                "broadcast_id": "bc-prev",
+                "title": "Previous",
+                "category_id": "20",
+                "category_title": "ゲーム",
+                "category_applied": True,
+            },
+        }
+        self._write_state(initial_state)
+        state_before = self._read_state_raw()
+        transport = _RecordingTransport(lambda *args: (200, b"{}"))
+
+        for bad_cat in ("", "   ", 20, True, ["20"], {"id": "20"}, "999", "29", "0", "gaming"):
+            with self.assertRaises(yt_api.YouTubeLiveApiError) as cm:
+                yt_api.create_and_bind_broadcast(
+                    "配信",
+                    category_id=bad_cat,
+                    client_secret_file=self.secret_path,
+                    state_file=self.state_path,
+                    transport=transport,
+                )
+            self.assertEqual(cm.exception.category, "invalid_input")
+            self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(self._read_state_raw(), state_before)
+
+    def test_category_partial_failure_returns_broadcast_and_warning_without_persisting_warnings(self):
+        self._write_secret(_make_web_client_secret())
+
+        failure_cases = [
+            # (step, status, payload, exp_cat, exp_label, exp_reason, exp_reauth)
+            ("list", 200, {"items": []}, "other", "その他", "video_not_found", False),
+            ("list", 200, {"items": [{"id": "bc-warn-1"}]}, "other", "その他", "video_not_found", False),
+            ("list", 500, {"error": {"message": "list down"}}, "other", "その他", "http_500", False),
+            (
+                "update",
+                403,
+                {"error": {"errors": [{"reason": "quotaExceeded"}], "message": "quota"}},
+                "quota_exceeded",
+                "クォータ超過",
+                "quotaExceeded",
+                False,
+            ),
+            (
+                "update",
+                429,
+                {"error": {"message": "too many requests"}},
+                "quota_exceeded",
+                "クォータ超過",
+                "quotaExceeded",
+                False,
+            ),
+            (
+                "update",
+                500,
+                {"error": {"message": "backend error"}},
+                "other",
+                "その他",
+                "http_500",
+                False,
+            ),
+            (
+                "update",
+                400,
+                {"error": {"errors": [{"reason": "invalidVideoCategoryId"}], "message": "invalid category"}},
+                "invalid_input",
+                "入力不正",
+                "invalidVideoCategoryId",
+                False,
+            ),
+            (
+                "update",
+                401,
+                {"error": {"errors": [{"reason": "authError"}], "message": "invalid creds"}},
+                "auth_expired",
+                "認証失効",
+                "authError",
+                True,
+            ),
+        ]
+
+        for idx, (fail_step, fail_status, fail_payload, exp_cat, exp_label, exp_reason, exp_reauth) in enumerate(failure_cases):
+            yt_api._clear_token_cache()
+            self._write_state({
+                "refresh_token": "super-secret-refresh-token",
+                "channel_id": "UC111",
+                "reauth_required": False,
+                "selected_stream": {"stream_id": "str-1", "title": "Main"},
+            })
+
+            def handler_fn(
+                url,
+                method,
+                headers,
+                body_bytes,
+                call_idx,
+                f_step=fail_step,
+                f_status=fail_status,
+                f_payload=fail_payload,
+                case_idx=idx,
+            ):
+                if url == yt_api.GOOGLE_TOKEN_URL:
+                    return 200, json.dumps({"access_token": "acc-secret", "expires_in": 3600}).encode("utf-8")
+                if "liveBroadcasts?" in url:
+                    return 200, json.dumps({
+                        "id": f"bc-warn-{case_idx}",
+                        "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                    }).encode("utf-8")
+                if "liveBroadcasts/bind?" in url:
+                    return 200, json.dumps({
+                        "id": f"bc-warn-{case_idx}",
+                        "snippet": {"title": "警告確認配信", "description": ""},
+                        "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                    }).encode("utf-8")
+                if "videos?part=snippet&id=" in url:
+                    if f_step == "list":
+                        return f_status, json.dumps(f_payload).encode("utf-8")
+                    return 200, json.dumps({
+                        "items": [{"id": f"bc-warn-{case_idx}", "snippet": {"title": "警告確認配信", "description": ""}}],
+                    }).encode("utf-8")
+                if url.endswith("videos?part=snippet"):
+                    self.assertEqual(f_step, "update")
+                    return f_status, json.dumps(f_payload).encode("utf-8")
+                raise AssertionError(f"unexpected {method} {url}")
+
+            transport = _RecordingTransport(handler_fn)
+            events = []
+            with mock.patch.object(yt_api, "log_event", side_effect=lambda name, detail=None: events.append((name, detail))):
+                bc = yt_api.create_and_bind_broadcast(
+                    "警告確認配信",
+                    "",
+                    "public",
+                    category_id="20",
+                    client_secret_file=self.secret_path,
+                    state_file=self.state_path,
+                    transport=transport,
+                    time_fn=lambda: 1_700_000_000.0,
+                )
+
+            self.assertEqual(bc["broadcast_id"], f"bc-warn-{idx}")
+            self.assertEqual(bc["category_id"], "")
+            self.assertEqual(bc["category_title"], "")
+            self.assertIs(bc["category_applied"], False)
+            self.assertEqual(len(bc["warnings"]), 1)
+            w = bc["warnings"][0]
+            self.assertEqual(w["code"], "category_update_failed")
+            self.assertEqual(w["error_category"], exp_cat)
+            self.assertEqual(w["error_label"], exp_label)
+            self.assertEqual(w["reason"], exp_reason)
+            self.assertIn("YouTube Studio から手動で設定してください", w["message"])
+
+            if fail_step == "list" and fail_status == 200:
+                self.assertFalse(any(c["method"] == "PUT" for c in transport.calls))
+
+            raw = self._read_state_raw()
+            self.assertEqual(raw["last_broadcast"]["broadcast_id"], f"bc-warn-{idx}")
+            self.assertIs(raw["last_broadcast"]["category_applied"], False)
+            self.assertNotIn("warnings", raw["last_broadcast"])
+            self.assertIs(raw["reauth_required"], exp_reauth)
+
+            failed_events = [e for e in events if e[0] == "youtube-live.broadcast-category-failed"]
+            self.assertEqual(len(failed_events), 1)
+            serialized_event = json.dumps(failed_events[0], ensure_ascii=False)
+            self.assertNotIn("super-secret-refresh-token", serialized_event)
+            self.assertNotIn("acc-secret", serialized_event)
+            self.assertNotIn("test-web-client-secret", serialized_event)
+
+    def test_production_default_constants_path_with_category_t7(self):
+        self._write_secret(_make_web_client_secret())
+        self._write_state({
+            "refresh_token": "ref-prod",
+            "channel_id": "UC_PROD",
+            "reauth_required": False,
+            "selected_stream": {"stream_id": "str-prod-1", "title": "Prod Stream"},
+        })
+
+        def prod_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "acc-prod", "expires_in": 3600}).encode("utf-8")
+            if "liveBroadcasts?" in url:
+                return 200, json.dumps({
+                    "id": "bc-prod-1",
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                }).encode("utf-8")
+            if "liveBroadcasts/bind?" in url:
+                return 200, json.dumps({
+                    "id": "bc-prod-1",
+                    "snippet": {"title": "本番経路テスト", "description": "desc"},
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                }).encode("utf-8")
+            if "videos?part=snippet&id=" in url:
+                return 200, json.dumps({
+                    "items": [{"id": "bc-prod-1", "snippet": {"title": "本番経路テスト", "description": "desc"}}],
+                }).encode("utf-8")
+            if url.endswith("videos?part=snippet"):
+                body = json.loads(body_bytes.decode("utf-8"))
+                self.assertEqual(body["snippet"]["categoryId"], "20")
+                return 200, json.dumps({"id": "bc-prod-1", "snippet": body["snippet"]}).encode("utf-8")
+            raise AssertionError(f"unexpected {method} {url}")
+
+        with (
+            mock.patch.object(yt_api, "YOUTUBE_CLIENT_SECRET_FILE", self.secret_path),
+            mock.patch.object(yt_api, "YOUTUBE_API_STATE_FILE", self.state_path),
+            mock.patch.object(yt_api, "_default_transport", side_effect=prod_transport),
+        ):
+            st = yt_api.get_youtube_live_status()
+            self.assertEqual(len(st["categories"]), 14)
+            bc = yt_api.create_and_bind_broadcast("本番経路テスト", "desc", "public", "20")
+            self.assertTrue(bc["category_applied"])
+            self.assertEqual(bc["category_id"], "20")
+            self.assertEqual(bc["category_title"], "ゲーム")
+            self.assertEqual(bc["warnings"], [])
 
     def test_broadcast_input_validation_t3_rejects_without_api_calls(self):
         self._write_secret(_make_web_client_secret())
@@ -1568,6 +1902,166 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
         self.assertIn("認可を完了できませんでした", body_ex.decode("utf-8"))
         with open(self.state_path, "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f)["channel_id"], "UC_HTTP_1")
+
+    def test_http_broadcast_category_success_validation_and_partial_failure_warnings(self):
+        with open(self.secret_path, "w", encoding="utf-8") as f:
+            json.dump(_make_web_client_secret(), f)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "refresh_token": "valid-refresh-tok",
+                "channel_id": "UC_HTTP_CAT",
+                "channel_title": "CatChannel",
+                "reauth_required": False,
+                "selected_stream": {"stream_id": "str-cat-1", "title": "Cat Stream"},
+            }, f)
+
+        same_origin_headers = {
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+
+        # 1. GET /api/youtube/live/status includes 14 categories
+        st_status, _, body_status = _raw_http_request(self.port, "GET", "/api/youtube/live/status")
+        self.assertEqual(st_status, 200)
+        status_json = json.loads(body_status.decode("utf-8"))
+        self.assertEqual(len(status_json["categories"]), 14)
+
+        # 2. T3 invalid categoryId rejects with 400 and 0 external calls
+        called = []
+        with mock.patch.object(
+            yt_api, "_default_transport", side_effect=lambda *a, **kw: called.append(a) or (200, b"{}")
+        ):
+            for bad_payload in (
+                {"title": "配信", "categoryId": ""},
+                {"title": "配信", "categoryId": "   "},
+                {"title": "配信", "categoryId": "999"},
+                {"title": "配信", "categoryId": 20},
+                {"title": "配信", "category_id": "999"},
+            ):
+                st_bad, _, body_bad = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/youtube/live/broadcast",
+                    body=json.dumps(bad_payload).encode("utf-8"),
+                    headers=same_origin_headers,
+                )
+                self.assertEqual(st_bad, 400)
+                self.assertEqual(json.loads(body_bad.decode("utf-8"))["error_category"], "invalid_input")
+        self.assertEqual(called, [])
+
+        # 3. categoryId=null -> 200, videos API not called
+        video_calls = []
+
+        def ok_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "acc-cat", "expires_in": 3600}).encode("utf-8")
+            if "liveBroadcasts?" in url:
+                return 200, json.dumps({
+                    "id": "bc-http-cat-1",
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                }).encode("utf-8")
+            if "liveBroadcasts/bind?" in url:
+                return 200, json.dumps({
+                    "id": "bc-http-cat-1",
+                    "snippet": {"title": "HTTP カテゴリ枠", "description": ""},
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                }).encode("utf-8")
+            if "videos?part=snippet&id=" in url:
+                video_calls.append((method, url))
+                return 200, json.dumps({
+                    "items": [{
+                        "id": "bc-http-cat-1",
+                        "snippet": {
+                            "title": "HTTP カテゴリ枠",
+                            "description": "",
+                            "tags": ["tag1"],
+                            "defaultLanguage": "ja",
+                        },
+                    }],
+                }).encode("utf-8")
+            if url.endswith("videos?part=snippet"):
+                video_calls.append((method, url))
+                body = json.loads(body_bytes.decode("utf-8"))
+                return 200, json.dumps({"id": "bc-http-cat-1", "snippet": body["snippet"]}).encode("utf-8")
+            raise AssertionError(f"unexpected {method} {url}")
+
+        with mock.patch.object(yt_api, "_default_transport", side_effect=ok_transport):
+            st_null, _, body_null = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/broadcast",
+                body=json.dumps({"title": "HTTP カテゴリ枠", "categoryId": None}).encode("utf-8"),
+                headers=same_origin_headers,
+            )
+            self.assertEqual(st_null, 200)
+            null_json = json.loads(body_null.decode("utf-8"))
+            self.assertIsNone(null_json["broadcast"]["category_applied"])
+            self.assertEqual(null_json["warnings"], [])
+            self.assertNotIn("warnings", null_json["broadcast"])
+            self.assertEqual(video_calls, [])
+
+            # 4. categoryId="20" -> 200, category_applied=True, warnings=[]
+            st_ok, _, body_ok = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/broadcast",
+                body=json.dumps({"title": "HTTP カテゴリ枠", "categoryId": "20"}).encode("utf-8"),
+                headers=same_origin_headers,
+            )
+            self.assertEqual(st_ok, 200)
+            ok_json = json.loads(body_ok.decode("utf-8"))
+            self.assertEqual(ok_json["broadcast"]["category_id"], "20")
+            self.assertEqual(ok_json["broadcast"]["category_title"], "ゲーム")
+            self.assertTrue(ok_json["broadcast"]["category_applied"])
+            self.assertEqual(ok_json["warnings"], [])
+            self.assertNotIn("warnings", ok_json["broadcast"])
+            self.assertEqual([m for m, _ in video_calls], ["GET", "PUT"])
+
+        # 5. videos.update fails -> HTTP 200 + top-level warnings + last_broadcast saved without warnings
+        def warn_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "acc-cat", "expires_in": 3600}).encode("utf-8")
+            if "liveBroadcasts?" in url:
+                return 200, json.dumps({
+                    "id": "bc-http-warn-1",
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                }).encode("utf-8")
+            if "liveBroadcasts/bind?" in url:
+                return 200, json.dumps({
+                    "id": "bc-http-warn-1",
+                    "snippet": {"title": "警告HTTP枠", "description": ""},
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
+                }).encode("utf-8")
+            if "videos?part=snippet&id=" in url:
+                return 200, json.dumps({
+                    "items": [{"id": "bc-http-warn-1", "snippet": {"title": "警告HTTP枠", "description": ""}}],
+                }).encode("utf-8")
+            if url.endswith("videos?part=snippet"):
+                return 403, json.dumps({
+                    "error": {"errors": [{"reason": "quotaExceeded"}], "message": "quota"}
+                }).encode("utf-8")
+            raise AssertionError(f"unexpected {method} {url}")
+
+        with mock.patch.object(yt_api, "_default_transport", side_effect=warn_transport):
+            st_warn, _, body_warn = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/broadcast",
+                body=json.dumps({"title": "警告HTTP枠", "category_id": "10"}).encode("utf-8"),
+                headers=same_origin_headers,
+            )
+        self.assertEqual(st_warn, 200)
+        warn_json = json.loads(body_warn.decode("utf-8"))
+        self.assertEqual(warn_json["broadcast"]["broadcast_id"], "bc-http-warn-1")
+        self.assertIs(warn_json["broadcast"]["category_applied"], False)
+        self.assertNotIn("warnings", warn_json["broadcast"])
+        self.assertEqual(len(warn_json["warnings"]), 1)
+        self.assertEqual(warn_json["warnings"][0]["code"], "category_update_failed")
+        self.assertEqual(warn_json["warnings"][0]["error_category"], "quota_exceeded")
+        self.assertIs(warn_json["live_status"]["last_broadcast"]["category_applied"], False)
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            saved_state = json.load(f)
+        self.assertNotIn("warnings", saved_state["last_broadcast"])
 
 
 if __name__ == "__main__":

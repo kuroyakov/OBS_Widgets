@@ -3,7 +3,8 @@ YouTube Live 枠作成・既存ストリーム選択モジュール (server/yout
 
 Google OAuth 2.0 認可、YouTube Data API v3 によるチャンネル既存ストリーム一覧取得
 (liveStreams.list)、選択済みストリームへの自動開始/自動停止付き配信枠作成・紐づけ
-(liveBroadcasts.insert -> liveBroadcasts.bind) を Python 標準ライブラリのみで提供する。
+(liveBroadcasts.insert -> liveBroadcasts.bind)、および任意指定時の動画カテゴリ設定
+(videos.list -> videos.update) を Python 標準ライブラリのみで提供する。
 
 注意:
 - チャット読み取り (server/youtube_chat.py / InnerTube) とは独立しており変更しない。
@@ -44,6 +45,26 @@ BROADCAST_START_OFFSET_SEC = 30.0
 MAX_STREAM_LIST_PAGES = 5
 ALLOWED_PRIVACY_STATUSES = frozenset({"public", "unlisted", "private"})
 
+# YouTube Data API v3 の標準付与可能カテゴリ 14 種（JP / グローバル共通 assignable=true）
+YOUTUBE_VIDEO_CATEGORIES = (
+    {"id": "1", "title": "映画とアニメ"},
+    {"id": "2", "title": "自動車と乗り物"},
+    {"id": "10", "title": "音楽"},
+    {"id": "15", "title": "ペットと動物"},
+    {"id": "17", "title": "スポーツ"},
+    {"id": "19", "title": "旅行とイベント"},
+    {"id": "20", "title": "ゲーム"},
+    {"id": "22", "title": "ブログ"},
+    {"id": "23", "title": "コメディー"},
+    {"id": "24", "title": "エンターテイメント"},
+    {"id": "25", "title": "ニュースと政治"},
+    {"id": "26", "title": "ハウツーとスタイル"},
+    {"id": "27", "title": "教育"},
+    {"id": "28", "title": "科学と技術"},
+)
+YOUTUBE_CATEGORY_TITLES = {item["id"]: item["title"] for item in YOUTUBE_VIDEO_CATEGORIES}
+ALLOWED_YOUTUBE_CATEGORY_IDS = frozenset(YOUTUBE_CATEGORY_TITLES)
+
 ERROR_CATEGORY_LABELS = {
     "auth_expired": "認証失効",
     "quota_exceeded": "クォータ超過",
@@ -75,6 +96,7 @@ _INVALID_INPUT_API_REASONS = frozenset({
     "invalidDescription",
     "invalidScheduledStartTime",
     "invalidPrivacyStatus",
+    "invalidVideoCategoryId",
     "required",
 })
 
@@ -357,6 +379,25 @@ def _sanitize_loaded_state(loaded):
         watch_url = str(lb.get("watch_url") or "").strip()
         if not watch_url.startswith(YOUTUBE_WATCH_URL_PREFIX):
             watch_url = f"{YOUTUBE_WATCH_URL_PREFIX}{bid}"
+        raw_cat_id = lb.get("category_id")
+        clean_cat_id = raw_cat_id.strip() if isinstance(raw_cat_id, str) else ""
+        if clean_cat_id not in ALLOWED_YOUTUBE_CATEGORY_IDS:
+            clean_cat_id = ""
+        raw_cat_title = lb.get("category_title")
+        clean_cat_title = (
+            raw_cat_title.strip()
+            if isinstance(raw_cat_title, str) and raw_cat_title.strip()
+            else YOUTUBE_CATEGORY_TITLES.get(clean_cat_id, "")
+        )
+        if not clean_cat_id:
+            clean_cat_title = ""
+        raw_cat_applied = lb.get("category_applied")
+        if raw_cat_applied is True:
+            clean_cat_applied = True
+        elif raw_cat_applied is False:
+            clean_cat_applied = False
+        else:
+            clean_cat_applied = None
         state["last_broadcast"] = {
             "broadcast_id": bid,
             "title": str(lb.get("title") or "").strip(),
@@ -366,6 +407,9 @@ def _sanitize_loaded_state(loaded):
             "life_cycle_status": str(lb.get("life_cycle_status") or "").strip(),
             "scheduled_start_time": str(lb.get("scheduled_start_time") or "").strip(),
             "stream_id": str(lb.get("stream_id") or "").strip(),
+            "category_id": clean_cat_id,
+            "category_title": clean_cat_title,
+            "category_applied": clean_cat_applied,
             "created_at": str(lb.get("created_at") or "").strip(),
         }
 
@@ -508,6 +552,7 @@ def get_youtube_live_status(client_secret_file=None, state_file=None):
         "stream_selected": stream_summary is not None,
         "selected_stream": stream_summary,
         "last_broadcast": last_broadcast,
+        "categories": [dict(c) for c in YOUTUBE_VIDEO_CATEGORIES],
     }
 
 
@@ -1129,7 +1174,14 @@ def select_stream(
     return dict(selected)
 
 
-def validate_broadcast_input(title, description="", privacy_status="public", *, privacy_key_present=False):
+def validate_broadcast_input(
+    title,
+    description="",
+    privacy_status="public",
+    category_id=None,
+    *,
+    privacy_key_present=False,
+):
     """枠作成入力を T3 境界チェックで検証・正規化する。"""
     if not isinstance(title, str):
         raise YouTubeLiveApiError("タイトルは文字列で指定してください", category="invalid_input", status_code=400)
@@ -1164,13 +1216,114 @@ def validate_broadcast_input(title, description="", privacy_status="public", *, 
             status_code=400,
         )
 
-    return clean_title, clean_desc, clean_privacy
+    if category_id is None:
+        clean_category_id = ""
+    elif not isinstance(category_id, str):
+        raise YouTubeLiveApiError(
+            "カテゴリ ID は文字列で指定してください",
+            category="invalid_input",
+            status_code=400,
+            reason="invalid_category_id",
+        )
+    else:
+        clean_category_id = category_id.strip()
+        if not clean_category_id:
+            raise YouTubeLiveApiError(
+                "カテゴリ ID が空です（指定しない場合はキーを省略してください）",
+                category="invalid_input",
+                status_code=400,
+                reason="invalid_category_id",
+            )
+        if clean_category_id not in ALLOWED_YOUTUBE_CATEGORY_IDS:
+            raise YouTubeLiveApiError(
+                "指定されたカテゴリ ID は利用できません",
+                category="invalid_input",
+                status_code=400,
+                reason="invalid_category_id",
+            )
+
+    return clean_title, clean_desc, clean_privacy, clean_category_id
+
+
+def _apply_video_category(
+    broadcast_id,
+    category_id,
+    fallback_title,
+    fallback_description,
+    *,
+    client_secret_file=None,
+    state_file=None,
+    transport=None,
+    time_fn=None,
+):
+    """作成済み配信枠の動画 snippet を読み取り保全しつつ categoryId を更新する (T2)。"""
+    video_query = urllib.parse.urlencode({
+        "part": "snippet",
+        "id": broadcast_id,
+    })
+    video_list_resp = _youtube_api_request(
+        f"videos?{video_query}",
+        method="GET",
+        client_secret_file=client_secret_file,
+        state_file=state_file,
+        transport=transport,
+        time_fn=time_fn,
+    )
+    items = video_list_resp.get("items") if isinstance(video_list_resp, dict) else None
+    if (
+        not isinstance(items, list)
+        or not items
+        or not isinstance(items[0], dict)
+        or not isinstance(items[0].get("snippet"), dict)
+    ):
+        raise YouTubeLiveApiError(
+            "作成した配信枠の動画情報 (snippet) を取得できませんでした",
+            category="other",
+            status_code=502,
+            reason="video_not_found",
+        )
+
+    current_snippet = items[0]["snippet"]
+    # 読み取り専用フィールド (publishedAt / thumbnails / localized 等) を除いた書き込み可能項目のみ保全する
+    update_snippet = {
+        "title": (
+            current_snippet["title"]
+            if isinstance(current_snippet.get("title"), str) and current_snippet["title"].strip()
+            else fallback_title
+        ),
+        "description": (
+            current_snippet["description"]
+            if isinstance(current_snippet.get("description"), str)
+            else fallback_description
+        ),
+        "categoryId": category_id,
+    }
+    if isinstance(current_snippet.get("tags"), list):
+        update_snippet["tags"] = list(current_snippet["tags"])
+    for lang_key in ("defaultLanguage", "defaultAudioLanguage"):
+        lang_val = current_snippet.get(lang_key)
+        if isinstance(lang_val, str) and lang_val.strip():
+            update_snippet[lang_key] = lang_val
+
+    _youtube_api_request(
+        "videos?part=snippet",
+        method="PUT",
+        body_obj={
+            "id": broadcast_id,
+            "snippet": update_snippet,
+        },
+        client_secret_file=client_secret_file,
+        state_file=state_file,
+        transport=transport,
+        time_fn=time_fn,
+    )
 
 
 def create_and_bind_broadcast(
     title,
     description="",
     privacy_status="public",
+    category_id=None,
     *,
     privacy_key_present=False,
     client_secret_file=None,
@@ -1178,11 +1331,16 @@ def create_and_bind_broadcast(
     transport=None,
     time_fn=None,
 ):
-    """配信枠を作成 (liveBroadcasts.insert) し、選択済み既存ストリームに紐づける (liveBroadcasts.bind)。"""
-    clean_title, clean_desc, clean_privacy = validate_broadcast_input(
+    """配信枠を作成 (liveBroadcasts.insert) し、選択済み既存ストリームに紐づける (liveBroadcasts.bind)。
+
+    category_id が指定された場合は videos.list -> videos.update で動画カテゴリを設定する。
+    カテゴリ設定に失敗しても例外を投げず、warnings を付与して枠作成成功として返す。
+    """
+    clean_title, clean_desc, clean_privacy, clean_category_id = validate_broadcast_input(
         title,
         description,
         privacy_status,
+        category_id,
         privacy_key_present=privacy_key_present,
     )
     clock = time_fn or time.time
@@ -1257,10 +1415,63 @@ def create_and_bind_broadcast(
     bind_status = bind_resp.get("status") if isinstance(bind_resp.get("status"), dict) else {}
     insert_status = insert_resp.get("status") if isinstance(insert_resp.get("status"), dict) else {}
 
+    resolved_title = str(bind_snippet.get("title") or clean_title).strip()
+    resolved_description = str(
+        bind_snippet.get("description") if "description" in bind_snippet else clean_desc
+    )
+
+    applied_category_id = ""
+    applied_category_title = ""
+    category_applied = None
+    warnings = []
+    if clean_category_id:
+        try:
+            _apply_video_category(
+                broadcast_id,
+                clean_category_id,
+                resolved_title,
+                resolved_description,
+                client_secret_file=client_secret_file,
+                state_file=target_state_file,
+                transport=transport,
+                time_fn=clock,
+            )
+            applied_category_id = clean_category_id
+            applied_category_title = YOUTUBE_CATEGORY_TITLES[clean_category_id]
+            category_applied = True
+        except Exception as exc:
+            category_applied = False
+            if isinstance(exc, YouTubeLiveApiError):
+                err_category = exc.category
+                err_label = exc.label
+                err_reason = exc.reason or exc.category
+                err_detail = exc.message
+            else:
+                err_category = "other"
+                err_label = ERROR_CATEGORY_LABELS["other"]
+                err_reason = type(exc).__name__
+                err_detail = type(exc).__name__
+            warnings.append({
+                "code": "category_update_failed",
+                "error_category": err_category,
+                "error_label": err_label,
+                "reason": err_reason,
+                "message": (
+                    "配信枠の作成は完了しましたが、カテゴリの設定に失敗しました"
+                    f"（YouTube Studio から手動で設定してください）: {err_detail}"
+                ),
+            })
+            log_event("youtube-live.broadcast-category-failed", {
+                "broadcast_id": broadcast_id,
+                "requested_category_id": clean_category_id,
+                "error_category": err_category,
+                "reason": err_reason,
+            })
+
     last_broadcast = {
         "broadcast_id": broadcast_id,
-        "title": str(bind_snippet.get("title") or clean_title).strip(),
-        "description": str(bind_snippet.get("description") if "description" in bind_snippet else clean_desc),
+        "title": resolved_title,
+        "description": resolved_description,
         "privacy_status": str(bind_status.get("privacyStatus") or clean_privacy).strip(),
         "watch_url": f"{YOUTUBE_WATCH_URL_PREFIX}{broadcast_id}",
         "life_cycle_status": str(
@@ -1268,6 +1479,9 @@ def create_and_bind_broadcast(
         ).strip(),
         "scheduled_start_time": str(bind_snippet.get("scheduledStartTime") or scheduled_start).strip(),
         "stream_id": stream_id,
+        "category_id": applied_category_id,
+        "category_title": applied_category_title,
+        "category_applied": category_applied,
         "created_at": _now_iso(clock()),
     }
 
@@ -1280,5 +1494,9 @@ def create_and_bind_broadcast(
         "broadcast_id": broadcast_id,
         "privacy_status": last_broadcast["privacy_status"],
         "stream_id": stream_id,
+        "category_id": applied_category_id,
+        "category_applied": category_applied,
     })
-    return last_broadcast
+    result = dict(last_broadcast)
+    result["warnings"] = warnings
+    return result

@@ -61,13 +61,18 @@ const ytStreamEmptyMsg = document.getElementById('yt-stream-empty-msg');
 const formYtBroadcast = document.getElementById('form-yt-broadcast');
 const inpYtBroadcastTitle = document.getElementById('inp-yt-broadcast-title');
 const inpYtBroadcastDesc = document.getElementById('inp-yt-broadcast-desc');
+const selYtBroadcastCategory = document.getElementById('sel-yt-broadcast-category');
 const selYtBroadcastPrivacy = document.getElementById('sel-yt-broadcast-privacy');
 const btnYtCreateBroadcast = document.getElementById('btn-yt-create-broadcast');
 const ytLastBroadcastBox = document.getElementById('yt-last-broadcast-box');
 const lblYtBcTitle = document.getElementById('lbl-yt-bc-title');
 const lblYtBcState = document.getElementById('lbl-yt-bc-state');
+const lblYtBcCategory = document.getElementById('lbl-yt-bc-category');
 const lnkYtBcUrl = document.getElementById('lnk-yt-bc-url');
 const lblYtBcUrlText = document.getElementById('lbl-yt-bc-url-text');
+const ytLiveWarningBox = document.getElementById('yt-live-warning-box');
+const lblYtLiveWarningTitle = document.getElementById('lbl-yt-live-warning-title');
+const lblYtLiveWarningMsg = document.getElementById('lbl-yt-live-warning-msg');
 
 const chkTtsEnabled = document.getElementById('chk-tts-enabled');
 const chkTranslateEnabled = document.getElementById('chk-translate-enabled');
@@ -137,6 +142,7 @@ try {
       if (ytStreamSelectRow) ytStreamSelectRow.style.display = 'none';
       if (ytStreamEmptyMsg) ytStreamEmptyMsg.style.display = 'none';
       clearYouTubeLiveError();
+      clearYouTubeLiveWarning();
       loadYouTubeLiveStatus();
     }
   };
@@ -995,6 +1001,61 @@ function showYouTubeLiveError(category, label, message) {
   if (ytLiveErrorBox) ytLiveErrorBox.classList.add('visible');
 }
 
+function clearYouTubeLiveWarning() {
+  if (ytLiveWarningBox) ytLiveWarningBox.classList.remove('visible');
+  if (lblYtLiveWarningTitle) lblYtLiveWarningTitle.textContent = '';
+  if (lblYtLiveWarningMsg) lblYtLiveWarningMsg.textContent = '';
+}
+
+function showYouTubeLiveWarnings(warnings) {
+  if (!Array.isArray(warnings) || warnings.length === 0) {
+    clearYouTubeLiveWarning();
+    return;
+  }
+  const messages = [];
+  let titleText = '⚠️ 一部の処理で警告が発生しました';
+  for (const w of warnings) {
+    if (!w || typeof w !== 'object') continue;
+    if (w.error_label && warnings.length === 1) {
+      titleText = `⚠️ [${String(w.error_label)}]`;
+    }
+    if (w.message) {
+      messages.push(String(w.message));
+    }
+  }
+  if (messages.length === 0) {
+    clearYouTubeLiveWarning();
+    return;
+  }
+  if (lblYtLiveWarningTitle) lblYtLiveWarningTitle.textContent = titleText;
+  if (lblYtLiveWarningMsg) lblYtLiveWarningMsg.textContent = messages.join('\n');
+  if (ytLiveWarningBox) ytLiveWarningBox.classList.add('visible');
+}
+
+function renderYtCategoryOptions(categories) {
+  if (!selYtBroadcastCategory) return;
+  const prevValue = selYtBroadcastCategory.value;
+  selYtBroadcastCategory.textContent = '';
+
+  const defaultOpt = document.createElement('option');
+  defaultOpt.value = '';
+  defaultOpt.textContent = '指定しない（チャンネル既定のまま）';
+  selYtBroadcastCategory.appendChild(defaultOpt);
+
+  if (Array.isArray(categories)) {
+    for (const cat of categories) {
+      if (!cat || !cat.id) continue;
+      const opt = document.createElement('option');
+      opt.value = String(cat.id);
+      opt.textContent = String(cat.title || cat.id);
+      selYtBroadcastCategory.appendChild(opt);
+    }
+  }
+
+  const hasPrev = prevValue && Array.from(selYtBroadcastCategory.options).some((o) => o.value === prevValue);
+  selYtBroadcastCategory.value = hasPrev ? prevValue : '';
+}
+
 function formatYtStreamOptionLabel(stream) {
   const title = (stream && stream.title) ? String(stream.title).trim() : '(無題)';
   const created = (stream && stream.published_at) ? String(stream.published_at).trim() : '日時不明';
@@ -1033,12 +1094,24 @@ function renderLastBroadcast(bc) {
   if (!ytLastBroadcastBox) return;
   if (!bc || !bc.broadcast_id) {
     ytLastBroadcastBox.classList.remove('visible');
+    if (lblYtBcCategory) lblYtBcCategory.textContent = '';
     return;
   }
   if (lblYtBcTitle) lblYtBcTitle.textContent = bc.title || '';
   if (lblYtBcState) {
     const parts = [bc.life_cycle_status || 'ready', bc.privacy_status || 'public'].filter(Boolean);
     lblYtBcState.textContent = parts.join(' / ');
+  }
+  if (lblYtBcCategory) {
+    if (bc.category_applied === true) {
+      const title = bc.category_title ? String(bc.category_title).trim() : '';
+      const cid = bc.category_id ? String(bc.category_id).trim() : '';
+      lblYtBcCategory.textContent = title && cid ? `${title} (ID: ${cid})` : (title || cid || '設定済み');
+    } else if (bc.category_applied === false) {
+      lblYtBcCategory.textContent = '設定失敗（YouTube Studio から手動で設定してください）';
+    } else {
+      lblYtBcCategory.textContent = '指定なし（チャンネル既定）';
+    }
   }
   const watchUrl = bc.watch_url || '';
   if (lnkYtBcUrl && lblYtBcUrlText) {
@@ -1129,9 +1202,15 @@ function applyYouTubeLiveStatus(st) {
   if (formYtBroadcast) {
     formYtBroadcast.style.display = active ? 'flex' : 'none';
   }
+  if (Array.isArray(st.categories)) {
+    renderYtCategoryOptions(st.categories);
+  }
 
   if (state === 'reauth_required' && st.reauth_reason) {
     showYouTubeLiveError('auth_expired', '認証失効', `Google 認証の再認可が必要です (${st.reauth_reason})。`);
+  }
+  if (isInactiveSetup) {
+    clearYouTubeLiveWarning();
   }
 
   renderLastBroadcast(isInactiveSetup ? null : st.last_broadcast);
@@ -1139,6 +1218,7 @@ function applyYouTubeLiveStatus(st) {
 
 async function loadYouTubeLiveStatus() {
   if (!ytLiveApiSection) return;
+  clearYouTubeLiveWarning();
   try {
     const res = await authFetch(`${API_BASE}/api/youtube/live/status`, { cache: 'no-store' });
     if (!res.ok) {
@@ -1152,6 +1232,7 @@ async function loadYouTubeLiveStatus() {
         if (ytStreamSelectRow) ytStreamSelectRow.style.display = 'none';
         if (ytStreamEmptyMsg) ytStreamEmptyMsg.style.display = 'none';
         if (formYtBroadcast) formYtBroadcast.style.display = 'none';
+        clearYouTubeLiveWarning();
         renderLastBroadcast(null);
         return;
       }
@@ -1174,6 +1255,7 @@ async function loadYouTubeLiveStatus() {
 if (btnYtLiveAuth) {
   btnYtLiveAuth.addEventListener('click', () => {
     clearYouTubeLiveError();
+    clearYouTubeLiveWarning();
     window.open(`${API_BASE}/api/youtube/auth`, '_blank', 'width=560,height=720');
   });
 }
@@ -1184,6 +1266,7 @@ if (btnYtLoadStreams) {
     isLoadingYtStreams = true;
     btnYtLoadStreams.disabled = true;
     clearYouTubeLiveError();
+    clearYouTubeLiveWarning();
     try {
       const res = await authFetch(`${API_BASE}/api/youtube/live/streams`, { cache: 'no-store' });
       const data = await res.json().catch(() => ({}));
@@ -1232,6 +1315,7 @@ if (btnYtSaveStream) {
     isSavingYtStream = true;
     btnYtSaveStream.disabled = true;
     clearYouTubeLiveError();
+    clearYouTubeLiveWarning();
     try {
       const res = await authFetch(`${API_BASE}/api/youtube/live/stream`, {
         method: 'POST',
@@ -1260,6 +1344,8 @@ if (formYtBroadcast) {
   formYtBroadcast.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (isCreatingYtBroadcast) return;
+    clearYouTubeLiveError();
+    clearYouTubeLiveWarning();
     if (!currentYtStreamSelected) {
       showYouTubeLiveError(
         'invalid_input',
@@ -1271,6 +1357,7 @@ if (formYtBroadcast) {
     const title = inpYtBroadcastTitle ? inpYtBroadcastTitle.value.trim() : '';
     const description = inpYtBroadcastDesc ? inpYtBroadcastDesc.value : '';
     const privacyStatus = selYtBroadcastPrivacy ? selYtBroadcastPrivacy.value : 'public';
+    const categoryId = selYtBroadcastCategory ? selYtBroadcastCategory.value.trim() : '';
     if (!title) {
       showYouTubeLiveError('invalid_input', '入力不正', 'タイトルを入力してください');
       return;
@@ -1280,14 +1367,18 @@ if (formYtBroadcast) {
       return;
     }
 
+    const payload = { title, description, privacyStatus };
+    if (categoryId) {
+      payload.categoryId = categoryId;
+    }
+
     isCreatingYtBroadcast = true;
     if (btnYtCreateBroadcast) btnYtCreateBroadcast.disabled = true;
-    clearYouTubeLiveError();
     try {
       const res = await authFetch(`${API_BASE}/api/youtube/live/broadcast`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, description, privacyStatus })
+        body: JSON.stringify(payload)
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1297,7 +1388,13 @@ if (formYtBroadcast) {
       }
       if (data.live_status) applyYouTubeLiveStatus(data.live_status);
       else if (data.broadcast) renderLastBroadcast(data.broadcast);
-      setLog(`🚀 YouTube 配信枠を作成しました: ${title}`);
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        showYouTubeLiveWarnings(data.warnings);
+        setLog(`⚠️ YouTube 配信枠を作成しましたが、一部の設定で警告があります: ${title}`);
+      } else {
+        clearYouTubeLiveWarning();
+        setLog(`🚀 YouTube 配信枠を作成しました: ${title}`);
+      }
     } catch (e) {
       showYouTubeLiveError('other', 'その他', e.message);
     } finally {

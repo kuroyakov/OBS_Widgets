@@ -3043,7 +3043,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json({"status": "ok", "kind": kind, **res_info})
             return
 
-        # 6-B2. YouTube Live 枠作成 API (既存ストリーム選択・枠作成＆紐づけ)
+        # 6-B2. YouTube Live 枠作成 API (既存ストリーム選択・枠作成＆紐づけ・任意カテゴリ設定)
         if parsed.path == "/api/youtube/live/stream":
             if not _YOUTUBE_LIVE_API_ENABLED or _yt_select_stream is None:
                 self.send_json({"error": "Not Found"}, 404)
@@ -3072,15 +3072,28 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     "privacyStatus",
                     req_data.get("privacy_status", "public"),
                 )
+                if "categoryId" in req_data:
+                    category_val = req_data.get("categoryId")
+                elif "category_id" in req_data:
+                    category_val = req_data.get("category_id")
+                else:
+                    category_val = None
                 broadcast = _yt_create_and_bind_broadcast(
                     req_data.get("title"),
                     req_data.get("description", ""),
                     privacy_val,
+                    category_val,
                     privacy_key_present=has_privacy,
                 )
+                warnings = []
+                if isinstance(broadcast, dict):
+                    raw_warnings = broadcast.pop("warnings", [])
+                    if isinstance(raw_warnings, list):
+                        warnings = raw_warnings
                 self.send_json({
                     "status": "ok",
                     "broadcast": broadcast,
+                    "warnings": warnings,
                     "live_status": _get_youtube_live_status(),
                 })
             except Exception as exc:
