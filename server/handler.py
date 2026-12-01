@@ -1525,7 +1525,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             config = load_twitch_config()
             configured = bool(config.get("client_id") and config.get("access_token"))
             can_write = self._can_write()
-            force_refresh = can_write and query.get("refresh", [""])[0].strip() in ("1", "true")
+            force_refresh = can_write and query.get("refresh", [""])[0].strip().lower() in ("1", "true", "yes")
             channel_info = None
             broadcaster_id = config.get("broadcaster_id", "")
             if configured:
@@ -1637,6 +1637,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             if not q_list:
                 self.send_json({"error": "検索キーワード (q) を指定してください。"}, 400)
                 return
+            if len(q_list) > 1:
+                self.send_json({"error": "検索キーワード (q) は 1 つだけ指定してください。"}, 400)
+                return
             raw_q = q_list[0]
             if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_q):
                 self.send_json({"error": "検索キーワード (q) が不正です。"}, 400)
@@ -1651,6 +1654,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             first = 20
             first_list = raw_query.get("first")
             if first_list is not None:
+                if len(first_list) > 1:
+                    self.send_json({"error": "first は 1 つだけ指定してください。"}, 400)
+                    return
                 raw_first = first_list[0].strip()
                 if not (raw_first.isascii() and raw_first.isdigit()):
                     self.send_json({"error": "first は 1〜50 の整数で指定してください。"}, 400)

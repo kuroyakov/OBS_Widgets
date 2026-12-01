@@ -7,6 +7,7 @@ Twitch トークン検証・リフレッシュ・EventSub 購読ハンドラの�
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -639,10 +640,18 @@ class TestTwitchBroadcastSettingsHttp(unittest.TestCase):
             self.assertIsNone(json.loads(b_lan.decode("utf-8"))["channel_info"])
             self.assertEqual(validate_calls, 1)
 
-            # 4. localhost からの ?refresh=1 はキャッシュをバイパスする
+            # 4. localhost からの ?refresh=1 / ?refresh=TRUE / ?refresh=Yes はキャッシュをバイパスする
             st_ref, _ = _http_request(f"{self.base_url}/api/status?refresh=1")
             self.assertEqual(st_ref, 200)
             self.assertEqual(validate_calls, 2)
+
+            st_ref_upper, _ = _http_request(f"{self.base_url}/api/status?refresh=TRUE")
+            self.assertEqual(st_ref_upper, 200)
+            self.assertEqual(validate_calls, 3)
+
+            st_ref_yes, _ = _http_request(f"{self.base_url}/api/status?refresh=Yes")
+            self.assertEqual(st_ref_yes, 200)
+            self.assertEqual(validate_calls, 4)
 
             # 5. set-title (PATCH 204) 成功でキャッシュ無効化 & 後続 GET channels が最新トークンを受け取る
             st_patch, b_patch = _http_request(
@@ -659,7 +668,7 @@ class TestTwitchBroadcastSettingsHttp(unittest.TestCase):
             st3, b3 = _http_request(f"{self.base_url}/api/status")
             self.assertEqual(st3, 200)
             self.assertEqual(json.loads(b3.decode("utf-8"))["channel_info"]["title"], "Updated Title")
-            self.assertEqual(validate_calls, 3)
+            self.assertEqual(validate_calls, 5)
 
 
 class TestTwitchCategoriesEndpointHttp(unittest.TestCase):
@@ -723,6 +732,9 @@ class TestTwitchCategoriesEndpointHttp(unittest.TestCase):
             "?q=sf6&first=51",
             "?q=sf6&first=abc",
             f"?q=sf6&first={urllib.parse.quote('１０')}",
+            "?q=chat&q=bad%00",
+            "?q=chat&q=other",
+            "?q=chat&first=10&first=999",
         ]
         with mock.patch.object(server_handler, "search_twitch_categories") as mock_search:
             for qs in invalid_queries:
@@ -831,6 +843,284 @@ print(json.dumps(res))
         self.assertEqual(data["heartbeat"][0], 404)
         self.assertEqual(data["launcher_action_other"][0], 404)
         self.assertEqual(data["launcher_action_ready"][0], 200)
+
+
+class TestSettingsJsTwitchUi(unittest.TestCase):
+    def test_settings_js_twitch_generation_error_and_minimal_status_guards(self):
+        if shutil.which("node") is None:
+            self.skipTest("node not available")
+
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const code = fs.readFileSync('CommentViewer/js/settings.js', 'utf8');
+
+function createHarness(initialStatusHandler) {
+  const elements = new Map();
+  function makeEl(id) {
+    const classes = new Set();
+    const listeners = {};
+    const children = [];
+    let textVal = '';
+    const el = {
+      id,
+      value: '',
+      disabled: false,
+      checked: false,
+      style: {},
+      dataset: {},
+      selectedIndex: 0,
+      options: children,
+      get textContent() { return textVal; },
+      set textContent(v) {
+        textVal = String(v ?? '');
+        if (textVal === '') children.length = 0;
+      },
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, force) => {
+          const on = force !== undefined ? Boolean(force) : !classes.has(c);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c),
+      },
+      appendChild: (child) => {
+        children.push(child);
+        return child;
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners[type]) listeners[type] = [];
+        listeners[type].push(fn);
+      },
+      dispatch: async (type, ev) => {
+        const eventObj = Object.assign({ preventDefault: () => {} }, ev || {});
+        for (const fn of (listeners[type] || [])) {
+          await fn(eventObj);
+        }
+      },
+    };
+    return el;
+  }
+
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+
+  const channels = {};
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      channels[name] = this;
+    }
+    postMessage() {}
+  }
+
+  let authFetchImpl = initialStatusHandler;
+  const ctx = {
+    URL,
+    Date,
+    Number,
+    Boolean,
+    String,
+    Array,
+    Object,
+    Math,
+    Promise,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    BroadcastChannel: FakeBroadcastChannel,
+    localStorage: { getItem: () => '', setItem: () => {}, removeItem: () => {} },
+    location: { protocol: 'http:', hostname: 'localhost', origin: 'http://localhost:8080', href: 'http://localhost:8080/CommentViewer/settings.html' },
+    document: {
+      activeElement: null,
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeEl('dyn'),
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    authFetch: async (url, opts) => authFetchImpl(url, opts),
+    open: () => {},
+  };
+  ctx.window = ctx;
+  vm.runInNewContext(code, ctx);
+  return {
+    ctx,
+    getEl,
+    channels,
+    setAuthFetch: (fn) => { authFetchImpl = fn; },
+    flush: () => new Promise((r) => setTimeout(r, 0)),
+  };
+}
+
+(async () => {
+  // (1) T1: res.json() 遅延解決による古い検索結果上書き防止 + バリデーションエラー時の世代無効化 + textContent XSS 防止
+  {
+    let callIdx = 0;
+    let resolveDelayedJson;
+    const h = createHarness(async (url) => {
+      if (url.startsWith('/api/status')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'ok',
+            configured: true,
+            channel_info: { title: 'Init', game_name: 'Just Chatting', game_id: '509658' },
+            token_info: { valid: true, login: 'tester', missing_scopes: [] },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    await h.flush();
+
+    h.setAuthFetch(async (url) => {
+      if (url.startsWith('/api/twitch/categories')) {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: () => new Promise((resolve) => { resolveDelayedJson = resolve; }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'ok',
+            categories: [{ id: '200', name: '<img src=x onerror=alert(1)>' }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const qInput = h.getEl('inp-twitch-category-query');
+    const searchBtn = h.getEl('btn-twitch-category-search');
+    const sel = h.getEl('sel-twitch-category');
+
+    qInput.value = 'old';
+    const p1 = searchBtn.dispatch('click');
+    await h.flush();
+    qInput.value = 'new';
+    await searchBtn.dispatch('click');
+    await h.flush();
+
+    assert.strictEqual(sel.options.length, 1);
+    assert.strictEqual(sel.options[0].value, '200');
+    assert.strictEqual(sel.options[0].textContent, '<img src=x onerror=alert(1)>');
+
+    // 1回目の遅延 res.json() が後から解決しても上書きされないこと
+    resolveDelayedJson({ status: 'ok', categories: [{ id: '100', name: 'Stale Old Game' }] });
+    await p1;
+    await h.flush();
+    assert.strictEqual(sel.options.length, 1);
+    assert.strictEqual(sel.options[0].textContent, '<img src=x onerror=alert(1)>');
+
+    // バリデーションエラー時に進行中の先行検索結果を無効化すること
+    let resolvePendingJson;
+    h.setAuthFetch(async () => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((resolve) => { resolvePendingJson = resolve; }),
+    }));
+    qInput.value = 'pending';
+    const p3 = searchBtn.dispatch('click');
+    await h.flush();
+    qInput.value = '   ';
+    await searchBtn.dispatch('click');
+    assert.strictEqual(h.getEl('twitch-channel-error-box').classList.contains('visible'), true);
+    resolvePendingJson({ status: 'ok', categories: [{ id: '300', name: 'Should Be Ignored' }] });
+    await p3;
+    await h.flush();
+    assert.strictEqual(sel.options[0].textContent, '<img src=x onerror=alert(1)>');
+    assert.strictEqual(h.getEl('twitch-channel-error-box').classList.contains('visible'), true);
+  }
+
+  // (2) T4/T6: 初期ロードのサイレント維持 vs loadTwitchStatus(true) 手動再取得失敗時のエラー明示
+  {
+    const hSilent = createHarness(async (url) => {
+      if (url.startsWith('/api/status')) throw new Error('offline on init');
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    await hSilent.flush();
+    assert.strictEqual(hSilent.getEl('twitch-channel-error-box').classList.contains('visible'), false);
+
+    const hManual = createHarness(async (url) => {
+      if (url.startsWith('/api/status')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'ok',
+            configured: true,
+            channel_info: { title: 'OK', game_name: 'Chat', game_id: '509658' },
+            token_info: { valid: true, login: 'tester', missing_scopes: [] },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    await hManual.flush();
+    assert.strictEqual(hManual.getEl('twitch-channel-controls').style.display, 'flex');
+
+    hManual.setAuthFetch(async () => { throw new Error('network down'); });
+    await hManual.getEl('btn-twitch-refresh').dispatch('click');
+    await hManual.flush();
+    assert.strictEqual(hManual.getEl('twitch-channel-error-box').classList.contains('visible'), true);
+    assert.ok(hManual.getEl('lbl-twitch-channel-error').textContent.includes('network down'));
+    assert.ok(hManual.getEl('hud-log').textContent.includes('再取得エラー'));
+
+    // BroadcastChannel 経由の loadTwitchStatus(true) で HTTP 502 を返した場合もエラー表示
+    hManual.setAuthFetch(async () => ({ ok: false, status: 502, json: async () => ({}) }));
+    hManual.channels['obs_widgets_twitch_auth_v1'].onmessage({ data: { type: 'auth_updated' } });
+    await hManual.flush();
+    assert.strictEqual(hManual.getEl('twitch-channel-error-box').classList.contains('visible'), true);
+    assert.ok(hManual.getEl('lbl-twitch-channel-error').textContent.includes('HTTP 502'));
+  }
+
+  // (3) T3/T4: 未認証 LAN の最小化 /api/status (HTTP 200, missing_scopes 省略) でコントロール非表示
+  {
+    const hMin = createHarness(async (url) => {
+      if (url.startsWith('/api/status')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'ok',
+            configured: true,
+            channel_info: null,
+            token_info: { valid: true },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    await hMin.flush();
+    assert.ok(hMin.getEl('lbl-twitch-auth-status').textContent.includes('API トークンが必要です'));
+    assert.strictEqual(hMin.getEl('twitch-channel-controls').style.display, 'none');
+    assert.strictEqual(hMin.getEl('btn-twitch-auth').style.display, 'none');
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(
+            ["node", "-e", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":

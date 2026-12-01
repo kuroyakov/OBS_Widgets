@@ -280,12 +280,24 @@ function applyTwitchStatus(st) {
   if (!st || typeof st !== 'object') return;
   const configured = Boolean(st.configured);
   const tokenInfo = (st.token_info && typeof st.token_info === 'object') ? st.token_info : {};
+  const hasScopeDetail = Array.isArray(tokenInfo.missing_scopes);
   const tokenValid = Boolean(tokenInfo.valid);
-  const missingScopes = Array.isArray(tokenInfo.missing_scopes) ? tokenInfo.missing_scopes : [];
-  const hasManageBroadcast = tokenValid && !missingScopes.includes('channel:manage:broadcast');
+  const missingScopes = hasScopeDetail ? tokenInfo.missing_scopes : [];
+  const hasManageBroadcast = tokenValid && hasScopeDetail && !missingScopes.includes('channel:manage:broadcast');
   const channelInfo = (st.channel_info && typeof st.channel_info === 'object') ? st.channel_info : null;
 
   clearTwitchChannelError();
+
+  if (!hasScopeDetail) {
+    if (lblTwitchAuthStatus) {
+      lblTwitchAuthStatus.textContent = '🔒 API トークンが必要です（LAN からの操作にはトークン設定が必要）';
+    }
+    if (btnTwitchAuth) btnTwitchAuth.style.display = 'none';
+    if (twitchChannelControls) twitchChannelControls.style.display = 'none';
+    twitchCategorySearchSeq += 1;
+    updateCurrentTwitchChannelInfo(null);
+    return;
+  }
 
   if (!configured) {
     if (lblTwitchAuthStatus) {
@@ -363,10 +375,18 @@ async function loadTwitchStatus(forceRefresh = false) {
         if (btnTwitchAuth) btnTwitchAuth.style.display = 'none';
         if (twitchChannelControls) twitchChannelControls.style.display = 'none';
         updateCurrentTwitchChannelInfo(null);
+        if (forceRefresh) {
+          showTwitchChannelError(`API トークンが必要です (HTTP ${res.status})`);
+          setLog(`🔒 Twitch 配信情報の再取得に失敗しました (HTTP ${res.status})`);
+        }
         return;
       }
       if (lblTwitchAuthStatus) {
         lblTwitchAuthStatus.textContent = `⚠️ ステータス取得エラー (HTTP ${res.status})`;
+      }
+      if (forceRefresh) {
+        showTwitchChannelError(`Twitch 配信情報の再取得に失敗しました (HTTP ${res.status})`);
+        setLog(`⚠️ Twitch 配信情報の再取得に失敗しました (HTTP ${res.status})`);
       }
       return;
     }
@@ -377,6 +397,11 @@ async function loadTwitchStatus(forceRefresh = false) {
       setLog('🔄 Twitch 配信情報を再取得しました');
     }
   } catch (e) {
+    if (forceRefresh && seq === twitchStatusSeq) {
+      const msg = (e && e.message) ? e.message : '通信エラー';
+      showTwitchChannelError(`Twitch 配信情報の再取得に失敗しました: ${msg}`);
+      setLog(`⚠️ Twitch 配信情報の再取得エラー: ${msg}`);
+    }
     // 初期ロード時のオフライン環境ではサイレントに留める
   } finally {
     if (seq === twitchStatusSeq && btnTwitchRefresh) {
@@ -465,10 +490,14 @@ async function searchTwitchCategories() {
   const q = inpTwitchCategoryQuery.value.trim();
   clearTwitchChannelError();
   if (!q) {
+    twitchCategorySearchSeq += 1;
+    if (lblTwitchCategorySearchStatus) lblTwitchCategorySearchStatus.style.display = 'none';
     showTwitchChannelError('検索キーワードを入力してください。');
     return;
   }
   if (q.length > 100 || /[\x00-\x1f\x7f]/.test(q)) {
+    twitchCategorySearchSeq += 1;
+    if (lblTwitchCategorySearchStatus) lblTwitchCategorySearchStatus.style.display = 'none';
     showTwitchChannelError('検索キーワードは制御文字を除く 1〜100 文字で入力してください。');
     return;
   }
@@ -486,6 +515,7 @@ async function searchTwitchCategories() {
     );
     if (seq !== twitchCategorySearchSeq) return;
     const data = await res.json().catch(() => ({}));
+    if (seq !== twitchCategorySearchSeq) return;
     if (!res.ok) {
       if (lblTwitchCategorySearchStatus) {
         lblTwitchCategorySearchStatus.style.display = 'none';
