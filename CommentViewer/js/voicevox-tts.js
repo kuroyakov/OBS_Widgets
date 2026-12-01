@@ -24,9 +24,12 @@ let ttsStateSpeaking = false;
 let ttsHeartbeatTimer = null;
 
 function notifyTtsState(speaking, options) {
-  const fetcher = (typeof authFetch === 'function')
-    ? authFetch
-    : ((typeof fetch === 'function') ? fetch : null);
+  const isKeepalive = Boolean(options && options.keepalive);
+  const fetcher = isKeepalive
+    ? ((typeof fetch === 'function') ? fetch : null)
+    : ((typeof authFetch === 'function')
+      ? authFetch
+      : ((typeof fetch === 'function') ? fetch : null));
   if (!fetcher) return;
 
   ttsStateSeq += 1;
@@ -36,12 +39,19 @@ function notifyTtsState(speaking, options) {
     queue_len: ttsQueue.length,
     seq: ttsStateSeq
   };
+  const headers = { 'Content-Type': 'application/json' };
+  if (isKeepalive && typeof getCachedWidgetApiToken === 'function') {
+    const cachedToken = getCachedWidgetApiToken();
+    if (cachedToken) {
+      headers['X-Widget-Token'] = cachedToken;
+    }
+  }
   const fetchOpts = {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload)
   };
-  if (options && options.keepalive) {
+  if (isKeepalive) {
     fetchOpts.keepalive = true;
   }
   try {

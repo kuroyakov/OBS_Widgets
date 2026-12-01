@@ -46,6 +46,11 @@
     return inflight;
   };
 
+  window.getCachedWidgetApiToken = function () {
+    if (cached !== null) return cached;
+    return readStored();
+  };
+
   window.setWidgetApiToken = function (token) {
     cached = token || '';
     inflight = null;

@@ -260,12 +260,44 @@ class TestTtsStateStoreUnit(unittest.TestCase):
         self.assertEqual(final["active_clients"], 0)
         self.assertEqual(final["total_queue_len"], 0)
 
+    def test_non_finite_ttl_sec_rejected(self):
+        for bad_ttl in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(ttl_sec=bad_ttl):
+                with self.assertRaises(ValueError):
+                    server_tts_state.TtsStateStore(ttl_sec=bad_ttl)
+        self.assertEqual(server_tts_state.TtsStateStore(ttl_sec=10)._ttl_sec, 10.0)
+        self.assertEqual(server_tts_state.TtsStateStore(ttl_sec=2.5)._ttl_sec, 2.5)
+
+    def test_seq_zero_preserves_existing_watermark(self):
+        store = server_tts_state.TtsStateStore()
+        s1 = store.update("c1", True, queue_len=2, seq=5)
+        self.assertEqual(s1["seq"], 1)
+        # seq=0 の更新で speaking/queue_len は更新されても seq ウォーターマーク (5) は保全される
+        s2 = store.update("c1", False, queue_len=0, seq=0)
+        self.assertEqual(s2["seq"], 2)
+        self.assertFalse(s2["speaking"])
+        # 遅延した過去パケット (seq=3 <= 5) は拒否される
+        s3 = store.update("c1", True, queue_len=4, seq=3)
+        self.assertEqual(s3["seq"], 2)
+        self.assertFalse(s3["speaking"])
+
     def test_import_does_not_spawn_background_threads(self):
-        before = {t.name for t in threading.enumerate()}
-        server_tts_state.reset_tts_state()
-        server_tts_state.get_tts_status()
-        after = {t.name for t in threading.enumerate()}
-        self.assertEqual(before, after)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = (
+            "import threading, server.tts_state; "
+            "names = [t.name for t in threading.enumerate()]; "
+            "assert len(names) == 1 and names[0] == 'MainThread', names"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+        self.assertEqual(proc.stderr, "")
 
 
 class TestTtsStateHttpApi(unittest.TestCase):
@@ -641,14 +673,41 @@ function createHarness({ voicevoxOk = true, authFetchShouldFail = false } = {}) 
     for (const fn of (h.listeners.pagehide || [])) fn();
     assert.strictEqual(h.posts.length, 0);
 
-    // Speaking pagehide -> POST with keepalive:true and speaking:false
+    // Speaking pagehide -> POST with keepalive:true and speaking:false via fetch
+    const keepalivePosts = [];
+    h.sandbox.fetch = (url, opts) => {
+      keepalivePosts.push({ url, opts, body: JSON.parse(opts.body) });
+      return Promise.resolve({ ok: true });
+    };
     h.sandbox.enqueueTts('離脱テスト');
     await h.flushMicrotasks();
     assert.strictEqual(h.posts.length, 1);
     for (const fn of (h.listeners.pagehide || [])) fn();
-    assert.strictEqual(h.posts.length, 2);
-    assert.strictEqual(h.posts[1].body.speaking, false);
-    assert.strictEqual(h.posts[1].opts.keepalive, true);
+    assert.strictEqual(keepalivePosts.length, 1);
+    assert.strictEqual(keepalivePosts[0].body.speaking, false);
+    assert.strictEqual(keepalivePosts[0].opts.keepalive, true);
+  }
+
+  // 6. pagehide dispatches fetch synchronously even when authFetch is pending
+  {
+    const h = createHarness();
+    h.sandbox.enqueueTts('トークン未解決離脱テスト');
+    await h.flushMicrotasks();
+    assert.strictEqual(h.posts.length, 1);
+
+    const syncFetchCalls = [];
+    h.sandbox.authFetch = () => new Promise(() => {});
+    h.sandbox.getCachedWidgetApiToken = () => 'cached-tok-123';
+    h.sandbox.fetch = (url, opts) => {
+      syncFetchCalls.push({ url, opts, body: JSON.parse(opts.body) });
+      return Promise.resolve({ ok: true });
+    };
+
+    for (const fn of (h.listeners.pagehide || [])) fn();
+    assert.strictEqual(syncFetchCalls.length, 1);
+    assert.strictEqual(syncFetchCalls[0].body.speaking, false);
+    assert.strictEqual(syncFetchCalls[0].opts.keepalive, true);
+    assert.strictEqual(syncFetchCalls[0].opts.headers['X-Widget-Token'], 'cached-tok-123');
   }
 })().catch((err) => {
   console.error(err);
@@ -659,6 +718,7 @@ function createHarness({ voicevoxOk = true, authFetchShouldFail = false } = {}) 
             [node_bin, "-e", script, js_path],
             capture_output=True,
             text=True,
+            timeout=15,
             check=False,
         )
         self.assertEqual(
