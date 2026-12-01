@@ -8,10 +8,11 @@ Twitch（IRC チャット ＆ EventSub アラート）と YouTube Live（チャ�
 CommentViewer/
 ├── README.md                # 本ドキュメント
 ├── index.html               # ステージ領域 (#viewer-stage) のみの配信オーバーレイ本体
-├── settings.html            # 管理ページ（接続ステータス・設定・YouTube枠作成・ユーザー台帳・テスト発火）
+├── settings.html            # 管理ページ（接続ステータス・設定・Twitch配信情報・YouTube枠作成・ユーザー台帳・テスト発火）
 ├── css/
 │   └── style.css            # コメントカード・アラートカード・アニメーション・HUDパネルのスタイル (~390行)
 └── js/
+    ├── settings.js          # 管理ページ（settings.html）のステータス・Twitch配信情報・YouTube枠作成・ユーザー台帳ロジック
     ├── state-settings.js    # DOM参照・設定(settings)の読込/保存・重複ID排除・HキーHUD表示切替 (~155行)
     ├── translator-jimaku.js # Chrome内蔵翻訳(直接＆OBS WebSocket×Chrome拡張ブリッジ)・Webフォールバック・字幕ちゃん連動 (~575行)
     ├── voicevox-tts.js      # VOICEVOX話者リスト取得・読み上げテキスト整形・音声合成再生キュー・読み上げ状態通知 (~270行)
@@ -27,7 +28,7 @@ CommentViewer/
    * `API_BASE`、`VOICEVOX_DIRECT_URL`、全DOM要素の参照、設定オブジェクト `settings` の `localStorage` ＆ `server.py` 同期を管理。
    * **表示スタイル/テーマ切替 (`settings.theme`)**: `comic`（スト6風コミック吹き出し）と `default`（スタンダード・ダークグラス）をHUD選択またはURLパラメータ（`?theme=comic` / `?theme=default`）で即座に切替可能。
    * IRC と EventSub の二重受信や再送を防ぐ `markProcessed(id)` セットを管理。
-   * 管理ページ（`/CommentViewer/settings.html`）から接続ステータス（Twitch IRC / EventSub / YouTube / VOICEVOX / 翻訳）、各種設定、OAuth 一括認可、YouTube 枠作成（既存ストリーム選択・自動開始付き枠作成）、ユーザー台帳（呼び方・メモ）を操作可能（配信画面に出る `index.html` からは `#hud-panel` と `H` キー切替を撤去、`?hud=0` は互換維持のため無視）。
+   * 管理ページ（`/CommentViewer/settings.html`）から接続ステータス（Twitch IRC / EventSub / YouTube / VOICEVOX / 翻訳）、各種設定、OAuth 一括認可、Twitch 配信情報（現在タイトル・カテゴリ確認、タイトル変更、カテゴリ検索・変更）、YouTube 枠作成（既存ストリーム選択・自動開始付き枠作成）、ユーザー台帳（呼び方・メモ）を操作可能（配信画面に出る `index.html` からは `#hud-panel` と `H` キー切替を撤去、`?hud=0` は互換維持のため無視）。
 2. **[js/translator-jimaku.js](js/translator-jimaku.js)**
    * **多段翻訳パイプライン (`convertCommentToJapanese`)**:
      * **ステージ0-A（ローカル Chrome 内蔵翻訳）**: CommentViewer 自体を Chrome で開いている場合は、直接 `window.Translator` ＆ `window.LanguageDetector` でオンデバイス翻訳（高速・無料・429なし）。
@@ -56,7 +57,7 @@ CommentViewer/
    * `obs_password`: OBS WebSocket のパスワード（OBS の「ツール → WebSocket サーバー設定」で設定したもの）
 2. パッケージのルートで `python3 server.py` を実行し、サーバーを起動します（http://localhost:8080 で待ち受けます）。
 3. OBS のソースに「ブラウザ」を追加し、URL に `http://localhost:8080/CommentViewer/` を指定します。
-4. 初回は CommentViewer の管理パネル（HUD）にある認可ボタンから Twitch 認可を行います。認可が完了するとコメント表示とアラート（EventSub）が有効になります。
+4. 初回は CommentViewer の管理ページ（`http://localhost:8080/CommentViewer/settings.html`）にある認可ボタンから Twitch 認可を行います。認可が完了するとコメント表示とアラート（EventSub）、および同画面からの Twitch タイトル・カテゴリ確認・検索・変更が有効になります。
 5. 任意機能:
    * 読み上げ: VOICEVOX Engine を起動し、`twitch_config.json` の `viewer_settings`（`tts_enabled` / `speaker_id` 等）を調整します。
    * YouTube Live 連携（チャット取得）: `youtube_handle`（または `youtube_video_id`）を設定します。

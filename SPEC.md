@@ -39,7 +39,8 @@
 | エンドポイント | 概要 |
 | :--- | :--- |
 | `GET /api/config` | ローカル設定値（OBS 接続先・チャンネル名・表示設定）の軽量返却 |
-| `GET /api/status` (`/api/twitch/status`) | Twitch 認証状態・現在のチャンネル情報・カテゴリプリセット・表示設定の一括取得 |
+| `GET /api/status` (`/api/twitch/status`) | Twitch 認証状態・現在のチャンネル情報・カテゴリプリセット・表示設定の一括取得（`?refresh=1` は `can_write` 時のみ検証キャッシュをバイパス） |
+| `GET /api/twitch/categories` | Twitch Helix `search/categories` によるカテゴリ候補検索（`id`/`name` のみ返却、`Origin` + `_can_write` 保護） |
 | `GET /api/twitch/auth` / `GET /api/twitch/callback` | Twitch OAuth 認可フロー（トークンは `twitch_config.json` に保存） |
 | `GET /api/voicevox/speakers` (`/api/voicevox/status`) | ローカル VOICEVOX Engine の話者・スタイル一覧 |
 | `GET /api/subtitle/lang` / `POST /api/subtitle/lang` | 字幕連動用の翻訳言語とタイマー状態の取得・更新 |
@@ -54,7 +55,7 @@
 | `GET /api/pngtuber/config` | PNGTuber の解決済み設定（画像 URL・しきい値・瞬き設定） |
 | `GET /api/pngtuber/image/<slot>` | 設定で指定されたローカル画像の配信（許可スロットのみ） |
 | `POST /api/twitch/save-config` | `twitch_config.json` への設定マージ保存 |
-| `POST /api/twitch/set-category` (`/api/twitch/set-title`) | Twitch Helix API による配信カテゴリ・タイトル更新 |
+| `POST /api/twitch/set-category` (`/api/twitch/set-title`) | Twitch Helix API による配信カテゴリ・タイトル更新（公開側コア API、`Origin` + `_can_write` 保護、成功時に `/api/status` キャッシュ無効化） |
 | `POST /api/twitch/eventsub/subscribe` | EventSub WebSocket セッションへのイベント購読登録 |
 | `POST /api/translate` | サーバーサイド翻訳（Google Translate GTX + MyMemory フォールバック） |
 | `POST /api/youtube/reconnect` / `POST /api/youtube/test` | YouTube 接続先の保存・再検出 / テスト注入 |

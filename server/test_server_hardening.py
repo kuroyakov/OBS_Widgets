@@ -96,6 +96,8 @@ class TestServerHardeningHttp(unittest.TestCase):
         endpoints = (
             "/api/feed-log",
             "/api/twitch/save-config",
+            "/api/twitch/set-category",
+            "/api/twitch/set-title",
             "/api/twitch/eventsub/subscribe",
             "/api/translate",
             "/api/subtitle/lang",

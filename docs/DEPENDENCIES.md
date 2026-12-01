@@ -45,7 +45,7 @@ python3 tools/sbom_audit.py --generate-sbom
 | ドメイン | 用途 | 送信データ・認証情報の有無 | 利用箇所 | 事案発生時の注意喚起・暫定回避策 |
 | :--- | :--- | :--- | :--- | :--- |
 | `id.twitch.tv` | Twitch OAuth 認証・トークン検証/更新 | **Client ID / Secret / OAuth トークン** | `server/handler.py`, `server/twitch_api.py` | 事案時はトークン失効・再認証を案内。 |
-| `api.twitch.tv` | Twitch Helix API（配信情報・報酬・ユーザー取得等） | **OAuth Bearer Token** | `server/twitch_api.py` | トークン漏洩疑い時は Twitch 側で接続解除＋再認可を案内。 |
+| `api.twitch.tv` | Twitch Helix API（配信情報・カテゴリ検索・報酬・ユーザー取得等） | **OAuth Bearer Token** | `server/twitch_api.py` | トークン漏洩疑い時は Twitch 側で接続解除＋再認可を案内。 |
 | `eventsub.wss.twitch.tv` | Twitch EventSub WebSocket | **OAuth Bearer Token** | `CommentViewer/js/twitch-client.js` | 障害時はチャット表示・アラート連動が停止する旨を案内。 |
 | `irc-ws.chat.twitch.tv` | Twitch IRC over WebSocket（匿名/認証チャット受信） | チャンネル名（任意でトークン） | `CommentViewer/js/twitch-client.js`, `StampAlert_Twitch/js/app.js` | 障害時はコメント/スタンプアラート受信が停止。 |
 | `static-cdn.jtvnw.net` | Twitch エモート・バッジ画像取得 | 画像 URL 参照のみ（認証なし） | `CommentViewer/js/feed-renderer.js`, `StampAlert_Twitch/js/app.js` | 障害時はエモート画像が表示されないのみ。 |

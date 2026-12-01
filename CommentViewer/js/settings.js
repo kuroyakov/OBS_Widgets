@@ -19,6 +19,25 @@ const btnOauthUpgrade = document.getElementById('btn-oauth-upgrade');
 const hudLog = document.getElementById('hud-log');
 
 const selTheme = document.getElementById('sel-theme');
+const twitchChannelSection = document.getElementById('twitch-channel-section');
+const btnTwitchRefresh = document.getElementById('btn-twitch-refresh');
+const lblTwitchAuthStatus = document.getElementById('lbl-twitch-auth-status');
+const btnTwitchAuth = document.getElementById('btn-twitch-auth');
+const twitchChannelErrorBox = document.getElementById('twitch-channel-error-box');
+const lblTwitchChannelError = document.getElementById('lbl-twitch-channel-error');
+const lblTwitchCurrentTitle = document.getElementById('lbl-twitch-current-title');
+const lblTwitchCurrentCategory = document.getElementById('lbl-twitch-current-category');
+const twitchChannelControls = document.getElementById('twitch-channel-controls');
+const formTwitchTitle = document.getElementById('form-twitch-title');
+const inpTwitchTitle = document.getElementById('inp-twitch-title');
+const btnTwitchSetTitle = document.getElementById('btn-twitch-set-title');
+const inpTwitchCategoryQuery = document.getElementById('inp-twitch-category-query');
+const btnTwitchCategorySearch = document.getElementById('btn-twitch-category-search');
+const lblTwitchCategorySearchStatus = document.getElementById('lbl-twitch-category-search-status');
+const twitchCategorySelectRow = document.getElementById('twitch-category-select-row');
+const selTwitchCategory = document.getElementById('sel-twitch-category');
+const btnTwitchSetCategory = document.getElementById('btn-twitch-set-category');
+
 const lblYtStatus = document.getElementById('lbl-yt-status');
 const inpYtHandle = document.getElementById('inp-yt-handle');
 const btnYtReconnect = document.getElementById('btn-yt-reconnect');
@@ -106,6 +125,7 @@ try {
     if (ev.data && ev.data.type === 'auth_updated') {
       setLog('🔑 Twitch トークンが更新されました。設定を再取得します...');
       loadTwitchConfig();
+      loadTwitchStatus(true);
     }
   };
   ytAuthChannel = new BroadcastChannel('obs_widgets_youtube_auth_v1');
@@ -207,6 +227,349 @@ async function loadTwitchConfig() {
   } catch (e) {
     setLog(`⚠️ 設定読み込みエラー: ${e.message}`);
   }
+}
+
+/* ========================================================
+ * Twitch 配信情報設定（タイトル・カテゴリ検索＆変更）
+ * ======================================================== */
+let twitchStatusSeq = 0;
+let isUpdatingTwitchTitle = false;
+let isUpdatingTwitchCategory = false;
+let twitchCategorySearchSeq = 0;
+
+function clearTwitchChannelError() {
+  if (twitchChannelErrorBox) twitchChannelErrorBox.classList.remove('visible');
+  if (lblTwitchChannelError) lblTwitchChannelError.textContent = '';
+}
+
+function showTwitchChannelError(message) {
+  if (lblTwitchChannelError) {
+    lblTwitchChannelError.textContent = String(message || '不明なエラーが発生しました');
+  }
+  if (twitchChannelErrorBox) twitchChannelErrorBox.classList.add('visible');
+}
+
+function updateCurrentTwitchChannelInfo(channelInfo, syncTitleInput = false) {
+  const titleText = (channelInfo && typeof channelInfo.title === 'string') ? channelInfo.title : '';
+  const gameName = (channelInfo && typeof channelInfo.game_name === 'string') ? channelInfo.game_name : '';
+  const gameId = (channelInfo && channelInfo.game_id !== undefined && channelInfo.game_id !== null)
+    ? String(channelInfo.game_id)
+    : '';
+
+  if (lblTwitchCurrentTitle) {
+    lblTwitchCurrentTitle.textContent = titleText || (channelInfo ? '(未設定)' : '-');
+  }
+  if (lblTwitchCurrentCategory) {
+    if (gameName && gameId) {
+      lblTwitchCurrentCategory.textContent = `${gameName} (${gameId})`;
+    } else if (gameName || gameId) {
+      lblTwitchCurrentCategory.textContent = gameName || gameId;
+    } else {
+      lblTwitchCurrentCategory.textContent = channelInfo ? '(未設定)' : '-';
+    }
+  }
+  if (inpTwitchTitle && channelInfo) {
+    if (syncTitleInput || (document.activeElement !== inpTwitchTitle && !inpTwitchTitle.dataset.edited)) {
+      inpTwitchTitle.value = titleText;
+      if (syncTitleInput) delete inpTwitchTitle.dataset.edited;
+    }
+  }
+}
+
+function applyTwitchStatus(st) {
+  if (!st || typeof st !== 'object') return;
+  const configured = Boolean(st.configured);
+  const tokenInfo = (st.token_info && typeof st.token_info === 'object') ? st.token_info : {};
+  const tokenValid = Boolean(tokenInfo.valid);
+  const missingScopes = Array.isArray(tokenInfo.missing_scopes) ? tokenInfo.missing_scopes : [];
+  const hasManageBroadcast = tokenValid && !missingScopes.includes('channel:manage:broadcast');
+  const channelInfo = (st.channel_info && typeof st.channel_info === 'object') ? st.channel_info : null;
+
+  clearTwitchChannelError();
+
+  if (!configured) {
+    if (lblTwitchAuthStatus) {
+      lblTwitchAuthStatus.textContent = '未設定（twitch_config.json に Client ID / Access Token を設定してください）';
+    }
+    if (btnTwitchAuth) btnTwitchAuth.style.display = 'none';
+    if (twitchChannelControls) twitchChannelControls.style.display = 'none';
+    twitchCategorySearchSeq += 1;
+    updateCurrentTwitchChannelInfo(null);
+    return;
+  }
+
+  if (!tokenValid) {
+    if (tokenInfo.error) {
+      if (lblTwitchAuthStatus) {
+        lblTwitchAuthStatus.textContent = `⚠️ トークン検証エラー (${tokenInfo.error})`;
+      }
+      if (btnTwitchAuth) {
+        btnTwitchAuth.textContent = '🔑 Twitch 認可';
+        btnTwitchAuth.style.display = 'inline-block';
+      }
+    } else {
+      if (lblTwitchAuthStatus) {
+        lblTwitchAuthStatus.textContent = '⚠️ 未認可またはトークン期限切れ（Twitch 認可が必要です）';
+      }
+      if (btnTwitchAuth) {
+        btnTwitchAuth.textContent = '🔑 Twitch 認可';
+        btnTwitchAuth.style.display = 'inline-block';
+      }
+    }
+    if (twitchChannelControls) twitchChannelControls.style.display = 'none';
+    twitchCategorySearchSeq += 1;
+    updateCurrentTwitchChannelInfo(null);
+    return;
+  }
+
+  if (!hasManageBroadcast) {
+    if (lblTwitchAuthStatus) {
+      lblTwitchAuthStatus.textContent = '⚠️ スコープ不足（channel:manage:broadcast が未認可です）';
+    }
+    if (btnTwitchAuth) {
+      btnTwitchAuth.textContent = '🔑 Twitch 再認可（全スコープ）';
+      btnTwitchAuth.style.display = 'inline-block';
+    }
+    if (twitchChannelControls) twitchChannelControls.style.display = 'none';
+    twitchCategorySearchSeq += 1;
+    updateCurrentTwitchChannelInfo(channelInfo);
+    return;
+  }
+
+  const accountName = tokenInfo.login || (channelInfo && (channelInfo.broadcaster_name || channelInfo.broadcaster_login)) || st.channel_name || '認可済み';
+  if (lblTwitchAuthStatus) {
+    lblTwitchAuthStatus.textContent = `✅ 認可済み (${accountName})`;
+  }
+  if (btnTwitchAuth) btnTwitchAuth.style.display = 'none';
+  if (twitchChannelControls) twitchChannelControls.style.display = 'flex';
+  updateCurrentTwitchChannelInfo(channelInfo);
+}
+
+async function loadTwitchStatus(forceRefresh = false) {
+  if (!twitchChannelSection) return;
+  const seq = ++twitchStatusSeq;
+  if (btnTwitchRefresh) btnTwitchRefresh.disabled = true;
+  try {
+    const url = forceRefresh
+      ? `${API_BASE}/api/status?refresh=1`
+      : `${API_BASE}/api/status`;
+    const res = await authFetch(url, { cache: 'no-store' });
+    if (seq !== twitchStatusSeq) return;
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        if (lblTwitchAuthStatus) {
+          lblTwitchAuthStatus.textContent = '🔒 API トークンが必要です（LAN からの操作にはトークン設定が必要）';
+        }
+        if (btnTwitchAuth) btnTwitchAuth.style.display = 'none';
+        if (twitchChannelControls) twitchChannelControls.style.display = 'none';
+        updateCurrentTwitchChannelInfo(null);
+        return;
+      }
+      if (lblTwitchAuthStatus) {
+        lblTwitchAuthStatus.textContent = `⚠️ ステータス取得エラー (HTTP ${res.status})`;
+      }
+      return;
+    }
+    const st = await res.json();
+    if (seq !== twitchStatusSeq) return;
+    applyTwitchStatus(st);
+    if (forceRefresh) {
+      setLog('🔄 Twitch 配信情報を再取得しました');
+    }
+  } catch (e) {
+    // 初期ロード時のオフライン環境ではサイレントに留める
+  } finally {
+    if (seq === twitchStatusSeq && btnTwitchRefresh) {
+      btnTwitchRefresh.disabled = false;
+    }
+  }
+}
+
+if (btnTwitchRefresh) {
+  btnTwitchRefresh.addEventListener('click', () => {
+    loadTwitchStatus(true);
+  });
+}
+
+if (btnTwitchAuth) {
+  btnTwitchAuth.addEventListener('click', () => {
+    clearTwitchChannelError();
+    window.open(`${API_BASE}/api/twitch/auth`, '_blank', 'width=540,height=720');
+  });
+}
+
+if (inpTwitchTitle) {
+  inpTwitchTitle.addEventListener('input', () => {
+    inpTwitchTitle.dataset.edited = '1';
+  });
+}
+
+if (formTwitchTitle) {
+  formTwitchTitle.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (isUpdatingTwitchTitle) return;
+    const title = inpTwitchTitle ? inpTwitchTitle.value.trim() : '';
+    if (!title) {
+      showTwitchChannelError('配信タイトルを入力してください。');
+      return;
+    }
+    if (title.length > 140) {
+      showTwitchChannelError('配信タイトルは 140 文字以内で入力してください。');
+      return;
+    }
+    isUpdatingTwitchTitle = true;
+    if (btnTwitchSetTitle) btnTwitchSetTitle.disabled = true;
+    clearTwitchChannelError();
+    try {
+      const res = await authFetch(`${API_BASE}/api/twitch/set-title`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showTwitchChannelError(data.error || `タイトル更新に失敗しました (HTTP ${res.status})`);
+        setLog(`⚠️ Twitch タイトル更新に失敗しました (HTTP ${res.status})`);
+        return;
+      }
+      if (data.channel_info) {
+        updateCurrentTwitchChannelInfo(data.channel_info, true);
+      } else {
+        if (inpTwitchTitle) delete inpTwitchTitle.dataset.edited;
+        if (lblTwitchCurrentTitle) lblTwitchCurrentTitle.textContent = title;
+      }
+      setLog(`🟣 Twitch 配信タイトルを更新しました: ${title}`);
+    } catch (e) {
+      showTwitchChannelError(`タイトル更新エラー: ${e.message}`);
+    } finally {
+      isUpdatingTwitchTitle = false;
+      if (btnTwitchSetTitle) btnTwitchSetTitle.disabled = false;
+    }
+  });
+}
+
+function renderTwitchCategoryOptions(categories) {
+  if (!selTwitchCategory) return;
+  selTwitchCategory.textContent = '';
+  for (const cat of categories) {
+    if (!cat || !cat.id || !cat.name) continue;
+    const opt = document.createElement('option');
+    opt.value = String(cat.id);
+    opt.textContent = String(cat.name);
+    selTwitchCategory.appendChild(opt);
+  }
+}
+
+async function searchTwitchCategories() {
+  if (!inpTwitchCategoryQuery) return;
+  const q = inpTwitchCategoryQuery.value.trim();
+  clearTwitchChannelError();
+  if (!q) {
+    showTwitchChannelError('検索キーワードを入力してください。');
+    return;
+  }
+  if (q.length > 100 || /[\x00-\x1f\x7f]/.test(q)) {
+    showTwitchChannelError('検索キーワードは制御文字を除く 1〜100 文字で入力してください。');
+    return;
+  }
+
+  const seq = ++twitchCategorySearchSeq;
+  if (lblTwitchCategorySearchStatus) {
+    lblTwitchCategorySearchStatus.textContent = '🔍 カテゴリを検索中...';
+    lblTwitchCategorySearchStatus.style.display = 'block';
+  }
+
+  try {
+    const res = await authFetch(
+      `${API_BASE}/api/twitch/categories?q=${encodeURIComponent(q)}&first=20`,
+      { cache: 'no-store' }
+    );
+    if (seq !== twitchCategorySearchSeq) return;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (lblTwitchCategorySearchStatus) {
+        lblTwitchCategorySearchStatus.style.display = 'none';
+      }
+      showTwitchChannelError(data.error || `カテゴリ検索に失敗しました (HTTP ${res.status})`);
+      return;
+    }
+    const categories = Array.isArray(data.categories) ? data.categories : [];
+    renderTwitchCategoryOptions(categories);
+    if (categories.length === 0) {
+      if (twitchCategorySelectRow) twitchCategorySelectRow.style.display = 'none';
+      if (lblTwitchCategorySearchStatus) {
+        lblTwitchCategorySearchStatus.textContent = '該当するカテゴリが見つかりませんでした。';
+        lblTwitchCategorySearchStatus.style.display = 'block';
+      }
+      return;
+    }
+    if (twitchCategorySelectRow) twitchCategorySelectRow.style.display = 'flex';
+    if (btnTwitchSetCategory) btnTwitchSetCategory.disabled = false;
+    if (lblTwitchCategorySearchStatus) {
+      lblTwitchCategorySearchStatus.textContent = `🔍 ${categories.length} 件のカテゴリが見つかりました`;
+      lblTwitchCategorySearchStatus.style.display = 'block';
+    }
+  } catch (e) {
+    if (seq !== twitchCategorySearchSeq) return;
+    if (lblTwitchCategorySearchStatus) {
+      lblTwitchCategorySearchStatus.style.display = 'none';
+    }
+    showTwitchChannelError(`カテゴリ検索エラー: ${e.message}`);
+  }
+}
+
+if (btnTwitchCategorySearch) {
+  btnTwitchCategorySearch.addEventListener('click', searchTwitchCategories);
+}
+
+if (inpTwitchCategoryQuery) {
+  inpTwitchCategoryQuery.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      searchTwitchCategories();
+    }
+  });
+}
+
+if (btnTwitchSetCategory) {
+  btnTwitchSetCategory.addEventListener('click', async () => {
+    if (isUpdatingTwitchCategory || !selTwitchCategory) return;
+    const gameId = selTwitchCategory.value ? selTwitchCategory.value.trim() : '';
+    if (!gameId) {
+      showTwitchChannelError('変更するカテゴリを選択してください。');
+      return;
+    }
+    const selectedOpt = selTwitchCategory.options[selTwitchCategory.selectedIndex];
+    const gameName = selectedOpt ? selectedOpt.textContent : gameId;
+
+    isUpdatingTwitchCategory = true;
+    btnTwitchSetCategory.disabled = true;
+    clearTwitchChannelError();
+    try {
+      const res = await authFetch(`${API_BASE}/api/twitch/set-category`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ game_id: gameId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showTwitchChannelError(data.error || `カテゴリ変更に失敗しました (HTTP ${res.status})`);
+        setLog(`⚠️ Twitch カテゴリ変更に失敗しました (HTTP ${res.status})`);
+        return;
+      }
+      if (data.channel_info) {
+        updateCurrentTwitchChannelInfo(data.channel_info, false);
+      } else if (lblTwitchCurrentCategory) {
+        lblTwitchCurrentCategory.textContent = `${gameName} (${gameId})`;
+      }
+      setLog(`🟣 Twitch 配信カテゴリを変更しました: ${gameName}`);
+    } catch (e) {
+      showTwitchChannelError(`カテゴリ変更エラー: ${e.message}`);
+    } finally {
+      isUpdatingTwitchCategory = false;
+      btnTwitchSetCategory.disabled = false;
+    }
+  });
 }
 
 async function pollViewerStatus() {
@@ -916,6 +1279,7 @@ if (formYtBroadcast) {
 
 // 初期ロード
 loadTwitchConfig();
+loadTwitchStatus();
 pollViewerStatus();
 pollYouTubeStatus();
 loadYouTubeLiveStatus();

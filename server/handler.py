@@ -61,7 +61,8 @@ from .twitch_api import (
     validate_twitch_token,
     twitch_request,
     get_broadcaster_id_by_login,
-    register_eventsub_subscriptions
+    register_eventsub_subscriptions,
+    search_twitch_categories,
 )
 try:
     from .translator import translate_to_japanese
@@ -221,8 +222,8 @@ _EXTENSION_STATIC_MOUNTS = discover_static_mounts(BASE_DIR, _EXTENSIONS_DIR)
 # 存在する開発環境でも無効状態を再現できる。
 # 無効時の各エンドポイントの振る舞いは設計 (Issue #150) どおり:
 # - POST /api/launcher/action の page_ready だけは 200 で受け流し、他は 404
-# - GET /api/launcher/status・/api/heartbeat、POST /api/twitch/set-category・
-#   set-title は 404
+# - GET /api/launcher/status・/api/heartbeat は 404
+#   （POST /api/twitch/set-category・set-title は公開側コア API として常時有効）
 # - GET /api/config の LAN 情報は空で返し、字幕言語取得時のハートビート記録は
 #   何もしない
 # - ルートのリダイレクト先は /Controller/ でなく /CommentViewer/ になる
@@ -1083,8 +1084,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return False
         return parsed.netloc.lower() == expected_host
 
-    def _require_youtube_live_access(self):
-        """/api/youtube/live/* 向けの厳格ガード: _can_write() + 越境 Origin 遮断。"""
+    def _require_strict_write_access(self):
+        """厳格ガード: _can_write() + 越境 Origin 遮断（YouTube Live / Twitch 操作 API 向け）。"""
         if self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
             return False
@@ -1096,6 +1097,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": "Forbidden"}, 403)
             return False
         return True
+
+    def _require_youtube_live_access(self):
+        """/api/youtube/live/* 向けの厳格ガード: _can_write() + 越境 Origin 遮断。"""
+        return self._require_strict_write_access()
 
     def _send_youtube_live_api_error(self, exc):
         if _YouTubeLiveApiError is not None and isinstance(exc, _YouTubeLiveApiError):
@@ -1520,6 +1525,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             config = load_twitch_config()
             configured = bool(config.get("client_id") and config.get("access_token"))
             can_write = self._can_write()
+            force_refresh = can_write and query.get("refresh", [""])[0].strip() in ("1", "true")
             channel_info = None
             broadcaster_id = config.get("broadcaster_id", "")
             if configured:
@@ -1531,17 +1537,18 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 )
                 now = time.monotonic()
                 cached_hit = None
-                with _STATUS_VALIDATION_CACHE_LOCK:
-                    if (
-                        _STATUS_VALIDATION_CACHE["key"] == cache_key
-                        and now < _STATUS_VALIDATION_CACHE["expires_at"]
-                        and _STATUS_VALIDATION_CACHE["token_info"] is not None
-                    ):
-                        cached_hit = (
-                            copy.deepcopy(_STATUS_VALIDATION_CACHE["token_info"]),
-                            copy.deepcopy(_STATUS_VALIDATION_CACHE["channel_info"]),
-                            _STATUS_VALIDATION_CACHE["broadcaster_id"],
-                        )
+                if not force_refresh:
+                    with _STATUS_VALIDATION_CACHE_LOCK:
+                        if (
+                            _STATUS_VALIDATION_CACHE["key"] == cache_key
+                            and now < _STATUS_VALIDATION_CACHE["expires_at"]
+                            and _STATUS_VALIDATION_CACHE["token_info"] is not None
+                        ):
+                            cached_hit = (
+                                copy.deepcopy(_STATUS_VALIDATION_CACHE["token_info"]),
+                                copy.deepcopy(_STATUS_VALIDATION_CACHE["channel_info"]),
+                                _STATUS_VALIDATION_CACHE["broadcaster_id"],
+                            )
                 if cached_hit is not None:
                     token_info, channel_info, broadcaster_id = cached_hit
                 else:
@@ -1619,6 +1626,41 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "token_info": resp_token_info,
                 "required_scopes": REQUIRED_SCOPES
             })
+            return
+
+        # 1-B. Twitch カテゴリ検索プロキシ (Issue #95)
+        if parsed.path == "/api/twitch/categories":
+            if not self._require_strict_write_access():
+                return
+            raw_query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            q_list = raw_query.get("q")
+            if not q_list:
+                self.send_json({"error": "検索キーワード (q) を指定してください。"}, 400)
+                return
+            raw_q = q_list[0]
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_q):
+                self.send_json({"error": "検索キーワード (q) が不正です。"}, 400)
+                return
+            q = raw_q.strip()
+            if not q:
+                self.send_json({"error": "検索キーワード (q) を指定してください。"}, 400)
+                return
+            if len(q) > 100:
+                self.send_json({"error": "検索キーワード (q) が不正です。"}, 400)
+                return
+            first = 20
+            first_list = raw_query.get("first")
+            if first_list is not None:
+                raw_first = first_list[0].strip()
+                if not (raw_first.isascii() and raw_first.isdigit()):
+                    self.send_json({"error": "first は 1〜50 の整数で指定してください。"}, 400)
+                    return
+                first = int(raw_first)
+                if first < 1 or first > 50:
+                    self.send_json({"error": "first は 1〜50 の整数で指定してください。"}, 400)
+                    return
+            res_data, code = search_twitch_categories(q, first=first)
+            self.send_json(res_data, code)
             return
 
         # 2. Twitch OAuth ワンクリック認可開始エンドポイント
@@ -2388,12 +2430,17 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": "unauthorized: API token required"}, 401)
             return
 
-        if parsed.path.startswith("/api/youtube/live/") and not self._require_youtube_live_access():
+        if (
+            parsed.path.startswith("/api/youtube/live/")
+            or parsed.path in ("/api/twitch/set-category", "/api/twitch/set-title")
+        ) and not self._require_strict_write_access():
             return
 
         if parsed.path in (
             "/api/feed-log",
             "/api/twitch/save-config",
+            "/api/twitch/set-category",
+            "/api/twitch/set-title",
             "/api/twitch/eventsub/subscribe",
             "/api/translate",
             "/api/subtitle/lang",
@@ -2772,14 +2819,69 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             })
             return
 
-        # 2. カテゴリ・配信情報の変更 (Controller 専用機能: 無効な構成では 404, Issue #150 PR-3)
+        # 2. Twitch 配信カテゴリ・タイトルの変更 (Issue #95: 公開側コア API として常時有効)
         if parsed.path in ("/api/twitch/set-category", "/api/twitch/set-title"):
-            if not _CONTROLLER_ENABLED:
-                self.send_json({"error": "Not Found"}, 404)
+            raw_preset = req_data.get("preset")
+            raw_game_id = req_data.get("game_id")
+            raw_title = req_data.get("title")
+            update_title = req_data.get("update_title") is True
+
+            preset_key = ""
+            if "preset" in req_data and raw_preset is not None:
+                if not isinstance(raw_preset, str):
+                    self.send_json({"error": "preset は文字列で指定してください。"}, 400)
+                    return
+                preset_key = raw_preset.strip()
+
+            game_id = ""
+            has_game_id_key = "game_id" in req_data and raw_game_id is not None
+            if has_game_id_key:
+                if not isinstance(raw_game_id, str):
+                    self.send_json({"error": "game_id は文字列で指定してください。"}, 400)
+                    return
+                game_id = raw_game_id.strip()
+
+            title = None
+            if "title" in req_data and raw_title is not None:
+                if not isinstance(raw_title, str):
+                    self.send_json({"error": "title は文字列で指定してください。"}, 400)
+                    return
+                title = raw_title.strip()
+
+            preset_matched = bool(preset_key and preset_key in CATEGORY_PRESETS)
+            if preset_key and not preset_matched and not has_game_id_key:
+                self.send_json({"error": "指定された preset が見つかりません。"}, 400)
                 return
-            if not json_valid or not isinstance(req_data, dict):
-                self.send_json({"error": "Invalid JSON body"}, 400)
+
+            if preset_matched:
+                preset = CATEGORY_PRESETS[preset_key]
+                game_id = str(preset.get("game_id") or "").strip()
+                if update_title and not title:
+                    default_title = preset.get("default_title")
+                    if isinstance(default_title, str):
+                        title = default_title.strip()
+
+            if has_game_id_key and not preset_matched and not game_id:
+                self.send_json({"error": "game_id は ASCII 数字で指定してください。"}, 400)
                 return
+
+            if game_id and not re.fullmatch(r"[0-9]+", game_id):
+                self.send_json({"error": "game_id は ASCII 数字で指定してください。"}, 400)
+                return
+
+            patch_body = {}
+            if game_id:
+                patch_body["game_id"] = game_id
+            if title is not None and title != "":
+                if len(title) > 140:
+                    self.send_json({"error": "title は 140 文字以内で指定してください。"}, 400)
+                    return
+                patch_body["title"] = title
+
+            if not patch_body:
+                self.send_json({"error": "game_id または title を指定してください。"}, 400)
+                return
+
             config = load_twitch_config()
             b_id = config.get("broadcaster_id")
             if not b_id and config.get("channel_name"):
@@ -2792,31 +2894,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Twitch設定が未完了です。Client IDとAccess Tokenを保存してください。"}, 400)
                 return
 
-            preset_key = req_data.get("preset")
-            game_id = req_data.get("game_id")
-            title = req_data.get("title")
-
-            if preset_key and preset_key in CATEGORY_PRESETS:
-                preset = CATEGORY_PRESETS[preset_key]
-                game_id = preset["game_id"]
-                if req_data.get("update_title") and not title:
-                    title = preset.get("default_title")
-
-            patch_body = {}
-            if game_id:
-                patch_body["game_id"] = str(game_id)
-            if title is not None and str(title).strip() != "":
-                patch_body["title"] = str(title).strip()
-
-            if not patch_body:
-                self.send_json({"error": "game_id または title を指定してください。"}, 400)
-                return
-
             res_data, code = twitch_request(f"channels?broadcaster_id={b_id}", method="PATCH", body=patch_body, config=config)
 
             if code in (200, 204):
+                with _STATUS_VALIDATION_CACHE_LOCK:
+                    _STATUS_VALIDATION_CACHE["expires_at"] = 0.0
+                config = load_twitch_config()
                 c_data, _ = twitch_request(f"channels?broadcaster_id={b_id}", "GET", config=config)
-                latest = c_data["data"][0] if (c_data and c_data.get("data")) else None
+                latest = c_data["data"][0] if (isinstance(c_data, dict) and c_data.get("data")) else None
                 self.send_json({
                     "status": "success",
                     "message": "配信情報を更新しました！",
