@@ -201,12 +201,18 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
             # ルート直下ファイル
             "/README.md",
             "/SPEC.md",
+            "/PRIVACY.md",
             "/server.py",
             "/twitch_config.example.json",
             "/twitch_config.json",
             "/twitch_config.json.corrupt",
             "/twitch_config.json.bak",
             "/twitch_config.json.tmp.1",
+            "/youtube_api_client_secret.json",
+            "/youtube_api_state.json",
+            "/youtube_api_state.json.corrupt",
+            "/youtube_api_state.json.corrupt-20261201000000",
+            "/youtube_api_state.json.tmp.1234",
             # 許可外ディレクトリ・大文字小文字不一致
             "/server/config.py",
             "/server/README.md",

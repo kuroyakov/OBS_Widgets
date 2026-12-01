@@ -19,7 +19,8 @@
 ## 2. サーバーの責務と不変条件
 
 - 静的配信: URL の第 1 セグメントでウィジェットを識別し、対応ディレクトリから配信します。
-- 機密保護: 設定ファイル（`twitch_config.json` 等）や証明書への直接 HTTP アクセスは
+- 機密保護: 設定ファイル（`twitch_config.json`、`youtube_api_client_secret.json`、
+  `youtube_api_state.json` および `.corrupt*` / `.tmp.*` 等）や証明書への直接 HTTP アクセスは
   `403 Forbidden` を返します。
 - 状態変更系 POST は、localhost オリジンまたはウィジェットトークン
   （`shared/api-token.js` の仕組み）を要求します。読み取り専用 GET は LAN からも到達可能です。
@@ -43,6 +44,11 @@
 | `GET /api/voicevox/speakers` (`/api/voicevox/status`) | ローカル VOICEVOX Engine の話者・スタイル一覧 |
 | `GET /api/subtitle/lang` / `POST /api/subtitle/lang` | 字幕連動用の翻訳言語とタイマー状態の取得・更新 |
 | `GET /api/youtube/poll?since=<seq>` | YouTube Live チャット＆スパチャの差分取得 |
+| `GET /api/youtube/auth` / `GET /api/youtube/callback` | Google OAuth 2.0 認可フロー（localhost 専用。状態は `youtube_api_state.json` に保存） |
+| `GET /api/youtube/live/status` | YouTube 枠作成 API の認可・選択中ストリーム・直近枠状態取得（`Origin` + `_can_write` 保護、秘密値非露出） |
+| `GET /api/youtube/live/streams` | 認可済みチャンネルの既存ストリーム一覧取得（`liveStreams.list?mine=true`、非秘密メタ情報のみ、`Origin` + `_can_write` 保護） |
+| `POST /api/youtube/live/stream` | 配信枠に紐づける既存ストリーム ID・タイトルの選択保存（`Origin` + `_can_write` 保護） |
+| `POST /api/youtube/live/broadcast` | YouTube 配信枠の作成 (`liveBroadcasts.insert`) ＆選択済み既存ストリームへの紐づけ (`liveBroadcasts.bind`) |
 | `GET /api/pngtuber/stream` | PNGTuber 向け音声レベルの SSE 配信 |
 | `GET /api/pngtuber/level` | PNGTuber 向け音声レベルの単発取得 |
 | `GET /api/pngtuber/config` | PNGTuber の解決済み設定（画像 URL・しきい値・瞬き設定） |

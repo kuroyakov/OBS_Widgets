@@ -135,15 +135,48 @@
       color: #fca5a5;
     }
     .btn-danger:hover { background: rgba(239, 68, 68, 0.3); }
-    input[type="text"], select {
+    input[type="text"], input[type="password"], select, textarea {
       background: #0f172a;
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 6px 8px;
       font-size: 12px;
+      font-family: inherit;
     }
-    input[type="text"] { flex: 1; min-width: 120px; }
+    input[type="text"], input[type="password"], textarea { flex: 1; min-width: 120px; width: 100%; }
+    textarea { resize: vertical; }
+    .yt-live-error {
+      display: none;
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      background: rgba(239, 68, 68, 0.12);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: #fecaca;
+    }
+    .yt-live-error.visible { display: block; }
+    .yt-live-guide {
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.5);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .yt-live-result {
+      display: none;
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      background: rgba(34, 197, 94, 0.1);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      gap: 4px;
+      flex-direction: column;
+    }
+    .yt-live-result.visible { display: flex; }
+    .yt-live-result a { color: #93c5fd; word-break: break-all; }
     .scope-warning {
       display: none;
       border: 1px solid rgba(245, 158, 11, 0.5);
@@ -250,6 +283,64 @@
         <div class="row">
           <input type="text" id="inp-yt-handle" placeholder="@your_channel または 動画URL/ID">
           <button type="button" id="btn-yt-save" class="btn">保存</button>
+        </div>
+      </div>
+
+      <div class="section" id="yt-live-api-section">
+        <div class="section-title">🎬 YouTube 枠作成・自動開始（API 連携）</div>
+        <div class="row" style="justify-content:space-between;">
+          <span id="lbl-yt-live-api-status" class="muted">確認中...</span>
+          <button type="button" id="btn-yt-live-auth" class="btn btn-primary" style="display:none;">🔑 Google 認可</button>
+        </div>
+
+        <div id="yt-live-redirect-warning" class="scope-warning" style="padding:8px 10px;">
+          ⚠️ クライアント設定の <code>redirect_uris</code> に <code>http://localhost:8080/api/youtube/callback</code> が見つかりません。認可エラーになる場合は Google Cloud Console で登録してください。
+        </div>
+
+        <div id="yt-live-setup-guide" class="yt-live-guide" style="display:none;">
+          Google Cloud Console からダウンロードしたクライアント JSON を <code>youtube_api_client_secret.json</code> としてリポジトリ直下に配置し、サーバーを再起動すると枠作成機能が使えます（手順: <code>docs/youtube_live_setup.md</code>）。
+        </div>
+
+        <div id="yt-live-error-box" class="yt-live-error">
+          <div style="font-weight:700;margin-bottom:2px;">
+            <span id="lbl-yt-live-error-cat">エラー</span>
+          </div>
+          <div id="lbl-yt-live-error-msg"></div>
+        </div>
+
+        <div id="yt-live-stream-box" style="display:none;flex-direction:column;gap:6px;">
+          <div class="row" style="justify-content:space-between;">
+            <span id="lbl-yt-stream-status" class="muted">紐付け先ストリーム: 未設定（ストリーム未選択）</span>
+            <button type="button" id="btn-yt-load-streams" class="btn">📡 ストリーム一覧を取得</button>
+          </div>
+          <div id="yt-stream-select-row" class="row" style="display:none;">
+            <select id="sel-yt-stream" style="flex:1;min-width:160px;"></select>
+            <button type="button" id="btn-yt-save-stream" class="btn btn-primary">💾 紐付け先を保存</button>
+          </div>
+          <div id="yt-stream-empty-msg" class="yt-live-guide" style="display:none;">
+            チャンネルに既存のライブストリームが見つかりません。YouTube Studio のライブ配信管理画面でストリームを 1 回作成してから「📡 ストリーム一覧を取得」を再実行してください。
+          </div>
+        </div>
+
+        <form id="form-yt-broadcast" style="display:none;flex-direction:column;gap:6px;">
+          <input type="text" id="inp-yt-broadcast-title" maxlength="100" placeholder="配信タイトル（必須・1〜100文字・&lt; &gt; 不可）" required>
+          <textarea id="inp-yt-broadcast-desc" rows="3" placeholder="配信の説明（任意・UTF-8 5000バイト以内）"></textarea>
+          <div class="row">
+            <span class="muted">公開範囲:</span>
+            <select id="sel-yt-broadcast-privacy" style="flex:1;">
+              <option value="public" selected>公開 (public)</option>
+              <option value="unlisted">限定公開 (unlisted)</option>
+              <option value="private">非公開 (private)</option>
+            </select>
+            <button type="submit" id="btn-yt-create-broadcast" class="btn btn-primary">🚀 枠を作成</button>
+          </div>
+        </form>
+
+        <div id="yt-last-broadcast-box" class="yt-live-result">
+          <div style="font-weight:700;">✅ 作成した枠</div>
+          <div>タイトル: <span id="lbl-yt-bc-title"></span></div>
+          <div>状態 / 公開範囲: <span id="lbl-yt-bc-state"></span></div>
+          <div>視聴 URL: <a id="lnk-yt-bc-url" href="#" target="_blank" rel="noopener noreferrer" style="display:none;"></a><span id="lbl-yt-bc-url-text" class="muted"></span></div>
         </div>
       </div>
 

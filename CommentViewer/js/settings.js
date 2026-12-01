@@ -24,6 +24,32 @@ const inpYtHandle = document.getElementById('inp-yt-handle');
 const btnYtReconnect = document.getElementById('btn-yt-reconnect');
 const btnYtSave = document.getElementById('btn-yt-save');
 
+const ytLiveApiSection = document.getElementById('yt-live-api-section');
+const lblYtLiveApiStatus = document.getElementById('lbl-yt-live-api-status');
+const btnYtLiveAuth = document.getElementById('btn-yt-live-auth');
+const ytLiveRedirectWarning = document.getElementById('yt-live-redirect-warning');
+const ytLiveSetupGuide = document.getElementById('yt-live-setup-guide');
+const ytLiveErrorBox = document.getElementById('yt-live-error-box');
+const lblYtLiveErrorCat = document.getElementById('lbl-yt-live-error-cat');
+const lblYtLiveErrorMsg = document.getElementById('lbl-yt-live-error-msg');
+const ytLiveStreamBox = document.getElementById('yt-live-stream-box');
+const lblYtStreamStatus = document.getElementById('lbl-yt-stream-status');
+const btnYtLoadStreams = document.getElementById('btn-yt-load-streams');
+const ytStreamSelectRow = document.getElementById('yt-stream-select-row');
+const selYtStream = document.getElementById('sel-yt-stream');
+const btnYtSaveStream = document.getElementById('btn-yt-save-stream');
+const ytStreamEmptyMsg = document.getElementById('yt-stream-empty-msg');
+const formYtBroadcast = document.getElementById('form-yt-broadcast');
+const inpYtBroadcastTitle = document.getElementById('inp-yt-broadcast-title');
+const inpYtBroadcastDesc = document.getElementById('inp-yt-broadcast-desc');
+const selYtBroadcastPrivacy = document.getElementById('sel-yt-broadcast-privacy');
+const btnYtCreateBroadcast = document.getElementById('btn-yt-create-broadcast');
+const ytLastBroadcastBox = document.getElementById('yt-last-broadcast-box');
+const lblYtBcTitle = document.getElementById('lbl-yt-bc-title');
+const lblYtBcState = document.getElementById('lbl-yt-bc-state');
+const lnkYtBcUrl = document.getElementById('lnk-yt-bc-url');
+const lblYtBcUrlText = document.getElementById('lbl-yt-bc-url-text');
+
 const chkTtsEnabled = document.getElementById('chk-tts-enabled');
 const chkTranslateEnabled = document.getElementById('chk-translate-enabled');
 const selSpeaker = document.getElementById('sel-speaker');
@@ -62,6 +88,7 @@ let allUsers = [];
 
 let controlChannel = null;
 let authChannel = null;
+let ytAuthChannel = null;
 try {
   controlChannel = new BroadcastChannel('obs_widgets_comment_viewer_v1');
   controlChannel.onmessage = (ev) => {
@@ -79,6 +106,18 @@ try {
     if (ev.data && ev.data.type === 'auth_updated') {
       setLog('🔑 Twitch トークンが更新されました。設定を再取得します...');
       loadTwitchConfig();
+    }
+  };
+  ytAuthChannel = new BroadcastChannel('obs_widgets_youtube_auth_v1');
+  ytAuthChannel.onmessage = (ev) => {
+    if (ev.data && ev.data.type === 'auth_updated') {
+      setLog('🔑 YouTube Google 認可が更新されました。状態を再取得します...');
+      loadedYtStreams = [];
+      if (selYtStream) selYtStream.textContent = '';
+      if (ytStreamSelectRow) ytStreamSelectRow.style.display = 'none';
+      if (ytStreamEmptyMsg) ytStreamEmptyMsg.style.display = 'none';
+      clearYouTubeLiveError();
+      loadYouTubeLiveStatus();
     }
   };
 } catch (e) {}
@@ -535,10 +574,351 @@ if (inpUserSearch) inpUserSearch.addEventListener('input', renderUsersTable);
 if (chkOnlyNamed) chkOnlyNamed.addEventListener('change', renderUsersTable);
 if (btnRefreshUsers) btnRefreshUsers.addEventListener('click', loadUsers);
 
+/* ========================================================
+ * YouTube 枠作成・既存ストリーム選択（API 連携）
+ * ======================================================== */
+const YT_ERROR_CATEGORY_LABELS = {
+  auth_expired: '認証失効',
+  quota_exceeded: 'クォータ超過',
+  invalid_input: '入力不正',
+  other: 'その他'
+};
+let isLoadingYtStreams = false;
+let isSavingYtStream = false;
+let isCreatingYtBroadcast = false;
+let loadedYtStreams = [];
+let currentYtStreamSelected = false;
+
+function clearYouTubeLiveError() {
+  if (ytLiveErrorBox) ytLiveErrorBox.classList.remove('visible');
+  if (lblYtLiveErrorCat) lblYtLiveErrorCat.textContent = '';
+  if (lblYtLiveErrorMsg) lblYtLiveErrorMsg.textContent = '';
+}
+
+function showYouTubeLiveError(category, label, message) {
+  const catText = label || YT_ERROR_CATEGORY_LABELS[category] || 'その他';
+  if (lblYtLiveErrorCat) lblYtLiveErrorCat.textContent = `[${catText}]`;
+  if (lblYtLiveErrorMsg) lblYtLiveErrorMsg.textContent = String(message || '不明なエラーが発生しました');
+  if (ytLiveErrorBox) ytLiveErrorBox.classList.add('visible');
+}
+
+function formatYtStreamOptionLabel(stream) {
+  const title = (stream && stream.title) ? String(stream.title).trim() : '(無題)';
+  const created = (stream && stream.published_at) ? String(stream.published_at).trim() : '日時不明';
+  const statusParts = [];
+  if (stream && stream.stream_status) statusParts.push(String(stream.stream_status).trim());
+  if (stream && stream.health_status) statusParts.push(String(stream.health_status).trim());
+  const statusText = statusParts.length ? statusParts.join(' / ') : '状態不明';
+  return `${title} / ${created} / ${statusText}`;
+}
+
+function renderYtStreamOptions(streams, selectedStreamId) {
+  if (!selYtStream) return;
+  selYtStream.textContent = '';
+  let matched = false;
+  for (const s of streams) {
+    if (!s || !s.stream_id) continue;
+    const opt = document.createElement('option');
+    opt.value = String(s.stream_id);
+    opt.textContent = formatYtStreamOptionLabel(s);
+    if (selectedStreamId && opt.value === selectedStreamId) {
+      opt.selected = true;
+      matched = true;
+    }
+    selYtStream.appendChild(opt);
+  }
+  if (!matched && selYtStream.options.length > 0) {
+    selYtStream.selectedIndex = 0;
+  }
+}
+
+function isSafeYouTubeWatchUrl(url) {
+  return typeof url === 'string' && /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]+$/.test(url);
+}
+
+function renderLastBroadcast(bc) {
+  if (!ytLastBroadcastBox) return;
+  if (!bc || !bc.broadcast_id) {
+    ytLastBroadcastBox.classList.remove('visible');
+    return;
+  }
+  if (lblYtBcTitle) lblYtBcTitle.textContent = bc.title || '';
+  if (lblYtBcState) {
+    const parts = [bc.life_cycle_status || 'ready', bc.privacy_status || 'public'].filter(Boolean);
+    lblYtBcState.textContent = parts.join(' / ');
+  }
+  const watchUrl = bc.watch_url || '';
+  if (lnkYtBcUrl && lblYtBcUrlText) {
+    if (isSafeYouTubeWatchUrl(watchUrl)) {
+      lnkYtBcUrl.href = watchUrl;
+      lnkYtBcUrl.textContent = watchUrl;
+      lnkYtBcUrl.style.display = 'inline';
+      lblYtBcUrlText.textContent = '';
+      lblYtBcUrlText.style.display = 'none';
+    } else {
+      lnkYtBcUrl.removeAttribute('href');
+      lnkYtBcUrl.style.display = 'none';
+      lblYtBcUrlText.textContent = watchUrl || '(URL 不明)';
+      lblYtBcUrlText.style.display = 'inline';
+    }
+  }
+  ytLastBroadcastBox.classList.add('visible');
+}
+
+function applyYouTubeLiveStatus(st) {
+  if (!st || typeof st !== 'object') return;
+  const state = st.state || 'unconfigured';
+  const active = Boolean(st.active);
+
+  if (lblYtLiveApiStatus) {
+    if (state === 'unconfigured') {
+      lblYtLiveApiStatus.textContent = st.client_secret_error
+        ? `未設定 (${st.client_secret_error})`
+        : '未設定（クライアント JSON なし）';
+    } else if (state === 'unauthorized') {
+      lblYtLiveApiStatus.textContent = '未認可（Google 認可が必要です）';
+    } else if (state === 'reauth_required') {
+      lblYtLiveApiStatus.textContent = '⚠️ 再認可が必要';
+    } else if (state === 'authorized') {
+      const chName = st.channel_title || st.channel_id || '認可済み';
+      lblYtLiveApiStatus.textContent = `✅ 認可済み (${chName})`;
+    } else {
+      lblYtLiveApiStatus.textContent = state;
+    }
+  }
+
+  if (ytLiveRedirectWarning) {
+    ytLiveRedirectWarning.classList.toggle('visible', Boolean(st.redirect_uri_warning));
+  }
+  if (ytLiveSetupGuide) {
+    ytLiveSetupGuide.style.display = state === 'unconfigured' ? 'block' : 'none';
+  }
+  if (btnYtLiveAuth) {
+    btnYtLiveAuth.style.display = state === 'unconfigured' ? 'none' : 'inline-block';
+    btnYtLiveAuth.textContent = state === 'reauth_required'
+      ? '🔑 Google 再認可'
+      : state === 'authorized'
+        ? '🔑 再認可'
+        : '🔑 Google 認可';
+  }
+
+  const isInactiveSetup = state === 'unconfigured' || state === 'unauthorized';
+  const selectedStream = (st.selected_stream && st.selected_stream.stream_id)
+    ? st.selected_stream
+    : null;
+  const hasSelectedStream = Boolean(st.stream_selected && selectedStream);
+  currentYtStreamSelected = hasSelectedStream;
+
+  const showStreamArea = !isInactiveSetup && (active || hasSelectedStream);
+  if (ytLiveStreamBox) ytLiveStreamBox.style.display = showStreamArea ? 'flex' : 'none';
+  if (lblYtStreamStatus) {
+    if (hasSelectedStream) {
+      const label = (selectedStream.title || selectedStream.stream_id || '').trim();
+      lblYtStreamStatus.textContent = `紐付け先ストリーム: ${label}`;
+    } else {
+      lblYtStreamStatus.textContent = '紐付け先ストリーム: 未設定（ストリーム未選択）';
+    }
+  }
+  if (btnYtLoadStreams) {
+    btnYtLoadStreams.style.display = active ? 'inline-block' : 'none';
+  }
+  if (isInactiveSetup || !active) {
+    loadedYtStreams = [];
+    if (selYtStream) selYtStream.textContent = '';
+    if (ytStreamSelectRow) ytStreamSelectRow.style.display = 'none';
+    if (ytStreamEmptyMsg) ytStreamEmptyMsg.style.display = 'none';
+  } else if (loadedYtStreams.length > 0 && selYtStream && selectedStream) {
+    if (loadedYtStreams.some((s) => s.stream_id === selectedStream.stream_id)) {
+      selYtStream.value = selectedStream.stream_id;
+    }
+  }
+
+  if (formYtBroadcast) {
+    formYtBroadcast.style.display = active ? 'flex' : 'none';
+  }
+
+  if (state === 'reauth_required' && st.reauth_reason) {
+    showYouTubeLiveError('auth_expired', '認証失効', `Google 認証の再認可が必要です (${st.reauth_reason})。`);
+  }
+
+  renderLastBroadcast(isInactiveSetup ? null : st.last_broadcast);
+}
+
+async function loadYouTubeLiveStatus() {
+  if (!ytLiveApiSection) return;
+  try {
+    const res = await authFetch(`${API_BASE}/api/youtube/live/status`, { cache: 'no-store' });
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        if (lblYtLiveApiStatus) {
+          lblYtLiveApiStatus.textContent = '🔒 API トークンが必要です（LAN からの参照・操作には認証設定が必要）';
+        }
+        currentYtStreamSelected = false;
+        loadedYtStreams = [];
+        if (ytLiveStreamBox) ytLiveStreamBox.style.display = 'none';
+        if (ytStreamSelectRow) ytStreamSelectRow.style.display = 'none';
+        if (ytStreamEmptyMsg) ytStreamEmptyMsg.style.display = 'none';
+        if (formYtBroadcast) formYtBroadcast.style.display = 'none';
+        renderLastBroadcast(null);
+        return;
+      }
+      if (res.status === 404) {
+        if (lblYtLiveApiStatus) lblYtLiveApiStatus.textContent = 'このサーバー構成では無効です';
+        return;
+      }
+      if (lblYtLiveApiStatus) {
+        lblYtLiveApiStatus.textContent = `⚠️ 状態取得エラー (HTTP ${res.status})`;
+      }
+      return;
+    }
+    const st = await res.json();
+    applyYouTubeLiveStatus(st);
+  } catch (e) {
+    // 初期ロード時の未設定環境・オフライン時はサイレントに留める
+  }
+}
+
+if (btnYtLiveAuth) {
+  btnYtLiveAuth.addEventListener('click', () => {
+    clearYouTubeLiveError();
+    window.open(`${API_BASE}/api/youtube/auth`, '_blank', 'width=560,height=720');
+  });
+}
+
+if (btnYtLoadStreams) {
+  btnYtLoadStreams.addEventListener('click', async () => {
+    if (isLoadingYtStreams) return;
+    isLoadingYtStreams = true;
+    btnYtLoadStreams.disabled = true;
+    clearYouTubeLiveError();
+    try {
+      const res = await authFetch(`${API_BASE}/api/youtube/live/streams`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showYouTubeLiveError(data.error_category || 'other', data.error_label, data.error || `HTTP ${res.status}`);
+        await loadYouTubeLiveStatus();
+        return;
+      }
+      const streams = Array.isArray(data.streams) ? data.streams : [];
+      loadedYtStreams = streams;
+      if (data.live_status) applyYouTubeLiveStatus(data.live_status);
+      if (streams.length === 0) {
+        if (selYtStream) selYtStream.textContent = '';
+        if (ytStreamSelectRow) ytStreamSelectRow.style.display = 'none';
+        if (ytStreamEmptyMsg) ytStreamEmptyMsg.style.display = 'block';
+        setLog('📡 チャンネルに既存ストリームが見つかりませんでした');
+      } else {
+        if (ytStreamEmptyMsg) ytStreamEmptyMsg.style.display = 'none';
+        const currentId = (data.live_status && data.live_status.selected_stream)
+          ? data.live_status.selected_stream.stream_id
+          : '';
+        renderYtStreamOptions(streams, currentId);
+        if (ytStreamSelectRow) ytStreamSelectRow.style.display = 'flex';
+        setLog(`📡 既存ストリーム一覧を取得しました (${streams.length}件)`);
+      }
+    } catch (e) {
+      showYouTubeLiveError('other', 'その他', e.message);
+    } finally {
+      isLoadingYtStreams = false;
+      btnYtLoadStreams.disabled = false;
+    }
+  });
+}
+
+if (btnYtSaveStream) {
+  btnYtSaveStream.addEventListener('click', async () => {
+    if (isSavingYtStream || !selYtStream) return;
+    const streamId = selYtStream.value ? selYtStream.value.trim() : '';
+    if (!streamId) {
+      showYouTubeLiveError('invalid_input', '入力不正', 'ストリームを選択してください');
+      return;
+    }
+    const matched = loadedYtStreams.find((s) => s && s.stream_id === streamId);
+    const title = matched && matched.title ? String(matched.title) : '';
+
+    isSavingYtStream = true;
+    btnYtSaveStream.disabled = true;
+    clearYouTubeLiveError();
+    try {
+      const res = await authFetch(`${API_BASE}/api/youtube/live/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stream_id: streamId, title })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showYouTubeLiveError(data.error_category || 'other', data.error_label, data.error || `HTTP ${res.status}`);
+        await loadYouTubeLiveStatus();
+        return;
+      }
+      if (data.live_status) applyYouTubeLiveStatus(data.live_status);
+      else await loadYouTubeLiveStatus();
+      setLog(`💾 紐付け先ストリームを保存しました: ${title || streamId}`);
+    } catch (e) {
+      showYouTubeLiveError('other', 'その他', e.message);
+    } finally {
+      isSavingYtStream = false;
+      btnYtSaveStream.disabled = false;
+    }
+  });
+}
+
+if (formYtBroadcast) {
+  formYtBroadcast.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (isCreatingYtBroadcast) return;
+    if (!currentYtStreamSelected) {
+      showYouTubeLiveError(
+        'invalid_input',
+        '入力不正',
+        '紐付け先の既存ストリームが未選択です。「📡 ストリーム一覧を取得」から選択して保存してください。'
+      );
+      return;
+    }
+    const title = inpYtBroadcastTitle ? inpYtBroadcastTitle.value.trim() : '';
+    const description = inpYtBroadcastDesc ? inpYtBroadcastDesc.value : '';
+    const privacyStatus = selYtBroadcastPrivacy ? selYtBroadcastPrivacy.value : 'public';
+    if (!title) {
+      showYouTubeLiveError('invalid_input', '入力不正', 'タイトルを入力してください');
+      return;
+    }
+    if (title.includes('<') || title.includes('>')) {
+      showYouTubeLiveError('invalid_input', '入力不正', "タイトルに '<' または '>' は使用できません");
+      return;
+    }
+
+    isCreatingYtBroadcast = true;
+    if (btnYtCreateBroadcast) btnYtCreateBroadcast.disabled = true;
+    clearYouTubeLiveError();
+    try {
+      const res = await authFetch(`${API_BASE}/api/youtube/live/broadcast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, description, privacyStatus })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showYouTubeLiveError(data.error_category || 'other', data.error_label, data.error || `HTTP ${res.status}`);
+        await loadYouTubeLiveStatus();
+        return;
+      }
+      if (data.live_status) applyYouTubeLiveStatus(data.live_status);
+      else if (data.broadcast) renderLastBroadcast(data.broadcast);
+      setLog(`🚀 YouTube 配信枠を作成しました: ${title}`);
+    } catch (e) {
+      showYouTubeLiveError('other', 'その他', e.message);
+    } finally {
+      isCreatingYtBroadcast = false;
+      if (btnYtCreateBroadcast) btnYtCreateBroadcast.disabled = false;
+    }
+  });
+}
+
 // 初期ロード
 loadTwitchConfig();
 pollViewerStatus();
 pollYouTubeStatus();
+loadYouTubeLiveStatus();
 pollSubtitleLang();
 loadUsers();
 setInterval(pollViewerStatus, 5000);

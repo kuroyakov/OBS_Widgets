@@ -49,7 +49,10 @@ python3 tools/sbom_audit.py --generate-sbom
 | `eventsub.wss.twitch.tv` | Twitch EventSub WebSocket | **OAuth Bearer Token** | `CommentViewer/js/twitch-client.js` | 障害時はチャット表示・アラート連動が停止する旨を案内。 |
 | `irc-ws.chat.twitch.tv` | Twitch IRC over WebSocket（匿名/認証チャット受信） | チャンネル名（任意でトークン） | `CommentViewer/js/twitch-client.js`, `StampAlert_Twitch/js/app.js` | 障害時はコメント/スタンプアラート受信が停止。 |
 | `static-cdn.jtvnw.net` | Twitch エモート・バッジ画像取得 | 画像 URL 参照のみ（認証なし） | `CommentViewer/js/feed-renderer.js`, `StampAlert_Twitch/js/app.js` | 障害時はエモート画像が表示されないのみ。 |
-| `www.youtube.com` | YouTube Live チャット取得（スクレイピング / InnerTube） | 配信 URL / チャンネルハンドル（認証なし） | `server/youtube_chat.py` | YouTube 仕様変更時はチャット取得不可。Twitch 単独運用への切替を案内。 |
+| `www.youtube.com` | YouTube Live チャット取得（スクレイピング / InnerTube）・視聴 URL 参照 | 配信 URL / チャンネルハンドル（認証なし） | `server/youtube_chat.py`, `server/youtube_live_api.py`, `CommentViewer/js/settings.js` | YouTube 仕様変更時はチャット取得不可。Twitch 単独運用への切替を案内。 |
+| `accounts.google.com` | Google OAuth 2.0 認可エンドポイント（YouTube 枠作成用） | **Client ID / OAuth 認可コード** | `server/youtube_live_api.py` | 事案時は `youtube_api_state.json` を削除し Google アカウント側の連携解除と再認可を案内。 |
+| `oauth2.googleapis.com` | Google OAuth 2.0 トークン発行・更新 | **Client ID / Secret / OAuth トークン** | `server/youtube_live_api.py` | 同上。 |
+| `www.googleapis.com` | YouTube Data API v3（チャンネル確認・既存ストリーム一覧・枠作成/紐づけ） | **OAuth Bearer Token** | `server/youtube_live_api.py` | API 障害・クォータ超過時は YouTube Studio からの手動作成へ暫定退避を案内。 |
 | `translate.googleapis.com` | 非公式 Google 翻訳エンドポイント | **チャット本文・発話テキスト**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js`, `jimakuChan-auto-lang/manifest.json`, `jimakuChan-auto-lang/page_bridge.js` | 機密情報を含むテキストを流さないよう注意喚起。障害時は翻訳機能をオフにする。 |
 | `api.mymemory.translated.net` | MyMemory 翻訳 API（フォールバック） | **チャット本文**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js` | 第三者公開翻訳 DB に送信される点に留意。不要時は翻訳機能オフを案内。 |
 | `decapi.me` | Twitch ユーザーアバター URL 取得 | Twitch ログイン名のみ（認証なし） | `CommentViewer/js/feed-renderer.js` | 外部サードパーティ API。事案・停止時はアバター表示がフォールバックアイコンになる。 |
@@ -69,7 +72,7 @@ Python 本体に脆弱性（CVE）が公表された際、以下のモジュー�
 | :--- | :--- | :--- |
 | `http` (`http.server`, `http.client`) | HTTP リクエストスマグリング、ヘッダインジェクション、DoS | `server.py`, `server/handler.py` |
 | `ssl` | 証明書検証バイパス、TLS ダウングレード、メモリリーク | `server.py`, `server/config.py`, `server/handler.py` |
-| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitch_api.py`, `server/voicevox.py`, `server/youtube_chat.py`, `tools/e2e_smoke.py` |
+| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitch_api.py`, `server/voicevox.py`, `server/youtube_chat.py`, `server/youtube_live_api.py`, `tools/e2e_smoke.py` |
 | `socket` | ネットワーク境界、バインド制御、タイムアウト | `server.py`, `server/handler.py`, `server/obs_ws.py`, `tools/e2e_smoke.py` |
 | `ipaddress` | プライベート IP / SSRF 判定ロジック | `server/handler.py`, `server/voicevox.py` |
 | `subprocess` | コマンドインジェクション、PATH 解決 | `server.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/sbom_audit.py` |

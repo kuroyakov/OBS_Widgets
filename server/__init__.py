@@ -7,6 +7,7 @@ OBS Widgets バックエンドサーバーパッケージ
 - subtitle_lang.py : 音声認識字幕ちゃん (jimakuChan) 翻訳言語ステート管理 (不在時は字幕言語エンドポイントのみ縮退)
 - voicevox.py     : ローカル VOICEVOX Engine 話者一覧取得・WAV音声合成
 - youtube_chat.py : YouTube Live チャット＆スパチャ直接取得マネージャー (InnerTube 方式)
+- youtube_live_api.py : YouTube Live 枠作成・既存ストリーム選択・Google OAuth 2.0 管理 (任意モジュール)
 - obs_ws.py       : 最小 OBS WebSocket (v5) クライアント (ブラウザソース再読み込み・PNGTuber 音声メーター監視用)
 - event_log.py    : サーバー常設イベントログ (logs/event-YYYYMMDD.jsonl、14日保持)
 - feed_log.py     : コメント・アラート履歴ログ (logs/feed-YYYYMMDD.jsonl、無期限、UC-09)
