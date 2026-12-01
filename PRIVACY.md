@@ -10,7 +10,7 @@
 ## 2. アクセス範囲と利用スコープ
 
 - 本機能が Google OAuth 2.0 で要求するスコープは、枠作成に必要な最小権限 **`https://www.googleapis.com/auth/youtube.force-ssl`** のみです。
-- アクセス対象は、認可された**所有者本人の YouTube チャンネルにおける配信枠（`liveBroadcasts`）の作成・紐づけ、既存ストリーム一覧の参照（`liveStreams.list?mine=true`）、ならびに自身のチャンネル確認（`channels.list?mine=true`）**に限定されます。
+- アクセス対象は、認可された**所有者本人の YouTube チャンネルにおける配信枠（`liveBroadcasts`）の作成・紐づけ、任意指定時の動画カテゴリ取得・更新（`videos.list?part=snippet`・`videos.update?part=snippet` による既存メタデータ保全と `categoryId` 設定）、既存ストリーム一覧の参照（`liveStreams.list?mine=true`）、ならびに自身のチャンネル確認（`channels.list?mine=true`）**に限定されます。
 - チャット投稿・モデレーションや他人のチャンネルデータの収集は行いません。
 
 ## 3. 取得情報の保存と第三者非共有
