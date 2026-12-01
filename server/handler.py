@@ -901,6 +901,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         return super().translate_path(path)
 
     def log_message(self, format, *args):
+        # OAuth コールバックの認可コード・state がログに残らないようクエリ部をマスクする
+        if args and isinstance(args[0], str) and "/api/youtube/callback?" in args[0]:
+            masked_line = re.sub(
+                r"(/api/youtube/callback)\?[^\s]+",
+                r"\1?<redacted>",
+                args[0],
+            )
+            args = (masked_line,) + args[1:]
         # 定期ポーリングやブラウザ自動リクエスト(favicon等)によるターミナルログ出力を抑制
         if len(args) >= 2 and isinstance(args[0], str):
             req_line = args[0]
@@ -1091,12 +1099,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
     def _send_youtube_live_api_error(self, exc):
         if _YouTubeLiveApiError is not None and isinstance(exc, _YouTubeLiveApiError):
+            status = exc.status_code if 400 <= exc.status_code <= 599 else 502
             self.send_json({
                 "error": exc.message,
                 "error_category": exc.category,
                 "error_label": exc.label,
                 "reason": exc.reason,
-            }, exc.status_code)
+            }, status)
             return
         self.send_json({
             "error": "YouTube Live API の呼び出しに失敗しました",

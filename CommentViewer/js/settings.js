@@ -679,7 +679,8 @@ function applyYouTubeLiveStatus(st) {
         : '🔑 Google 認可';
   }
 
-  const showStreamArea = active || Boolean(st.stream_prepared);
+  const isInactiveSetup = state === 'unconfigured' || state === 'unauthorized';
+  const showStreamArea = !isInactiveSetup && (active || Boolean(st.stream_prepared));
   if (ytLiveStreamBox) ytLiveStreamBox.style.display = showStreamArea ? 'flex' : 'none';
   if (lblYtStreamStatus) {
     lblYtStreamStatus.textContent = st.stream_prepared
@@ -690,9 +691,9 @@ function applyYouTubeLiveStatus(st) {
     btnYtPrepareStream.style.display = active && !st.stream_prepared ? 'inline-block' : 'none';
   }
   if (btnYtRevealCreds) {
-    btnYtRevealCreds.style.display = st.stream_prepared ? 'inline-block' : 'none';
+    btnYtRevealCreds.style.display = !isInactiveSetup && st.stream_prepared ? 'inline-block' : 'none';
   }
-  if (!st.stream_prepared) {
+  if (isInactiveSetup || !st.stream_prepared) {
     hideYtStreamCredentials();
   }
 
@@ -704,7 +705,7 @@ function applyYouTubeLiveStatus(st) {
     showYouTubeLiveError('auth_expired', '認証失効', `Google 認証の再認可が必要です (${st.reauth_reason})。`);
   }
 
-  renderLastBroadcast(st.last_broadcast);
+  renderLastBroadcast(isInactiveSetup ? null : st.last_broadcast);
 }
 
 async function loadYouTubeLiveStatus() {
@@ -712,8 +713,22 @@ async function loadYouTubeLiveStatus() {
   try {
     const res = await authFetch(`${API_BASE}/api/youtube/live/status`, { cache: 'no-store' });
     if (!res.ok) {
-      if (res.status === 404 && lblYtLiveApiStatus) {
-        lblYtLiveApiStatus.textContent = 'このサーバー構成では無効です';
+      if (res.status === 401 || res.status === 403) {
+        if (lblYtLiveApiStatus) {
+          lblYtLiveApiStatus.textContent = '🔒 API トークンが必要です（LAN からの参照・操作には認証設定が必要）';
+        }
+        if (ytLiveStreamBox) ytLiveStreamBox.style.display = 'none';
+        hideYtStreamCredentials();
+        if (formYtBroadcast) formYtBroadcast.style.display = 'none';
+        renderLastBroadcast(null);
+        return;
+      }
+      if (res.status === 404) {
+        if (lblYtLiveApiStatus) lblYtLiveApiStatus.textContent = 'このサーバー構成では無効です';
+        return;
+      }
+      if (lblYtLiveApiStatus) {
+        lblYtLiveApiStatus.textContent = `⚠️ 状態取得エラー (HTTP ${res.status})`;
       }
       return;
     }

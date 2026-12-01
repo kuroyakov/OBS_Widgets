@@ -286,12 +286,23 @@ def _backup_corrupt_state_file(state_file):
         return
     if not corrupt:
         return
-    backup = state_file + ".corrupt"
+    abs_state = os.path.abspath(state_file)
+    parent_dir = os.path.dirname(abs_state)
+    corrupt_prefix = os.path.basename(abs_state) + ".corrupt"
     try:
+        if parent_dir and os.path.isdir(parent_dir):
+            for entry in sorted(os.listdir(parent_dir)):
+                if entry == corrupt_prefix or entry.startswith(corrupt_prefix + "-"):
+                    candidate = os.path.join(parent_dir, entry)
+                    if os.path.isfile(candidate):
+                        try:
+                            with open(candidate, "rb") as f:
+                                if f.read() == corrupt:
+                                    return
+                        except OSError:
+                            pass
+        backup = state_file + ".corrupt"
         if os.path.exists(backup):
-            with open(backup, "rb") as f:
-                if f.read() == corrupt:
-                    return
             base_backup = state_file + ".corrupt-" + time.strftime("%Y%m%d%H%M%S")
             backup = base_backup
             suffix = 1
@@ -319,7 +330,7 @@ def _sanitize_loaded_state(loaded):
         if isinstance(val, str) and not _is_placeholder_value(val):
             state[str_key] = val.strip()
 
-    state["reauth_required"] = bool(loaded.get("reauth_required", False))
+    state["reauth_required"] = loaded.get("reauth_required") is True
 
     rs = loaded.get("reusable_stream")
     if isinstance(rs, dict) and isinstance(rs.get("stream_id"), str) and rs["stream_id"].strip():
@@ -447,7 +458,13 @@ def get_youtube_live_status(client_secret_file=None, state_file=None):
     secret_info = inspect_client_secret(client_secret_file)
     state = load_youtube_api_state(state_file)
     active, status_state = _compute_activation(secret_info, state)
-    stream_summary = _public_stream_summary(state.get("reusable_stream"))
+    visible_in_status = status_state in ("authorized", "reauth_required")
+    stream_summary = (
+        _public_stream_summary(state.get("reusable_stream"))
+        if visible_in_status
+        else None
+    )
+    last_broadcast = state.get("last_broadcast") if visible_in_status else None
     return {
         "state": status_state,
         "active": active,
@@ -465,7 +482,7 @@ def get_youtube_live_status(client_secret_file=None, state_file=None):
         "authorized_at": state.get("authorized_at", ""),
         "stream_prepared": stream_summary is not None,
         "reusable_stream": stream_summary,
-        "last_broadcast": state.get("last_broadcast"),
+        "last_broadcast": last_broadcast,
     }
 
 
@@ -572,7 +589,7 @@ def classify_google_api_error(status_code, payload, *, for_token_endpoint=False)
             reason=primary_reason or "badRequest",
         )
 
-    http_out = 502 if status_code >= 500 or status_code == 0 else status_code
+    http_out = status_code if 400 <= status_code < 500 else 502
     return YouTubeLiveApiError(
         f"YouTube API 呼び出しでエラーが発生しました (HTTP {status_code}: {api_message})",
         category="other",
@@ -818,7 +835,14 @@ def exchange_authorization_code(
 
     def _apply_auth(state):
         prev_channel_id = state.get("channel_id", "")
-        effective_refresh = new_refresh_token or state.get("refresh_token", "")
+        prev_reauth_required = state.get("reauth_required") is True
+        same_channel = bool(prev_channel_id) and prev_channel_id == channel_id
+        if new_refresh_token:
+            effective_refresh = new_refresh_token
+        elif same_channel and not prev_reauth_required:
+            effective_refresh = state.get("refresh_token", "")
+        else:
+            effective_refresh = ""
         if not effective_refresh:
             raise YouTubeLiveApiError(
                 "refresh_token を取得できませんでした。Google アカウント連携をやり直してください。",
@@ -1060,22 +1084,15 @@ def get_stream_credentials(*, client_secret_file=None, state_file=None):
     """書き込み認証済み管理UI向けに永続ストリームの RTMPS URL とストリームキーを返す。"""
     secret_info = inspect_client_secret(client_secret_file)
     state = load_youtube_api_state(state_file)
-    active, status_state = _compute_activation(secret_info, state)
-    if not secret_info.get("configured"):
+    _, status_state = _compute_activation(secret_info, state)
+    if status_state in ("unconfigured", "unauthorized"):
         raise YouTubeLiveApiError(
-            "YouTube Live API が未設定です。",
+            "YouTube Live API が未設定または未認可です。",
             category="other",
             status_code=400,
-            reason="unconfigured",
-        )
-    rs = state.get("reusable_stream")
-    if not active and not (isinstance(rs, dict) and rs.get("stream_id")):
-        raise YouTubeLiveApiError(
-            "YouTube Live API が未認可または再認可が必要です。",
-            category="auth_expired" if status_state == "reauth_required" else "other",
-            status_code=401 if status_state == "reauth_required" else 400,
             reason=status_state,
         )
+    rs = state.get("reusable_stream")
     if not isinstance(rs, dict) or not rs.get("stream_id"):
         raise YouTubeLiveApiError(
             "永続ストリームがまだ準備されていません。先に「永続ストリームを準備」を実行してください。",

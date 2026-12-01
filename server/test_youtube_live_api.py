@@ -13,6 +13,7 @@ YouTube Live 枠作成 API (server/youtube_live_api.py + server/handler.py) の�
 """
 
 import http.client
+import io
 import json
 import os
 import stat
@@ -219,7 +220,7 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(os.stat(self.state_path + ".corrupt").st_mode), 0o600)
 
-        # 別の破損内容なら時刻付き退避ファイルを追加作成
+        # 別の破損内容なら時刻付き退避ファイルを追加作成（同じ破損内容の再読み込みでは増殖しない）
         with open(self.state_path, "w", encoding="utf-8") as f:
             f.write('["array-root"]')
         st2 = yt_api.get_youtube_live_status(
@@ -227,10 +228,171 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             state_file=self.state_path,
         )
         self.assertEqual(st2["state"], "unauthorized")
-        corrupt_files = [
+        corrupt_files_before = sorted(
             n for n in os.listdir(self.tmpdir.name) if n.startswith("youtube_api_state.json.corrupt")
-        ]
-        self.assertGreaterEqual(len(corrupt_files), 2)
+        )
+        self.assertEqual(len(corrupt_files_before), 2)
+
+        st3 = yt_api.get_youtube_live_status(
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+        )
+        self.assertEqual(st3["state"], "unauthorized")
+        corrupt_files_after = sorted(
+            n for n in os.listdir(self.tmpdir.name) if n.startswith("youtube_api_state.json.corrupt")
+        )
+        self.assertEqual(corrupt_files_after, corrupt_files_before)
+
+    def test_reauth_required_strict_boolean_parsing(self):
+        self._write_secret(_make_web_client_secret())
+        self._write_state({
+            "refresh_token": "ref-1",
+            "channel_id": "UC123",
+            "reauth_required": "false",
+        })
+        loaded = yt_api.load_youtube_api_state(self.state_path)
+        self.assertIs(loaded["reauth_required"], False)
+        st = yt_api.get_youtube_live_status(
+            client_secret_file=self.secret_path, state_file=self.state_path
+        )
+        self.assertEqual(st["state"], "authorized")
+        self.assertTrue(st["active"])
+
+    def test_refresh_token_fallback_only_same_channel_non_reauth(self):
+        self._write_secret(_make_web_client_secret())
+        self._write_state({
+            "refresh_token": "old-ref-ch-a",
+            "channel_id": "UC_CH_A",
+            "channel_title": "Channel A",
+            "reauth_required": False,
+            "reusable_stream": {
+                "stream_id": "str-a",
+                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
+                "stream_key": "key-a",
+            },
+        })
+
+        def make_no_refresh_transport(ch_id, title):
+            def _fn(url, method="GET", headers=None, body_bytes=None, timeout=10):
+                if url == yt_api.GOOGLE_TOKEN_URL:
+                    return 200, json.dumps({"access_token": "acc-no-ref", "expires_in": 3600}).encode("utf-8")
+                return 200, json.dumps({
+                    "items": [{"id": ch_id, "snippet": {"title": title}}]
+                }).encode("utf-8")
+            return _RecordingTransport(_fn)
+
+        # 1. 別チャンネル (UC_CH_B) へ切替時に new_refresh_token が無ければ拒否し、旧状態を保全
+        with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_switch:
+            yt_api.exchange_authorization_code(
+                "code-switch",
+                client_secret_file=self.secret_path,
+                state_file=self.state_path,
+                configured_youtube_handle="",
+                transport=make_no_refresh_transport("UC_CH_B", "Channel B"),
+            )
+        self.assertEqual(cm_switch.exception.reason, "missing_refresh_token")
+        raw_after_switch = self._read_state_raw()
+        self.assertEqual(raw_after_switch["channel_id"], "UC_CH_A")
+        self.assertEqual(raw_after_switch["refresh_token"], "old-ref-ch-a")
+        self.assertEqual(raw_after_switch["reusable_stream"]["stream_id"], "str-a")
+
+        # 2. 同一チャンネルかつ reauth_required=False なら既存 refresh_token を再利用して成功
+        st_same = yt_api.exchange_authorization_code(
+            "code-same",
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+            configured_youtube_handle="",
+            transport=make_no_refresh_transport("UC_CH_A", "Channel A"),
+        )
+        self.assertEqual(st_same["state"], "authorized")
+        self.assertEqual(self._read_state_raw()["refresh_token"], "old-ref-ch-a")
+
+        # 3. reauth_required=True からの復帰で new_refresh_token が無ければ拒否し、reauth_required=True のまま保持
+        self._write_state({
+            "refresh_token": "revoked-ref",
+            "channel_id": "UC_CH_A",
+            "channel_title": "Channel A",
+            "reauth_required": True,
+            "reauth_reason": "invalid_grant",
+            "reusable_stream": {
+                "stream_id": "str-a",
+                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
+                "stream_key": "key-a",
+            },
+        })
+        with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_reauth:
+            yt_api.exchange_authorization_code(
+                "code-reauth",
+                client_secret_file=self.secret_path,
+                state_file=self.state_path,
+                configured_youtube_handle="",
+                transport=make_no_refresh_transport("UC_CH_A", "Channel A"),
+            )
+        self.assertEqual(cm_reauth.exception.reason, "missing_refresh_token")
+        raw_after_reauth = self._read_state_raw()
+        self.assertIs(raw_after_reauth["reauth_required"], True)
+        self.assertEqual(raw_after_reauth["refresh_token"], "revoked-ref")
+
+    def test_residual_state_hidden_under_unconfigured_and_unauthorized_and_disk_preserved(self):
+        residual_state = {
+            "refresh_token": "res-refresh",
+            "channel_id": "UC_RES",
+            "channel_title": "ResidualCh",
+            "reauth_required": False,
+            "reusable_stream": {
+                "stream_id": "res-stream-1",
+                "title": "Residual Stream",
+                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
+                "stream_key": "res-key-1",
+            },
+            "last_broadcast": {
+                "broadcast_id": "res-bc-1",
+                "title": "Residual Broadcast",
+                "privacy_status": "public",
+                "watch_url": "https://www.youtube.com/watch?v=res-bc-1",
+            },
+        }
+        # 1. unconfigured (クライアント JSON なし + 状態ファイル残存)
+        self._write_state(residual_state)
+        st_unconf = yt_api.get_youtube_live_status(
+            client_secret_file=self.secret_path, state_file=self.state_path
+        )
+        self.assertEqual(st_unconf["state"], "unconfigured")
+        self.assertFalse(st_unconf["active"])
+        self.assertFalse(st_unconf["stream_prepared"])
+        self.assertIsNone(st_unconf["reusable_stream"])
+        self.assertIsNone(st_unconf["last_broadcast"])
+        with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_u1:
+            yt_api.get_stream_credentials(
+                client_secret_file=self.secret_path, state_file=self.state_path
+            )
+        self.assertEqual(cm_u1.exception.reason, "unconfigured")
+        self.assertEqual(self._read_state_raw()["reusable_stream"]["stream_id"], "res-stream-1")
+
+        # 2. unauthorized (クライアント JSON あり + refresh_token なし + 残存ストリーム/枠あり)
+        self._write_secret(_make_web_client_secret())
+        residual_no_tok = dict(residual_state)
+        residual_no_tok["refresh_token"] = ""
+        self._write_state(residual_no_tok)
+        st_unauth = yt_api.get_youtube_live_status(
+            client_secret_file=self.secret_path, state_file=self.state_path
+        )
+        self.assertEqual(st_unauth["state"], "unauthorized")
+        self.assertFalse(st_unauth["active"])
+        self.assertFalse(st_unauth["stream_prepared"])
+        self.assertIsNone(st_unauth["reusable_stream"])
+        self.assertIsNone(st_unauth["last_broadcast"])
+        with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_u2:
+            yt_api.get_stream_credentials(
+                client_secret_file=self.secret_path, state_file=self.state_path
+            )
+        self.assertEqual(cm_u2.exception.reason, "unauthorized")
+        self.assertEqual(self._read_state_raw()["last_broadcast"]["broadcast_id"], "res-bc-1")
+
+    def test_upstream_http_200_missing_access_token_maps_to_502(self):
+        err = yt_api.classify_google_api_error(200, {"token_type": "Bearer"}, for_token_endpoint=True)
+        self.assertEqual(err.status_code, 502)
+        self.assertEqual(err.category, "other")
 
     def test_build_authorization_url_parameters(self):
         self._write_secret(_make_web_client_secret())
@@ -898,6 +1060,264 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
                 headers=same_origin_headers,
             )
             self.assertEqual(st_p404, 404)
+
+    def test_http_stream_broadcast_error_classification_callback_and_token_paths(self):
+        with open(self.secret_path, "w", encoding="utf-8") as f:
+            json.dump(_make_web_client_secret(), f)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "refresh_token": "valid-refresh-tok",
+                "channel_id": "UC_HTTP_1",
+                "channel_title": "HttpChannel",
+                "reauth_required": False,
+            }, f)
+
+        same_origin_headers = {
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+
+        # 1. POST /api/youtube/live/stream: 非文字列 title は 400 invalid_input
+        st_bad_stream, _, body_bad_stream = _raw_http_request(
+            self.port,
+            "POST",
+            "/api/youtube/live/stream",
+            body=json.dumps({"title": 12345}).encode("utf-8"),
+            headers=same_origin_headers,
+        )
+        self.assertEqual(st_bad_stream, 400)
+        err_stream_json = json.loads(body_bad_stream.decode("utf-8"))
+        self.assertEqual(err_stream_json["error_category"], "invalid_input")
+
+        # 2. POST /api/youtube/live/stream 正常系 (200、rtmps_url / stream_key 非露出)
+        def stream_and_bc_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "acc-http-1", "expires_in": 3600}).encode("utf-8")
+            if "liveStreams?" in url:
+                return 200, json.dumps({
+                    "id": "str-http-1",
+                    "snippet": {"title": "OBS_Widgets Reusable Stream"},
+                    "cdn": {
+                        "ingestionType": "rtmp",
+                        "resolution": "variable",
+                        "frameRate": "variable",
+                        "ingestionInfo": {
+                            "rtmpsIngestionAddress": "rtmps://a.rtmp.youtube.com/live2",
+                            "streamName": "secret-http-stream-key",
+                        },
+                    },
+                }).encode("utf-8")
+            if "liveBroadcasts?" in url:
+                return 200, json.dumps({
+                    "id": "bc-http-1",
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "unlisted"},
+                }).encode("utf-8")
+            if "liveBroadcasts/bind?" in url:
+                return 200, json.dumps({
+                    "id": "bc-http-1",
+                    "snippet": {"title": "HTTP 配信", "description": "HTTP テスト"},
+                    "status": {"lifeCycleStatus": "ready", "privacyStatus": "unlisted"},
+                }).encode("utf-8")
+            raise AssertionError(f"unexpected {url}")
+
+        with mock.patch.object(yt_api, "_default_transport", side_effect=stream_and_bc_transport):
+            st_s, _, body_s = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/stream",
+                body=b"{}",
+                headers=same_origin_headers,
+            )
+            self.assertEqual(st_s, 200)
+            s_text = body_s.decode("utf-8")
+            self.assertNotIn("secret-http-stream-key", s_text)
+            self.assertNotIn("rtmps_url", s_text)
+            s_json = json.loads(s_text)
+            self.assertEqual(s_json["reusable_stream"]["stream_id"], "str-http-1")
+
+            # 3. POST /api/youtube/live/broadcast 正常系 (privacyStatus キー使用)
+            st_b, _, body_b = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/broadcast",
+                body=json.dumps({
+                    "title": "HTTP 配信",
+                    "description": "HTTP テスト",
+                    "privacyStatus": "unlisted",
+                }).encode("utf-8"),
+                headers=same_origin_headers,
+            )
+            self.assertEqual(st_b, 200)
+            b_json = json.loads(body_b.decode("utf-8"))
+            self.assertEqual(b_json["broadcast"]["broadcast_id"], "bc-http-1")
+            self.assertEqual(b_json["broadcast"]["privacy_status"], "unlisted")
+            self.assertEqual(b_json["live_status"]["last_broadcast"]["broadcast_id"], "bc-http-1")
+
+        # 4. 非ローカル (_client_is_local=False) + 有効 X-Widget-Token で status / stream-credentials 許可
+        with mock.patch.object(
+            server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
+        ):
+            token_headers = {
+                "X-Widget-Token": "secret-widget-token",
+                "Origin": "https://sayonari.github.io",
+                "Content-Type": "application/json",
+            }
+            st_tok_status, _, _ = _raw_http_request(
+                self.port, "GET", "/api/youtube/live/status", headers=token_headers
+            )
+            self.assertEqual(st_tok_status, 200)
+            st_tok_creds, _, body_tok_creds = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/stream-credentials",
+                body=b"{}",
+                headers=token_headers,
+            )
+            self.assertEqual(st_tok_creds, 200)
+            self.assertEqual(
+                json.loads(body_tok_creds.decode("utf-8"))["stream_key"],
+                "secret-http-stream-key",
+            )
+
+        # 5. _send_youtube_live_api_error() 経由の分類済みエラー JSON 確認
+        err_cases = (
+            (
+                429,
+                {"error": {"errors": [{"reason": "quotaExceeded"}], "message": "quota"}},
+                429,
+                "quota_exceeded",
+                "クォータ超過",
+            ),
+            (
+                400,
+                {"error": {"errors": [{"reason": "invalidTitle"}], "message": "bad"}},
+                400,
+                "invalid_input",
+                "入力不正",
+            ),
+            (
+                500,
+                {"error": {"message": "server err"}},
+                502,
+                "other",
+                "その他",
+            ),
+        )
+        for up_code, up_payload, exp_http, exp_cat, exp_label in err_cases:
+            with mock.patch.object(
+                yt_api,
+                "_default_transport",
+                side_effect=lambda *a, c=up_code, p=up_payload, **kw: (c, json.dumps(p).encode("utf-8")),
+            ):
+                st_err, _, body_err = _raw_http_request(
+                    self.port,
+                    "POST",
+                    "/api/youtube/live/broadcast",
+                    body=json.dumps({"title": "エラー確認"}).encode("utf-8"),
+                    headers=same_origin_headers,
+                )
+            self.assertEqual(st_err, exp_http)
+            err_json = json.loads(body_err.decode("utf-8"))
+            self.assertEqual(err_json["error_category"], exp_cat)
+            self.assertEqual(err_json["error_label"], exp_label)
+            self.assertIn("reason", err_json)
+
+        # 5b. トークン失効 (invalid_grant) -> 401 auth_expired、かつ上流 200 access_token 欠落 -> 502
+        yt_api._clear_token_cache()
+        with mock.patch.object(
+            yt_api,
+            "_default_transport",
+            side_effect=lambda *a, **kw: (200, json.dumps({"token_type": "Bearer"}).encode("utf-8")),
+        ):
+            st_200_bad, _, body_200_bad = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/broadcast",
+                body=json.dumps({"title": "異常200確認"}).encode("utf-8"),
+                headers=same_origin_headers,
+            )
+        self.assertEqual(st_200_bad, 502)
+        self.assertEqual(json.loads(body_200_bad.decode("utf-8"))["error_category"], "other")
+
+        yt_api._clear_token_cache()
+        with mock.patch.object(
+            yt_api,
+            "_default_transport",
+            side_effect=lambda *a, **kw: (400, json.dumps({"error": "invalid_grant"}).encode("utf-8")),
+        ):
+            st_auth_err, _, body_auth_err = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/broadcast",
+                body=json.dumps({"title": "失効確認"}).encode("utf-8"),
+                headers=same_origin_headers,
+            )
+        self.assertEqual(st_auth_err, 401)
+        self.assertEqual(json.loads(body_auth_err.decode("utf-8"))["error_category"], "auth_expired")
+
+        # 6. callback: 非ローカル 403、チャンネル不一致 403、交換例外 502 + ログの code/state マスク
+        with open(self.twitch_cfg_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "api_token": "secret-widget-token",
+                "youtube_handle": "UC_EXPECTED_CHANNEL_00",
+            }, f)
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+
+        with mock.patch.object(
+            server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
+        ):
+            st_cb_nonlocal, _, _ = _raw_http_request(
+                self.port, "GET", "/api/youtube/callback?code=c&state=s"
+            )
+            self.assertEqual(st_cb_nonlocal, 403)
+
+        st_auth, hdrs_auth, _ = _raw_http_request(self.port, "GET", "/api/youtube/auth")
+        self.assertEqual(st_auth, 302)
+        cb_state_1 = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs_auth["location"]).query)["state"][0]
+
+        def mismatch_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({
+                    "access_token": "acc-mm",
+                    "expires_in": 3600,
+                    "refresh_token": "ref-mm",
+                }).encode("utf-8")
+            return 200, json.dumps({
+                "items": [{"id": "UC_OTHER_CHANNEL_999", "snippet": {"title": "WrongCh"}}]
+            }).encode("utf-8")
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(yt_api, "_default_transport", side_effect=mismatch_transport),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            st_mm, _, body_mm = _raw_http_request(
+                self.port,
+                "GET",
+                f"/api/youtube/callback?code=SENSITIVE_AUTH_CODE_XYZ&state={cb_state_1}",
+            )
+        self.assertEqual(st_mm, 403)
+        self.assertIn("一致しません", body_mm.decode("utf-8"))
+        log_output = stderr_buf.getvalue()
+        self.assertIn("/api/youtube/callback?<redacted>", log_output)
+        self.assertNotIn("SENSITIVE_AUTH_CODE_XYZ", log_output)
+        self.assertNotIn(cb_state_1, log_output)
+
+        # トークン交換失敗時の HTML エラー応答と既存状態保持
+        st_auth2, hdrs_auth2, _ = _raw_http_request(self.port, "GET", "/api/youtube/auth")
+        self.assertEqual(st_auth2, 302)
+        cb_state_2 = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs_auth2["location"]).query)["state"][0]
+        with mock.patch.object(
+            yt_api, "_default_transport", side_effect=RuntimeError("boom")
+        ):
+            st_ex, _, body_ex = _raw_http_request(
+                self.port, "GET", f"/api/youtube/callback?code=c-fail&state={cb_state_2}"
+            )
+        self.assertEqual(st_ex, 502)
+        self.assertIn("認可を完了できませんでした", body_ex.decode("utf-8"))
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["channel_id"], "UC_HTTP_1")
 
 
 if __name__ == "__main__":
