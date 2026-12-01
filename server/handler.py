@@ -158,11 +158,11 @@ try:
         YouTubeLiveApiError as _YouTubeLiveApiError,
         build_authorization_url as _yt_build_authorization_url,
         create_and_bind_broadcast as _yt_create_and_bind_broadcast,
-        ensure_reusable_stream as _yt_ensure_reusable_stream,
         exchange_authorization_code as _yt_exchange_authorization_code,
-        get_stream_credentials as _yt_get_stream_credentials,
         get_youtube_live_status as _get_youtube_live_status,
         inspect_client_secret as _yt_inspect_client_secret,
+        list_channel_streams as _yt_list_channel_streams,
+        select_stream as _yt_select_stream,
     )
     _YOUTUBE_LIVE_API_ENABLED = True
 except ImportError as e:
@@ -176,11 +176,11 @@ except ImportError as e:
     _YouTubeLiveApiError = None
     _yt_build_authorization_url = None
     _yt_create_and_bind_broadcast = None
-    _yt_ensure_reusable_stream = None
     _yt_exchange_authorization_code = None
-    _yt_get_stream_credentials = None
     _get_youtube_live_status = None
     _yt_inspect_client_secret = None
+    _yt_list_channel_streams = None
+    _yt_select_stream = None
     _YOUTUBE_LIVE_API_ENABLED = False
 from .event_log import log_event
 from .feed_log import is_off_stream_comments_enabled as feed_log_off_stream_comments_enabled
@@ -1946,7 +1946,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             """)
             return
 
-        # 6-C. YouTube 枠作成 API ステータス取得（秘密情報は含めない、Origin + _can_write 保護）
+        # 6-C. YouTube 枠作成 API ステータス取得・既存ストリーム一覧取得（秘密情報は含めない、Origin + _can_write 保護）
         if parsed.path == "/api/youtube/live/status":
             if not _YOUTUBE_LIVE_API_ENABLED or _get_youtube_live_status is None:
                 self.send_json({"error": "Not Found"}, 404)
@@ -1954,6 +1954,23 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             if not self._require_youtube_live_access():
                 return
             self.send_json(_get_youtube_live_status())
+            return
+
+        if parsed.path == "/api/youtube/live/streams":
+            if not _YOUTUBE_LIVE_API_ENABLED or _yt_list_channel_streams is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._require_youtube_live_access():
+                return
+            try:
+                streams = _yt_list_channel_streams()
+                self.send_json({
+                    "status": "ok",
+                    "streams": streams,
+                    "live_status": _get_youtube_live_status(),
+                })
+            except Exception as exc:
+                self._send_youtube_live_api_error(exc)
             return
 
         # 7. ミニドック用：周辺アプリ（VOICEVOX・veadotube mini・字幕ちゃん・YouTube）稼働ステータス一括取得
@@ -2338,7 +2355,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/youtube/reconnect",
             "/api/youtube/test",
             "/api/youtube/live/stream",
-            "/api/youtube/live/stream-credentials",
             "/api/youtube/live/broadcast",
             "/api/subtitle/lang",
             "/api/avatar-layouts",
@@ -2384,7 +2400,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/youtube/reconnect",
             "/api/youtube/test",
             "/api/youtube/live/stream",
-            "/api/youtube/live/stream-credentials",
             "/api/youtube/live/broadcast",
             "/api/launcher/action",
             "/api/voicevox/tts",
@@ -2937,39 +2952,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json({"status": "ok", "kind": kind, **res_info})
             return
 
-        # 6-B2. YouTube Live 枠作成 API (永続ストリーム準備・資格情報取得・枠作成＆紐づけ)
+        # 6-B2. YouTube Live 枠作成 API (既存ストリーム選択・枠作成＆紐づけ)
         if parsed.path == "/api/youtube/live/stream":
-            if not _YOUTUBE_LIVE_API_ENABLED or _yt_ensure_reusable_stream is None:
+            if not _YOUTUBE_LIVE_API_ENABLED or _yt_select_stream is None:
                 self.send_json({"error": "Not Found"}, 404)
                 return
             try:
-                stream_title = req_data.get("title")
-                if stream_title is not None and not isinstance(stream_title, str):
-                    self.send_json({
-                        "error": "title は文字列で指定してください",
-                        "error_category": "invalid_input",
-                        "error_label": "入力不正",
-                    }, 400)
-                    return
-                stream_info = _yt_ensure_reusable_stream(
-                    stream_title=stream_title or "OBS_Widgets Reusable Stream"
+                selected = _yt_select_stream(
+                    req_data.get("stream_id"),
+                    req_data.get("title", ""),
                 )
                 self.send_json({
                     "status": "ok",
-                    "reusable_stream": stream_info,
+                    "selected_stream": selected,
                     "live_status": _get_youtube_live_status(),
                 })
-            except Exception as exc:
-                self._send_youtube_live_api_error(exc)
-            return
-
-        if parsed.path == "/api/youtube/live/stream-credentials":
-            if not _YOUTUBE_LIVE_API_ENABLED or _yt_get_stream_credentials is None:
-                self.send_json({"error": "Not Found"}, 404)
-                return
-            try:
-                creds = _yt_get_stream_credentials()
-                self.send_json({"status": "ok", **creds})
             except Exception as exc:
                 self._send_youtube_live_api_error(exc)
             return

@@ -6,10 +6,10 @@ YouTube Live 枠作成 API (server/youtube_live_api.py + server/handler.py) の�
 - 単一有効化スイッチ (未設定・未認可・要再認可時は外部 API 未呼出)
 - OAuth 2.0 認可 URL・固定リダイレクト URI・独立 state・チャンネル一致チェック (T9 準拠)
 - メモリキャッシュと 60 秒マージンリフレッシュ・401 時 1 回リトライ・恒久失効時の状態保全
-- 永続ストリーム (liveStreams.insert) の初回のみ作成＆再利用
-- 枠作成 (liveBroadcasts.insert -> liveBroadcasts.bind) と T3 入力境界検証
+- 既存ストリーム一覧取得 (liveStreams.list) とストリーム選択永続化・旧状態 (reusable_stream) からの安全移行
+- 枠作成 (liveBroadcasts.insert -> liveBroadcasts.bind) と T3 入力境界検証（未選択拒否・liveStreams.insert/削除系 API 非呼出）
 - T6 エラー分類 (auth_expired / quota_exceeded / invalid_input / other)
-- 本番デフォルト定数経路 (T7) および HTTP 境界 (_can_write + Origin 保護 + 秘密情報非露出)
+- 本番デフォルト定数経路 (T7) および HTTP 境界 (_can_write + Origin 保護 + 秘密情報非露出 + stream-credentials 404)
 """
 
 import http.client
@@ -154,9 +154,18 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         self.assertFalse(st["active"])
         self.assertFalse(st["client_secret_configured"])
 
+        self.assertFalse(hasattr(yt_api, "ensure_reusable_stream"))
+        self.assertFalse(hasattr(yt_api, "get_stream_credentials"))
+
         for fn in (
-            lambda: yt_api.ensure_reusable_stream(
+            lambda: yt_api.list_channel_streams(
                 client_secret_file=self.secret_path, state_file=self.state_path, transport=transport
+            ),
+            lambda: yt_api.select_stream(
+                "str-1",
+                "Main Stream",
+                client_secret_file=self.secret_path,
+                state_file=self.state_path,
             ),
             lambda: yt_api.create_and_bind_broadcast(
                 "配信タイトル",
@@ -166,9 +175,6 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             ),
             lambda: yt_api.refresh_access_token(
                 client_secret_file=self.secret_path, state_file=self.state_path, transport=transport
-            ),
-            lambda: yt_api.get_stream_credentials(
-                client_secret_file=self.secret_path, state_file=self.state_path
             ),
         ):
             with self.assertRaises(yt_api.YouTubeLiveApiError):
@@ -265,10 +271,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             "channel_id": "UC_CH_A",
             "channel_title": "Channel A",
             "reauth_required": False,
-            "reusable_stream": {
+            "selected_stream": {
                 "stream_id": "str-a",
-                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
-                "stream_key": "key-a",
+                "title": "Stream A",
             },
         })
 
@@ -294,7 +299,7 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         raw_after_switch = self._read_state_raw()
         self.assertEqual(raw_after_switch["channel_id"], "UC_CH_A")
         self.assertEqual(raw_after_switch["refresh_token"], "old-ref-ch-a")
-        self.assertEqual(raw_after_switch["reusable_stream"]["stream_id"], "str-a")
+        self.assertEqual(raw_after_switch["selected_stream"]["stream_id"], "str-a")
 
         # 2. 同一チャンネルかつ reauth_required=False なら既存 refresh_token を再利用して成功
         st_same = yt_api.exchange_authorization_code(
@@ -314,10 +319,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             "channel_title": "Channel A",
             "reauth_required": True,
             "reauth_reason": "invalid_grant",
-            "reusable_stream": {
+            "selected_stream": {
                 "stream_id": "str-a",
-                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
-                "stream_key": "key-a",
+                "title": "Stream A",
             },
         })
         with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_reauth:
@@ -339,11 +343,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             "channel_id": "UC_RES",
             "channel_title": "ResidualCh",
             "reauth_required": False,
-            "reusable_stream": {
+            "selected_stream": {
                 "stream_id": "res-stream-1",
                 "title": "Residual Stream",
-                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
-                "stream_key": "res-key-1",
             },
             "last_broadcast": {
                 "broadcast_id": "res-bc-1",
@@ -359,15 +361,18 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         )
         self.assertEqual(st_unconf["state"], "unconfigured")
         self.assertFalse(st_unconf["active"])
-        self.assertFalse(st_unconf["stream_prepared"])
-        self.assertIsNone(st_unconf["reusable_stream"])
+        self.assertFalse(st_unconf["stream_selected"])
+        self.assertIsNone(st_unconf["selected_stream"])
         self.assertIsNone(st_unconf["last_broadcast"])
         with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_u1:
-            yt_api.get_stream_credentials(
-                client_secret_file=self.secret_path, state_file=self.state_path
+            yt_api.select_stream(
+                "new-stream",
+                "New Stream",
+                client_secret_file=self.secret_path,
+                state_file=self.state_path,
             )
         self.assertEqual(cm_u1.exception.reason, "unconfigured")
-        self.assertEqual(self._read_state_raw()["reusable_stream"]["stream_id"], "res-stream-1")
+        self.assertEqual(self._read_state_raw()["selected_stream"]["stream_id"], "res-stream-1")
 
         # 2. unauthorized (クライアント JSON あり + refresh_token なし + 残存ストリーム/枠あり)
         self._write_secret(_make_web_client_secret())
@@ -379,11 +384,11 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         )
         self.assertEqual(st_unauth["state"], "unauthorized")
         self.assertFalse(st_unauth["active"])
-        self.assertFalse(st_unauth["stream_prepared"])
-        self.assertIsNone(st_unauth["reusable_stream"])
+        self.assertFalse(st_unauth["stream_selected"])
+        self.assertIsNone(st_unauth["selected_stream"])
         self.assertIsNone(st_unauth["last_broadcast"])
         with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_u2:
-            yt_api.get_stream_credentials(
+            yt_api.list_channel_streams(
                 client_secret_file=self.secret_path, state_file=self.state_path
             )
         self.assertEqual(cm_u2.exception.reason, "unauthorized")
@@ -455,11 +460,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             "channel_id": "UC_EXISTING_000000000000",
             "channel_title": "ExistingChannel",
             "reauth_required": False,
-            "reusable_stream": {
+            "selected_stream": {
                 "stream_id": "stream-keep-1",
                 "title": "keep",
-                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
-                "stream_key": "keep-key",
             },
         }
         self._write_state(existing_state)
@@ -494,7 +497,7 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             )
         self.assertEqual(cm.exception.status_code, 403)
         self.assertEqual(self._read_state_raw()["refresh_token"], "existing-refresh")
-        self.assertEqual(self._read_state_raw()["reusable_stream"]["stream_id"], "stream-keep-1")
+        self.assertEqual(self._read_state_raw()["selected_stream"]["stream_id"], "stream-keep-1")
 
         # 2. ハンドル不一致 -> 403 拒否 & 既存状態保持
         with self.assertRaises(yt_api.YouTubeLiveApiError) as cm2:
@@ -508,7 +511,7 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         self.assertEqual(cm2.exception.status_code, 403)
         self.assertEqual(self._read_state_raw()["channel_id"], "UC_EXISTING_000000000000")
 
-        # 3. 同一チャンネル (UC_EXISTING_000000000000) の @handle 大文字小文字違い一致 -> reusable_stream 保持
+        # 3. 同一チャンネル (UC_EXISTING_000000000000) の @handle 大文字小文字違い一致 -> selected_stream 保持
         yt_api.exchange_authorization_code(
             "code-3",
             client_secret_file=self.secret_path,
@@ -517,9 +520,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             transport=make_ch_transport("UC_EXISTING_000000000000", "@myhandle"),
         )
         saved_same = self._read_state_raw()
-        self.assertEqual(saved_same["reusable_stream"]["stream_id"], "stream-keep-1")
+        self.assertEqual(saved_same["selected_stream"]["stream_id"], "stream-keep-1")
 
-        # 4. customUrl 欠落時はフェイルオープンで許可、かつ別チャンネル切替時は旧 reusable_stream クリア
+        # 4. customUrl 欠落時はフェイルオープンで許可、かつ別チャンネル切替時は旧 selected_stream クリア
         yt_api.exchange_authorization_code(
             "code-4",
             client_secret_file=self.secret_path,
@@ -529,7 +532,7 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         )
         saved_diff = self._read_state_raw()
         self.assertEqual(saved_diff["channel_id"], "UC_NEW_222222222222222")
-        self.assertIsNone(saved_diff["reusable_stream"])
+        self.assertIsNone(saved_diff["selected_stream"])
 
         # 5. Google アカウントに YouTube チャンネルが無い場合 (items 空) は拒否・状態不変
         def empty_items_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
@@ -554,11 +557,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             "channel_id": "UC111",
             "channel_title": "Ch1",
             "reauth_required": False,
-            "reusable_stream": {
+            "selected_stream": {
                 "stream_id": "str-1",
-                "title": "OBS_Widgets Reusable Stream",
-                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
-                "stream_key": "sec-key-1",
+                "title": "Main OBS Stream",
             },
             "last_broadcast": {
                 "broadcast_id": "bc-old",
@@ -618,7 +619,7 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         self.assertEqual(bc["broadcast_id"], "bc-1")
         self.assertEqual(token_counter[0], 2)
 
-        # 4. invalid_grant で恒久失敗した時は reauth_required=True かつ永続ストリーム＆直近枠を保持
+        # 4. invalid_grant で恒久失敗した時は reauth_required=True かつ選択済みストリーム＆直近枠を保持
         def revoked_transport(url, method, headers, body_bytes, call_idx):
             return 400, json.dumps({"error": "invalid_grant", "error_description": "Token expired"}).encode("utf-8")
 
@@ -634,41 +635,273 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         st = yt_api.get_youtube_live_status(client_secret_file=self.secret_path, state_file=self.state_path)
         self.assertEqual(st["state"], "reauth_required")
         self.assertFalse(st["active"])
-        self.assertTrue(st["stream_prepared"])
+        self.assertTrue(st["stream_selected"])
+        self.assertEqual(st["selected_stream"]["stream_id"], "str-1")
         self.assertEqual(st["last_broadcast"]["broadcast_id"], "bc-1")
 
-    def test_reusable_stream_created_once_and_broadcast_payload(self):
+    def test_list_channel_streams_pagination_and_secret_stripping(self):
         self._write_secret(_make_web_client_secret())
         self._write_state({
             "refresh_token": "ref-1",
             "channel_id": "UC111",
             "reauth_required": False,
         })
-        now_box = [1_700_000_000.0]
+
+        seen_urls = []
 
         def handler_fn(url, method, headers, body_bytes, call_idx):
             if url == yt_api.GOOGLE_TOKEN_URL:
                 return 200, json.dumps({"access_token": "acc-ok", "expires_in": 3600}).encode("utf-8")
-            if "liveStreams?" in url:
-                body = json.loads(body_bytes.decode("utf-8"))
-                self.assertEqual(body["cdn"]["ingestionType"], "rtmp")
-                self.assertEqual(body["cdn"]["resolution"], "variable")
-                self.assertEqual(body["cdn"]["frameRate"], "variable")
-                self.assertTrue(body["contentDetails"]["isReusable"])
+            seen_urls.append((method, url))
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            self.assertEqual(method, "GET")
+            self.assertEqual(qs.get("mine"), ["true"])
+            self.assertEqual(qs.get("part"), ["snippet,cdn,status"])
+            self.assertEqual(qs.get("maxResults"), ["50"])
+            if "pageToken" not in qs:
                 return 200, json.dumps({
-                    "id": "stream-created-1",
-                    "snippet": {"title": body["snippet"]["title"]},
+                    "nextPageToken": "page-2",
+                    "items": [{
+                        "id": "str-primary-1",
+                        "snippet": {
+                            "title": "Primary Stream",
+                            "publishedAt": "2026-01-01T00:00:00Z",
+                        },
+                        "cdn": {
+                            "ingestionInfo": {
+                                "streamName": "SECRET-KEY-DO-NOT-EXPOSE-1",
+                                "ingestionAddress": "rtmp://secret-ingest-1/live2",
+                                "rtmpsIngestionAddress": "rtmps://secret-rtmps-1/live2",
+                                "backupIngestionAddress": "rtmp://secret-backup-1/live2",
+                            },
+                        },
+                        "status": {
+                            "streamStatus": "ready",
+                            "healthStatus": {"status": "good"},
+                        },
+                    }],
+                }).encode("utf-8")
+            self.assertEqual(qs.get("pageToken"), ["page-2"])
+            return 200, json.dumps({
+                "items": [{
+                    "id": "str-secondary-2",
+                    "snippet": {
+                        "title": "Secondary Stream",
+                        "publishedAt": "2026-02-01T00:00:00Z",
+                    },
                     "cdn": {
-                        "ingestionType": "rtmp",
-                        "resolution": "variable",
-                        "frameRate": "variable",
                         "ingestionInfo": {
-                            "rtmpsIngestionAddress": "rtmps://a.rtmp.youtube.com/live2",
-                            "streamName": "secret-stream-key-xyz",
+                            "streamName": "SECRET-KEY-DO-NOT-EXPOSE-2",
+                            "rtmpsIngestionAddress": "rtmps://secret-rtmps-2/live2",
                         },
                     },
-                }).encode("utf-8")
+                    "status": {
+                        "streamStatus": "active",
+                        "healthStatus": {"status": "ok"},
+                    },
+                }],
+            }).encode("utf-8")
+
+        transport = _RecordingTransport(handler_fn)
+        with mock.patch.object(yt_api, "log_event") as mock_log:
+            streams = yt_api.list_channel_streams(
+                client_secret_file=self.secret_path,
+                state_file=self.state_path,
+                transport=transport,
+            )
+
+        self.assertEqual(len(seen_urls), 2)
+        self.assertEqual(len(streams), 2)
+        self.assertEqual(streams[0], {
+            "stream_id": "str-primary-1",
+            "title": "Primary Stream",
+            "published_at": "2026-01-01T00:00:00Z",
+            "stream_status": "ready",
+            "health_status": "good",
+        })
+        self.assertEqual(streams[1], {
+            "stream_id": "str-secondary-2",
+            "title": "Secondary Stream",
+            "published_at": "2026-02-01T00:00:00Z",
+            "stream_status": "active",
+            "health_status": "ok",
+        })
+        serialized = json.dumps(streams)
+        for secret_text in (
+            "SECRET-KEY-DO-NOT-EXPOSE-1",
+            "SECRET-KEY-DO-NOT-EXPOSE-2",
+            "secret-ingest-1",
+            "secret-rtmps-1",
+            "secret-rtmps-2",
+            "secret-backup-1",
+            "streamName",
+            "ingestionAddress",
+            "rtmpsIngestionAddress",
+            "backupIngestionAddress",
+        ):
+            self.assertNotIn(secret_text, serialized)
+            self.assertNotIn(secret_text, repr(mock_log.call_args_list))
+
+        # reauth_required=True 時は 401 auth_expired、API 未呼出
+        self._write_state({
+            "refresh_token": "ref-1",
+            "channel_id": "UC111",
+            "reauth_required": True,
+            "reauth_reason": "invalid_grant",
+        })
+        transport_reauth = _RecordingTransport(lambda *a: (200, b"{}"))
+        with self.assertRaises(yt_api.YouTubeLiveApiError) as cm_reauth:
+            yt_api.list_channel_streams(
+                client_secret_file=self.secret_path,
+                state_file=self.state_path,
+                transport=transport_reauth,
+            )
+        self.assertEqual(cm_reauth.exception.category, "auth_expired")
+        self.assertEqual(cm_reauth.exception.status_code, 401)
+        self.assertEqual(transport_reauth.calls, [])
+
+    def test_select_stream_validation_and_0600_persistence(self):
+        self._write_secret(_make_web_client_secret())
+        self._write_state({
+            "refresh_token": "ref-1",
+            "channel_id": "UC111",
+            "reauth_required": False,
+        })
+
+        for bad_id, bad_title in (
+            ("", "Title"),
+            ("   ", "Title"),
+            (123, "Title"),
+            ("a" * 257, "Title"),
+            ("bad<id>", "Title"),
+            ("bad>id", "Title"),
+            ("bad\nid", "Title"),
+            ("bad\x00id", "Title"),
+            ("valid-id", 123),
+            ("valid-id", "t" * 201),
+        ):
+            with self.assertRaises(yt_api.YouTubeLiveApiError) as cm:
+                yt_api.select_stream(
+                    bad_id,
+                    bad_title,
+                    client_secret_file=self.secret_path,
+                    state_file=self.state_path,
+                )
+            self.assertEqual(cm.exception.category, "invalid_input")
+            self.assertEqual(cm.exception.status_code, 400)
+            self.assertNotIn("selected_stream", self._read_state_raw())
+
+        selected = yt_api.select_stream(
+            "  str-existing-1  ",
+            "  My Primary Stream  ",
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+        )
+        self.assertEqual(selected, {"stream_id": "str-existing-1", "title": "My Primary Stream"})
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(self.state_path).st_mode), 0o600)
+
+        raw = self._read_state_raw()
+        self.assertEqual(raw["selected_stream"], {"stream_id": "str-existing-1", "title": "My Primary Stream"})
+        st = yt_api.get_youtube_live_status(
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+        )
+        self.assertTrue(st["stream_selected"])
+        self.assertEqual(st["selected_stream"], {"stream_id": "str-existing-1", "title": "My Primary Stream"})
+
+    def test_legacy_reusable_stream_state_migration_preserves_auth_and_requires_selection(self):
+        self._write_secret(_make_web_client_secret())
+        self._write_state({
+            "refresh_token": "legacy-refresh-tok",
+            "channel_id": "UC_LEGACY_1",
+            "channel_title": "LegacyChannel",
+            "channel_custom_url": "@legacy",
+            "reauth_required": False,
+            "authorized_at": "2026-01-01T00:00:00Z",
+            "reusable_stream": {
+                "stream_id": "legacy-reusable-1",
+                "title": "OBS_Widgets Reusable Stream",
+                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
+                "stream_key": "legacy-secret-key",
+            },
+            "last_broadcast": {
+                "broadcast_id": "legacy-bc-1",
+                "title": "Legacy Broadcast",
+                "privacy_status": "public",
+                "watch_url": "https://www.youtube.com/watch?v=legacy-bc-1",
+            },
+        })
+
+        st = yt_api.get_youtube_live_status(
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+        )
+        self.assertEqual(st["state"], "authorized")
+        self.assertTrue(st["active"])
+        self.assertEqual(st["channel_id"], "UC_LEGACY_1")
+        self.assertEqual(st["channel_title"], "LegacyChannel")
+        self.assertFalse(st["stream_selected"])
+        self.assertIsNone(st["selected_stream"])
+        self.assertEqual(st["last_broadcast"]["broadcast_id"], "legacy-bc-1")
+        # 破損退避やファイル削除を起こさず、既存の認可情報を保持する
+        self.assertTrue(os.path.isfile(self.state_path))
+        corrupt_files = [
+            n for n in os.listdir(self.tmpdir.name) if n.startswith("youtube_api_state.json.corrupt")
+        ]
+        self.assertEqual(corrupt_files, [])
+
+        # ストリーム未選択のまま枠作成しようとすると 0 API 呼び出しで invalid_input/stream_not_selected 拒否
+        transport = _RecordingTransport(lambda *a: (200, b"{}"))
+        with self.assertRaises(yt_api.YouTubeLiveApiError) as cm:
+            yt_api.create_and_bind_broadcast(
+                "移行後配信",
+                client_secret_file=self.secret_path,
+                state_file=self.state_path,
+                transport=transport,
+            )
+        self.assertEqual(cm.exception.category, "invalid_input")
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.reason, "stream_not_selected")
+        self.assertEqual(transport.calls, [])
+
+        # 新たに既存ストリームを選択すると auth と last_broadcast を保ったまま旧 reusable_stream キーを除去
+        yt_api.select_stream(
+            "str-existing-new",
+            "Existing Aitum Stream",
+            client_secret_file=self.secret_path,
+            state_file=self.state_path,
+        )
+        raw_migrated = self._read_state_raw()
+        self.assertNotIn("reusable_stream", raw_migrated)
+        self.assertEqual(raw_migrated["refresh_token"], "legacy-refresh-tok")
+        self.assertEqual(raw_migrated["last_broadcast"]["broadcast_id"], "legacy-bc-1")
+        self.assertEqual(raw_migrated["selected_stream"], {
+            "stream_id": "str-existing-new",
+            "title": "Existing Aitum Stream",
+        })
+
+    def test_create_and_bind_broadcast_binds_selected_stream_without_stream_insert_or_delete(self):
+        self._write_secret(_make_web_client_secret())
+        self._write_state({
+            "refresh_token": "ref-1",
+            "channel_id": "UC111",
+            "reauth_required": False,
+            "selected_stream": {
+                "stream_id": "stream-selected-1",
+                "title": "OBS Primary",
+            },
+        })
+        now_box = [1_700_000_000.0]
+
+        def handler_fn(url, method, headers, body_bytes, call_idx):
+            self.assertNotEqual(method, "DELETE")
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "acc-ok", "expires_in": 3600}).encode("utf-8")
+            if "liveStreams" in url:
+                raise AssertionError(f"liveStreams must not be called during broadcast creation: {method} {url}")
             if "liveBroadcasts?" in url:
+                self.assertEqual(method, "POST")
                 body = json.loads(body_bytes.decode("utf-8"))
                 self.assertEqual(body["snippet"]["title"], "今日の配信")
                 self.assertEqual(body["snippet"]["description"], "説明文")
@@ -682,9 +915,10 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
                     "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"},
                 }).encode("utf-8")
             if "liveBroadcasts/bind?" in url:
+                self.assertEqual(method, "POST")
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
                 self.assertEqual(qs["id"], ["bc-created-1"])
-                self.assertEqual(qs["streamId"], ["stream-created-1"])
+                self.assertEqual(qs["streamId"], ["stream-selected-1"])
                 self.assertEqual(qs["part"], ["id,snippet,contentDetails,status"])
                 return 200, json.dumps({
                     "id": "bc-created-1",
@@ -694,35 +928,6 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             raise AssertionError(f"unexpected {url}")
 
         transport = _RecordingTransport(handler_fn)
-        s1 = yt_api.ensure_reusable_stream(
-            client_secret_file=self.secret_path,
-            state_file=self.state_path,
-            transport=transport,
-            time_fn=lambda: now_box[0],
-        )
-        self.assertEqual(s1["stream_id"], "stream-created-1")
-        self.assertNotIn("rtmps_url", s1)
-        self.assertNotIn("stream_key", s1)
-        calls_after_first = len(transport.calls)
-
-        # 2回目は既存流用で API を呼ばない
-        s2 = yt_api.ensure_reusable_stream(
-            client_secret_file=self.secret_path,
-            state_file=self.state_path,
-            transport=transport,
-            time_fn=lambda: now_box[0],
-        )
-        self.assertEqual(s2["stream_id"], "stream-created-1")
-        self.assertEqual(len(transport.calls), calls_after_first)
-
-        # ストリーム資格情報取得ヘルパーのみが RTMPS URL とキーを返す
-        creds = yt_api.get_stream_credentials(
-            client_secret_file=self.secret_path, state_file=self.state_path
-        )
-        self.assertEqual(creds["rtmps_url"], "rtmps://a.rtmp.youtube.com/live2")
-        self.assertEqual(creds["stream_key"], "secret-stream-key-xyz")
-
-        # 枠作成 & 紐づけ
         bc = yt_api.create_and_bind_broadcast(
             "  今日の配信  ",
             "説明文",
@@ -733,9 +938,8 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
         )
         self.assertEqual(bc["watch_url"], "https://www.youtube.com/watch?v=bc-created-1")
         self.assertEqual(bc["privacy_status"], "public")
-        # liveStreams.insert は再実行されていない
-        stream_insert_calls = [c for c in transport.calls if "liveStreams?" in c["url"]]
-        self.assertEqual(len(stream_insert_calls), 1)
+        self.assertEqual(bc["stream_id"], "stream-selected-1")
+        self.assertEqual([c["method"] for c in transport.calls], ["POST", "POST", "POST"])
 
     def test_broadcast_input_validation_t3_rejects_without_api_calls(self):
         self._write_secret(_make_web_client_secret())
@@ -776,10 +980,9 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
             "refresh_token": "ref-1",
             "channel_id": "UC1",
             "reauth_required": False,
-            "reusable_stream": {
+            "selected_stream": {
                 "stream_id": "str-1",
-                "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
-                "stream_key": "k",
+                "title": "Main Stream",
             },
         })
         yt_api._set_token_cache("acc-ok", 3600, self.state_path, "UC1", 1_700_000_000.0)
@@ -808,7 +1011,7 @@ class TestYouTubeLiveApiUnit(unittest.TestCase):
                 client_secret_file=self.secret_path, state_file=self.state_path
             )
             self.assertEqual(st["state"], "authorized")
-            self.assertTrue(st["stream_prepared"])
+            self.assertTrue(st["stream_selected"])
 
 
 class TestYouTubeLiveApiHttp(unittest.TestCase):
@@ -942,22 +1145,20 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
                 "channel_id": "UC12345678901234567890",
                 "channel_title": "TestChannel",
                 "reauth_required": False,
-                "reusable_stream": {
+                "selected_stream": {
                     "stream_id": "stream-id-1",
-                    "title": "OBS_Widgets Reusable Stream",
-                    "rtmps_url": "rtmps://a.rtmp.youtube.com/live2",
-                    "stream_key": "super-secret-stream-key",
+                    "title": "Main OBS Stream",
                 },
             }, f)
 
         # 1. Origin: null はすべて 403
-        st, _, _ = _raw_http_request(
-            self.port, "GET", "/api/youtube/live/status", headers={"Origin": "null"}
-        )
-        self.assertEqual(st, 403)
+        for get_ep in ("/api/youtube/live/status", "/api/youtube/live/streams"):
+            st, _, _ = _raw_http_request(
+                self.port, "GET", get_ep, headers={"Origin": "null"}
+            )
+            self.assertEqual(st, 403)
         for ep in (
             "/api/youtube/live/stream",
-            "/api/youtube/live/stream-credentials",
             "/api/youtube/live/broadcast",
         ):
             st, _, _ = _raw_http_request(
@@ -970,16 +1171,16 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
             self.assertEqual(st, 403)
 
         # 2. CORS 許可先 (sayonari.github.io) でもトークン無しなら越境読み取り・操作は 403
-        st, _, _ = _raw_http_request(
-            self.port,
-            "GET",
-            "/api/youtube/live/status",
-            headers={"Origin": "https://sayonari.github.io"},
-        )
-        self.assertEqual(st, 403)
+        for get_ep in ("/api/youtube/live/status", "/api/youtube/live/streams"):
+            st, _, _ = _raw_http_request(
+                self.port,
+                "GET",
+                get_ep,
+                headers={"Origin": "https://sayonari.github.io"},
+            )
+            self.assertEqual(st, 403)
         for ep in (
             "/api/youtube/live/stream",
-            "/api/youtube/live/stream-credentials",
             "/api/youtube/live/broadcast",
         ):
             st, _, _ = _raw_http_request(
@@ -998,18 +1199,19 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
         with mock.patch.object(
             server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
         ):
-            st, _, _ = _raw_http_request(self.port, "GET", "/api/youtube/live/status")
-            self.assertEqual(st, 401)
+            for get_ep in ("/api/youtube/live/status", "/api/youtube/live/streams"):
+                st, _, _ = _raw_http_request(self.port, "GET", get_ep)
+                self.assertEqual(st, 401)
             st_c, _, _ = _raw_http_request(
                 self.port,
                 "POST",
-                "/api/youtube/live/stream-credentials",
+                "/api/youtube/live/stream",
                 body=b"{}",
                 headers={"Content-Type": "application/json"},
             )
             self.assertEqual(st_c, 401)
 
-        # 4. 通常の /api/youtube/live/status, /api/config, /api/status には秘密情報が出ない
+        # 4. 通常の /api/youtube/live/status, /api/config には秘密情報が出ない
         same_origin_headers = {
             "Origin": f"http://127.0.0.1:{self.port}",
             "Content-Type": "application/json",
@@ -1022,8 +1224,6 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
         for secret_val in (
             "test-web-client-secret",
             "super-secret-refresh-token",
-            "super-secret-stream-key",
-            "rtmps://a.rtmp.youtube.com/live2",
         ):
             self.assertNotIn(secret_val, live_text)
 
@@ -1031,35 +1231,33 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
         for secret_val in (
             "test-web-client-secret",
             "super-secret-refresh-token",
-            "super-secret-stream-key",
         ):
             self.assertNotIn(secret_val, body_cfg.decode("utf-8"))
 
-        # 5. POST /api/youtube/live/stream-credentials (同一オリジン) で RTMPS URL & キー取得
-        st_creds, _, body_creds = _raw_http_request(
+        # 5. 廃止された POST /api/youtube/live/stream-credentials は 404 Not Found
+        st_creds, _, _ = _raw_http_request(
             self.port,
             "POST",
             "/api/youtube/live/stream-credentials",
             body=b"{}",
             headers=same_origin_headers,
         )
-        self.assertEqual(st_creds, 200)
-        creds_json = json.loads(body_creds.decode("utf-8"))
-        self.assertEqual(creds_json["rtmps_url"], "rtmps://a.rtmp.youtube.com/live2")
-        self.assertEqual(creds_json["stream_key"], "super-secret-stream-key")
+        self.assertEqual(st_creds, 404)
 
         # 6. モジュール無効化時は 404
         with mock.patch.object(server_handler, "_YOUTUBE_LIVE_API_ENABLED", False):
-            st_404, _, _ = _raw_http_request(self.port, "GET", "/api/youtube/live/status")
-            self.assertEqual(st_404, 404)
-            st_p404, _, _ = _raw_http_request(
-                self.port,
-                "POST",
-                "/api/youtube/live/broadcast",
-                body=json.dumps({"title": "test"}).encode("utf-8"),
-                headers=same_origin_headers,
-            )
-            self.assertEqual(st_p404, 404)
+            for get_ep in ("/api/youtube/live/status", "/api/youtube/live/streams"):
+                st_404, _, _ = _raw_http_request(self.port, "GET", get_ep)
+                self.assertEqual(st_404, 404)
+            for post_ep in ("/api/youtube/live/stream", "/api/youtube/live/broadcast"):
+                st_p404, _, _ = _raw_http_request(
+                    self.port,
+                    "POST",
+                    post_ep,
+                    body=json.dumps({"title": "test"}).encode("utf-8"),
+                    headers=same_origin_headers,
+                )
+                self.assertEqual(st_p404, 404)
 
     def test_http_stream_broadcast_error_classification_callback_and_token_paths(self):
         with open(self.secret_path, "w", encoding="utf-8") as f:
@@ -1077,35 +1275,62 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
             "Content-Type": "application/json",
         }
 
-        # 1. POST /api/youtube/live/stream: 非文字列 title は 400 invalid_input
-        st_bad_stream, _, body_bad_stream = _raw_http_request(
+        # 0. ストリーム未選択で POST /api/youtube/live/broadcast -> 400 invalid_input / stream_not_selected
+        st_unsel, _, body_unsel = _raw_http_request(
             self.port,
             "POST",
-            "/api/youtube/live/stream",
-            body=json.dumps({"title": 12345}).encode("utf-8"),
+            "/api/youtube/live/broadcast",
+            body=json.dumps({"title": "未選択枠"}).encode("utf-8"),
             headers=same_origin_headers,
         )
-        self.assertEqual(st_bad_stream, 400)
-        err_stream_json = json.loads(body_bad_stream.decode("utf-8"))
-        self.assertEqual(err_stream_json["error_category"], "invalid_input")
+        self.assertEqual(st_unsel, 400)
+        unsel_json = json.loads(body_unsel.decode("utf-8"))
+        self.assertEqual(unsel_json["error_category"], "invalid_input")
+        self.assertEqual(unsel_json["reason"], "stream_not_selected")
 
-        # 2. POST /api/youtube/live/stream 正常系 (200、rtmps_url / stream_key 非露出)
+        # 1. POST /api/youtube/live/stream: 不正な stream_id / 非文字列 title は 400 invalid_input
+        for bad_body in (
+            {},
+            {"stream_id": ""},
+            {"stream_id": 12345},
+            {"stream_id": "str-http-1", "title": 12345},
+        ):
+            st_bad_stream, _, body_bad_stream = _raw_http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/stream",
+                body=json.dumps(bad_body).encode("utf-8"),
+                headers=same_origin_headers,
+            )
+            self.assertEqual(st_bad_stream, 400)
+            err_stream_json = json.loads(body_bad_stream.decode("utf-8"))
+            self.assertEqual(err_stream_json["error_category"], "invalid_input")
+
+        # 2. GET /api/youtube/live/streams 正常系 (200、streamName / RTMPS URL 非露出)
         def stream_and_bc_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
             if url == yt_api.GOOGLE_TOKEN_URL:
                 return 200, json.dumps({"access_token": "acc-http-1", "expires_in": 3600}).encode("utf-8")
             if "liveStreams?" in url:
+                self.assertEqual(method, "GET")
                 return 200, json.dumps({
-                    "id": "str-http-1",
-                    "snippet": {"title": "OBS_Widgets Reusable Stream"},
-                    "cdn": {
-                        "ingestionType": "rtmp",
-                        "resolution": "variable",
-                        "frameRate": "variable",
-                        "ingestionInfo": {
-                            "rtmpsIngestionAddress": "rtmps://a.rtmp.youtube.com/live2",
-                            "streamName": "secret-http-stream-key",
+                    "items": [{
+                        "id": "str-http-1",
+                        "snippet": {
+                            "title": "Main OBS Stream",
+                            "publishedAt": "2026-03-01T10:00:00Z",
                         },
-                    },
+                        "cdn": {
+                            "ingestionInfo": {
+                                "rtmpsIngestionAddress": "rtmps://a.rtmp.youtube.com/live2",
+                                "ingestionAddress": "rtmp://a.rtmp.youtube.com/live2",
+                                "streamName": "secret-http-stream-key",
+                            },
+                        },
+                        "status": {
+                            "streamStatus": "ready",
+                            "healthStatus": {"status": "good"},
+                        },
+                    }],
                 }).encode("utf-8")
             if "liveBroadcasts?" in url:
                 return 200, json.dumps({
@@ -1113,6 +1338,8 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
                     "status": {"lifeCycleStatus": "ready", "privacyStatus": "unlisted"},
                 }).encode("utf-8")
             if "liveBroadcasts/bind?" in url:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+                self.assertEqual(qs.get("streamId"), ["str-http-1"])
                 return 200, json.dumps({
                     "id": "bc-http-1",
                     "snippet": {"title": "HTTP 配信", "description": "HTTP テスト"},
@@ -1121,19 +1348,40 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
             raise AssertionError(f"unexpected {url}")
 
         with mock.patch.object(yt_api, "_default_transport", side_effect=stream_and_bc_transport):
+            st_list, _, body_list = _raw_http_request(
+                self.port,
+                "GET",
+                "/api/youtube/live/streams",
+                headers=same_origin_headers,
+            )
+            self.assertEqual(st_list, 200)
+            list_text = body_list.decode("utf-8")
+            self.assertNotIn("secret-http-stream-key", list_text)
+            self.assertNotIn("rtmps://a.rtmp.youtube.com/live2", list_text)
+            self.assertNotIn("streamName", list_text)
+            self.assertNotIn("ingestionAddress", list_text)
+            list_json = json.loads(list_text)
+            self.assertEqual(len(list_json["streams"]), 1)
+            self.assertEqual(list_json["streams"][0]["stream_id"], "str-http-1")
+            self.assertEqual(list_json["streams"][0]["title"], "Main OBS Stream")
+            self.assertEqual(list_json["streams"][0]["stream_status"], "ready")
+
+            # 2b. POST /api/youtube/live/stream で既存ストリーム選択保存 (200)
             st_s, _, body_s = _raw_http_request(
                 self.port,
                 "POST",
                 "/api/youtube/live/stream",
-                body=b"{}",
+                body=json.dumps({
+                    "stream_id": "str-http-1",
+                    "title": "Main OBS Stream",
+                }).encode("utf-8"),
                 headers=same_origin_headers,
             )
             self.assertEqual(st_s, 200)
-            s_text = body_s.decode("utf-8")
-            self.assertNotIn("secret-http-stream-key", s_text)
-            self.assertNotIn("rtmps_url", s_text)
-            s_json = json.loads(s_text)
-            self.assertEqual(s_json["reusable_stream"]["stream_id"], "str-http-1")
+            s_json = json.loads(body_s.decode("utf-8"))
+            self.assertEqual(s_json["selected_stream"]["stream_id"], "str-http-1")
+            self.assertTrue(s_json["live_status"]["stream_selected"])
+            self.assertEqual(s_json["live_status"]["selected_stream"]["title"], "Main OBS Stream")
 
             # 3. POST /api/youtube/live/broadcast 正常系 (privacyStatus キー使用)
             st_b, _, body_b = _raw_http_request(
@@ -1151,9 +1399,10 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
             b_json = json.loads(body_b.decode("utf-8"))
             self.assertEqual(b_json["broadcast"]["broadcast_id"], "bc-http-1")
             self.assertEqual(b_json["broadcast"]["privacy_status"], "unlisted")
+            self.assertEqual(b_json["broadcast"]["stream_id"], "str-http-1")
             self.assertEqual(b_json["live_status"]["last_broadcast"]["broadcast_id"], "bc-http-1")
 
-        # 4. 非ローカル (_client_is_local=False) + 有効 X-Widget-Token で status / stream-credentials 許可
+        # 4. 非ローカル (_client_is_local=False) + 有効 X-Widget-Token で status / streams 許可
         with mock.patch.object(
             server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
         ):
@@ -1166,17 +1415,18 @@ class TestYouTubeLiveApiHttp(unittest.TestCase):
                 self.port, "GET", "/api/youtube/live/status", headers=token_headers
             )
             self.assertEqual(st_tok_status, 200)
-            st_tok_creds, _, body_tok_creds = _raw_http_request(
-                self.port,
-                "POST",
-                "/api/youtube/live/stream-credentials",
-                body=b"{}",
-                headers=token_headers,
-            )
-            self.assertEqual(st_tok_creds, 200)
+            with mock.patch.object(yt_api, "_default_transport", side_effect=stream_and_bc_transport):
+                st_tok_streams, _, body_tok_streams = _raw_http_request(
+                    self.port,
+                    "GET",
+                    "/api/youtube/live/streams",
+                    headers=token_headers,
+                )
+            self.assertEqual(st_tok_streams, 200)
+            self.assertNotIn("secret-http-stream-key", body_tok_streams.decode("utf-8"))
             self.assertEqual(
-                json.loads(body_tok_creds.decode("utf-8"))["stream_key"],
-                "secret-http-stream-key",
+                json.loads(body_tok_streams.decode("utf-8"))["streams"][0]["stream_id"],
+                "str-http-1",
             )
 
         # 5. _send_youtube_live_api_error() 経由の分類済みエラー JSON 確認

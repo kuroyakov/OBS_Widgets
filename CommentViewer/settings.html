@@ -310,29 +310,15 @@
 
         <div id="yt-live-stream-box" style="display:none;flex-direction:column;gap:6px;">
           <div class="row" style="justify-content:space-between;">
-            <span id="lbl-yt-stream-status" class="muted">永続ストリーム: 未準備</span>
-            <div class="row" style="gap:6px;">
-              <button type="button" id="btn-yt-prepare-stream" class="btn">📡 永続ストリームを準備</button>
-              <button type="button" id="btn-yt-reveal-creds" class="btn" style="display:none;">🔑 URL / キー表示</button>
-            </div>
+            <span id="lbl-yt-stream-status" class="muted">紐付け先ストリーム: 未設定（ストリーム未選択）</span>
+            <button type="button" id="btn-yt-load-streams" class="btn">📡 ストリーム一覧を取得</button>
           </div>
-
-          <div id="yt-stream-creds-box" style="display:none;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--border);border-radius:8px;background:rgba(2,6,23,0.6);">
-            <div class="muted">Aitum 等へコピーしたら閉じてください（通常レスポンスやログには出力されません）。</div>
-            <div class="row">
-              <span class="muted" style="min-width:72px;">RTMPS URL</span>
-              <input type="text" id="inp-yt-rtmps-url" readonly>
-              <button type="button" id="btn-yt-copy-url" class="btn">コピー</button>
-            </div>
-            <div class="row">
-              <span class="muted" style="min-width:72px;">ストリームキー</span>
-              <input type="password" id="inp-yt-stream-key" readonly>
-              <button type="button" id="btn-yt-toggle-key" class="btn">表示</button>
-              <button type="button" id="btn-yt-copy-key" class="btn">コピー</button>
-            </div>
-            <div class="row" style="justify-content:flex-end;">
-              <button type="button" id="btn-yt-hide-creds" class="btn">閉じる</button>
-            </div>
+          <div id="yt-stream-select-row" class="row" style="display:none;">
+            <select id="sel-yt-stream" style="flex:1;min-width:160px;"></select>
+            <button type="button" id="btn-yt-save-stream" class="btn btn-primary">💾 紐付け先を保存</button>
+          </div>
+          <div id="yt-stream-empty-msg" class="yt-live-guide" style="display:none;">
+            チャンネルに既存のライブストリームが見つかりません。YouTube Studio のライブ配信管理画面でストリームを 1 回作成してから「📡 ストリーム一覧を取得」を再実行してください。
           </div>
         </div>
 

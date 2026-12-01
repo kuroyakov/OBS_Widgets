@@ -8,7 +8,7 @@ OBS Widgets 統合ローカルWebサーバー エントリポイント
 - server/subtitle_lang.py : 音声認識字幕ちゃん連動ステート (不在時は字幕言語エンドポイントのみ縮退)
 - server/voicevox.py     : ローカル VOICEVOX Engine 連携
 - server/youtube_chat.py : YouTube Live チャット直接取得マネージャー
-- server/youtube_live_api.py : YouTube Live 枠作成・永続ストリーム・Google OAuth 2.0 管理 (不在時は枠作成エンドポイントのみ縮退)
+- server/youtube_live_api.py : YouTube Live 枠作成・既存ストリーム選択・Google OAuth 2.0 管理 (不在時は枠作成エンドポイントのみ縮退)
 - server/obs_ws.py       : 最小 OBS WebSocket (v5) クライアント
 - server/event_log.py    : サーバー常設イベントログ
 - server/feed_log.py     : コメント・アラート履歴の記録 (UC-09)

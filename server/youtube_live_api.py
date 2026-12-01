@@ -1,15 +1,16 @@
 """
-YouTube Live 枠作成・永続ストリーム管理モジュール (server/youtube_live_api.py)
+YouTube Live 枠作成・既存ストリーム選択モジュール (server/youtube_live_api.py)
 
-Google OAuth 2.0 認可、YouTube Data API v3 を使った永続ストリーム作成・再利用、
-および自動開始/自動停止付き配信枠 (liveBroadcasts.insert -> liveBroadcasts.bind)
-の生成を Python 標準ライブラリのみで提供する。
+Google OAuth 2.0 認可、YouTube Data API v3 によるチャンネル既存ストリーム一覧取得
+(liveStreams.list)、選択済みストリームへの自動開始/自動停止付き配信枠作成・紐づけ
+(liveBroadcasts.insert -> liveBroadcasts.bind) を Python 標準ライブラリのみで提供する。
 
 注意:
 - チャット読み取り (server/youtube_chat.py / InnerTube) とは独立しており変更しない。
 - クライアント資格情報 (youtube_api_client_secret.json) と状態 (youtube_api_state.json) が
   揃っていない状態では完全に不活性（外部 API 未呼出）とする。
 - アクセストークンはメモリキャッシュ専用とし、状態ファイルには永続化しない。
+- ストリームキー (streamName) および RTMPS URL は取得・保存・返却・ログ出力しない。
 - 定期ポーリングによる配信状態推測は行わない。
 """
 
@@ -40,6 +41,7 @@ YOUTUBE_WATCH_URL_PREFIX = "https://www.youtube.com/watch?v="
 ACCESS_TOKEN_REFRESH_MARGIN_SEC = 60.0
 DEFAULT_REQUEST_TIMEOUT_SEC = 10
 BROADCAST_START_OFFSET_SEC = 30.0
+MAX_STREAM_LIST_PAGES = 5
 ALLOWED_PRIVACY_STATUSES = frozenset({"public", "unlisted", "private"})
 
 ERROR_CATEGORY_LABELS = {
@@ -78,7 +80,6 @@ _INVALID_INPUT_API_REASONS = frozenset({
 
 _STATE_LOCK = threading.RLock()
 _REFRESH_LOCK = threading.RLock()
-_STREAM_LOCK = threading.RLock()
 _TOKEN_CACHE_LOCK = threading.RLock()
 
 # アクセストークンはディスクへ書き出さずメモリ上のみに保持する
@@ -111,7 +112,7 @@ def _default_state():
         "reauth_required": False,
         "reauth_reason": "",
         "authorized_at": "",
-        "reusable_stream": None,
+        "selected_stream": None,
         "last_broadcast": None,
     }
 
@@ -332,18 +333,23 @@ def _sanitize_loaded_state(loaded):
 
     state["reauth_required"] = loaded.get("reauth_required") is True
 
-    rs = loaded.get("reusable_stream")
-    if isinstance(rs, dict) and isinstance(rs.get("stream_id"), str) and rs["stream_id"].strip():
-        state["reusable_stream"] = {
-            "stream_id": rs["stream_id"].strip(),
-            "title": str(rs.get("title") or "").strip(),
-            "rtmps_url": str(rs.get("rtmps_url") or "").strip(),
-            "stream_key": str(rs.get("stream_key") or "").strip(),
-            "ingestion_type": str(rs.get("ingestion_type") or "rtmp").strip(),
-            "resolution": str(rs.get("resolution") or "variable").strip(),
-            "frame_rate": str(rs.get("frame_rate") or "variable").strip(),
-            "created_at": str(rs.get("created_at") or "").strip(),
-        }
+    # 旧フォーマットの reusable_stream は意図的に無視して自動選択しない (T2 安全移行)
+    sel = loaded.get("selected_stream")
+    if isinstance(sel, dict) and isinstance(sel.get("stream_id"), str):
+        sid = sel["stream_id"].strip()
+        if (
+            sid
+            and len(sid) <= 256
+            and "<" not in sid
+            and ">" not in sid
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in sid)
+        ):
+            raw_title = sel.get("title")
+            clean_title = raw_title.strip()[:200] if isinstance(raw_title, str) else ""
+            state["selected_stream"] = {
+                "stream_id": sid,
+                "title": clean_title,
+            }
 
     lb = loaded.get("last_broadcast")
     if isinstance(lb, dict) and isinstance(lb.get("broadcast_id"), str) and lb["broadcast_id"].strip():
@@ -422,17 +428,13 @@ def _update_state(mutator, state_file=None):
         return updated
 
 
-def _public_stream_summary(reusable_stream):
+def _public_stream_summary(selected_stream):
     """通常レスポンス向けの非秘密ストリーム概要を返す（URL・キーは含めない）。"""
-    if not isinstance(reusable_stream, dict) or not reusable_stream.get("stream_id"):
+    if not isinstance(selected_stream, dict) or not selected_stream.get("stream_id"):
         return None
     return {
-        "stream_id": reusable_stream.get("stream_id", ""),
-        "title": reusable_stream.get("title", ""),
-        "ingestion_type": reusable_stream.get("ingestion_type", "rtmp"),
-        "resolution": reusable_stream.get("resolution", "variable"),
-        "frame_rate": reusable_stream.get("frame_rate", "variable"),
-        "created_at": reusable_stream.get("created_at", ""),
+        "stream_id": str(selected_stream.get("stream_id") or "").strip(),
+        "title": str(selected_stream.get("title") or "").strip(),
     }
 
 
@@ -453,6 +455,29 @@ def _compute_activation(secret_info, state):
     return active, status_state
 
 
+def _require_active_state(client_secret_file=None, state_file=None):
+    """単一有効化スイッチを検証し、不活性・要再認可時は分類済み例外を送出する。"""
+    target_state_file = state_file or YOUTUBE_API_STATE_FILE
+    secret_info = inspect_client_secret(client_secret_file)
+    state = load_youtube_api_state(target_state_file)
+    active, status_state = _compute_activation(secret_info, state)
+    if not active:
+        if status_state == "reauth_required":
+            raise YouTubeLiveApiError(
+                "Google 認証の再認可が必要です。",
+                category="auth_expired",
+                status_code=401,
+                reason=state.get("reauth_reason") or "reauth_required",
+            )
+        raise YouTubeLiveApiError(
+            "YouTube Live API が未設定または未認可です。",
+            category="other",
+            status_code=400,
+            reason=status_state,
+        )
+    return secret_info, state, target_state_file
+
+
 def get_youtube_live_status(client_secret_file=None, state_file=None):
     """管理ページ向けの非秘密ステータスを返す（外部 API は呼ばない）。"""
     secret_info = inspect_client_secret(client_secret_file)
@@ -460,7 +485,7 @@ def get_youtube_live_status(client_secret_file=None, state_file=None):
     active, status_state = _compute_activation(secret_info, state)
     visible_in_status = status_state in ("authorized", "reauth_required")
     stream_summary = (
-        _public_stream_summary(state.get("reusable_stream"))
+        _public_stream_summary(state.get("selected_stream"))
         if visible_in_status
         else None
     )
@@ -480,8 +505,8 @@ def get_youtube_live_status(client_secret_file=None, state_file=None):
         "channel_title": state.get("channel_title", ""),
         "channel_custom_url": state.get("channel_custom_url", ""),
         "authorized_at": state.get("authorized_at", ""),
-        "stream_prepared": stream_summary is not None,
-        "reusable_stream": stream_summary,
+        "stream_selected": stream_summary is not None,
+        "selected_stream": stream_summary,
         "last_broadcast": last_broadcast,
     }
 
@@ -599,7 +624,7 @@ def classify_google_api_error(status_code, payload, *, for_token_endpoint=False)
 
 
 def _mark_reauth_required(reason, state_file=None):
-    """恒久的な認証失効時に永続ストリームや直近枠を保持したまま reauth_required を立てる (T2/T6)。"""
+    """恒久的な認証失効時に選択済みストリームや直近枠を保持したまま reauth_required を立てる (T2/T6)。"""
     _clear_token_cache()
 
     def _mutate(state):
@@ -851,8 +876,8 @@ def exchange_authorization_code(
                 reason="missing_refresh_token",
             )
         if prev_channel_id and prev_channel_id != channel_id:
-            # 別チャンネルへの切り替え認可時のみ旧チャンネルのストリーム・枠履歴をクリアする
-            state["reusable_stream"] = None
+            # 別チャンネルへの切り替え認可時のみ旧チャンネルの選択済みストリーム・枠履歴をクリアする
+            state["selected_stream"] = None
             state["last_broadcast"] = None
         state["refresh_token"] = effective_refresh
         state["channel_id"] = channel_id
@@ -988,124 +1013,120 @@ def _youtube_api_request(
     return payload
 
 
-def ensure_reusable_stream(
+def list_channel_streams(
     *,
-    stream_title="OBS_Widgets Reusable Stream",
     client_secret_file=None,
     state_file=None,
     transport=None,
     time_fn=None,
 ):
-    """永続ストリーム (isReusable=true) を 1 本確保する。作成済みなら作り直さない。"""
-    target_state_file = state_file or YOUTUBE_API_STATE_FILE
+    """認可済みチャンネルの既存ストリーム一覧を取得する（非秘密メタ情報のみ返す）。"""
+    _, _, target_state_file = _require_active_state(client_secret_file, state_file)
     clock = time_fn or time.time
 
-    with _STREAM_LOCK:
-        secret_info = inspect_client_secret(client_secret_file)
-        state = load_youtube_api_state(target_state_file)
-        active, status_state = _compute_activation(secret_info, state)
-        if not active:
-            if status_state == "reauth_required":
-                raise YouTubeLiveApiError(
-                    "Google 認証の再認可が必要です。",
-                    category="auth_expired",
-                    status_code=401,
-                    reason=state.get("reauth_reason") or "reauth_required",
-                )
-            raise YouTubeLiveApiError(
-                "YouTube Live API が未設定または未認可です。",
-                category="other",
-                status_code=400,
-                reason=status_state,
-            )
-
-        existing = state.get("reusable_stream")
-        if isinstance(existing, dict) and existing.get("stream_id"):
-            return _public_stream_summary(existing)
-
-        clean_title = str(stream_title or "OBS_Widgets Reusable Stream").strip() or "OBS_Widgets Reusable Stream"
-        payload = {
-            "snippet": {"title": clean_title[:128]},
-            "cdn": {
-                "ingestionType": "rtmp",
-                "resolution": "variable",
-                "frameRate": "variable",
-            },
-            "contentDetails": {"isReusable": True},
+    streams = []
+    page_token = ""
+    seen_tokens = set()
+    for _ in range(MAX_STREAM_LIST_PAGES):
+        params = {
+            "part": "snippet,cdn,status",
+            "mine": "true",
+            "maxResults": "50",
         }
+        if page_token:
+            params["pageToken"] = page_token
+        query = urllib.parse.urlencode(params)
         resp = _youtube_api_request(
-            "liveStreams?part=snippet,cdn,contentDetails",
-            method="POST",
-            body_obj=payload,
+            f"liveStreams?{query}",
+            method="GET",
             client_secret_file=client_secret_file,
             state_file=target_state_file,
             transport=transport,
             time_fn=clock,
         )
+        items = resp.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                stream_id = str(item.get("id") or "").strip()
+                if not stream_id:
+                    continue
+                snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+                status_obj = item.get("status") if isinstance(item.get("status"), dict) else {}
+                health_obj = (
+                    status_obj.get("healthStatus")
+                    if isinstance(status_obj.get("healthStatus"), dict)
+                    else {}
+                )
+                streams.append({
+                    "stream_id": stream_id,
+                    "title": str(snippet.get("title") or "").strip(),
+                    "published_at": str(snippet.get("publishedAt") or "").strip(),
+                    "stream_status": str(status_obj.get("streamStatus") or "").strip(),
+                    "health_status": str(health_obj.get("status") or "").strip(),
+                })
+        next_token = resp.get("nextPageToken")
+        if (
+            not isinstance(next_token, str)
+            or not next_token.strip()
+            or next_token.strip() in seen_tokens
+        ):
+            break
+        page_token = next_token.strip()
+        seen_tokens.add(page_token)
 
-        stream_id = str(resp.get("id") or "").strip()
-        if not stream_id:
-            raise YouTubeLiveApiError(
-                "YouTube API からストリーム ID を取得できませんでした",
-                category="other",
-                status_code=502,
-                reason="missing_stream_id",
-            )
-        cdn = resp.get("cdn") if isinstance(resp.get("cdn"), dict) else {}
-        ingestion = cdn.get("ingestionInfo") if isinstance(cdn.get("ingestionInfo"), dict) else {}
-        rtmps_url = str(
-            ingestion.get("rtmpsIngestionAddress") or ingestion.get("ingestionAddress") or ""
-        ).strip()
-        stream_key = str(ingestion.get("streamName") or "").strip()
-        resp_snippet = resp.get("snippet") if isinstance(resp.get("snippet"), dict) else {}
-        now_ts = clock()
-
-        saved_stream = {
-            "stream_id": stream_id,
-            "title": str(resp_snippet.get("title") or clean_title).strip(),
-            "rtmps_url": rtmps_url,
-            "stream_key": stream_key,
-            "ingestion_type": str(cdn.get("ingestionType") or "rtmp"),
-            "resolution": str(cdn.get("resolution") or "variable"),
-            "frame_rate": str(cdn.get("frameRate") or "variable"),
-            "created_at": _now_iso(now_ts),
-        }
-
-        def _save_stream(cur):
-            cur["reusable_stream"] = saved_stream
-            return cur
-
-        _update_state(_save_stream, state_file=target_state_file)
-        log_event("youtube-live.stream-created", {"stream_id": stream_id})
-        return _public_stream_summary(saved_stream)
+    return streams
 
 
-def get_stream_credentials(*, client_secret_file=None, state_file=None):
-    """書き込み認証済み管理UI向けに永続ストリームの RTMPS URL とストリームキーを返す。"""
-    secret_info = inspect_client_secret(client_secret_file)
-    state = load_youtube_api_state(state_file)
-    _, status_state = _compute_activation(secret_info, state)
-    if status_state in ("unconfigured", "unauthorized"):
-        raise YouTubeLiveApiError(
-            "YouTube Live API が未設定または未認可です。",
-            category="other",
-            status_code=400,
-            reason=status_state,
-        )
-    rs = state.get("reusable_stream")
-    if not isinstance(rs, dict) or not rs.get("stream_id"):
-        raise YouTubeLiveApiError(
-            "永続ストリームがまだ準備されていません。先に「永続ストリームを準備」を実行してください。",
-            category="invalid_input",
-            status_code=400,
-            reason="stream_not_prepared",
-        )
-    return {
-        "stream_id": rs.get("stream_id", ""),
-        "title": rs.get("title", ""),
-        "rtmps_url": rs.get("rtmps_url", ""),
-        "stream_key": rs.get("stream_key", ""),
+def _validate_stream_selection(stream_id, title=""):
+    """既存ストリーム選択入力を T3 境界チェックで検証・正規化する。"""
+    if not isinstance(stream_id, str):
+        raise YouTubeLiveApiError("ストリーム ID は文字列で指定してください", category="invalid_input", status_code=400)
+    clean_id = stream_id.strip()
+    if not clean_id:
+        raise YouTubeLiveApiError("ストリームを選択してください", category="invalid_input", status_code=400)
+    if len(clean_id) > 256:
+        raise YouTubeLiveApiError("ストリーム ID は 256 文字以内で指定してください", category="invalid_input", status_code=400)
+    if "<" in clean_id or ">" in clean_id or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_id):
+        raise YouTubeLiveApiError("ストリーム ID に不正な文字が含まれています", category="invalid_input", status_code=400)
+
+    if title is None:
+        clean_title = ""
+    elif not isinstance(title, str):
+        raise YouTubeLiveApiError("ストリームタイトルは文字列で指定してください", category="invalid_input", status_code=400)
+    else:
+        clean_title = title.strip()
+        if len(clean_title) > 200:
+            raise YouTubeLiveApiError("ストリームタイトルは 200 文字以内で指定してください", category="invalid_input", status_code=400)
+    return clean_id, clean_title
+
+
+def select_stream(
+    stream_id,
+    title="",
+    *,
+    client_secret_file=None,
+    state_file=None,
+):
+    """配信枠に紐づける既存ストリームの ID とタイトルを状態ファイルへ保存する。"""
+    clean_id, clean_title = _validate_stream_selection(stream_id, title)
+    _, _, target_state_file = _require_active_state(client_secret_file, state_file)
+    selected = {
+        "stream_id": clean_id,
+        "title": clean_title,
     }
+
+    def _save_selected(cur):
+        cur["selected_stream"] = selected
+        return cur
+
+    _update_state(_save_selected, state_file=target_state_file)
+    log_event("youtube-live.stream-selected", {
+        "stream_id": clean_id,
+        "title": clean_title,
+    })
+    return dict(selected)
 
 
 def validate_broadcast_input(title, description="", privacy_status="public", *, privacy_key_present=False):
@@ -1157,41 +1178,29 @@ def create_and_bind_broadcast(
     transport=None,
     time_fn=None,
 ):
-    """配信枠を作成 (liveBroadcasts.insert) し、永続ストリームに紐づける (liveBroadcasts.bind)。"""
+    """配信枠を作成 (liveBroadcasts.insert) し、選択済み既存ストリームに紐づける (liveBroadcasts.bind)。"""
     clean_title, clean_desc, clean_privacy = validate_broadcast_input(
         title,
         description,
         privacy_status,
         privacy_key_present=privacy_key_present,
     )
-    target_state_file = state_file or YOUTUBE_API_STATE_FILE
     clock = time_fn or time.time
+    _, state, target_state_file = _require_active_state(client_secret_file, state_file)
 
-    secret_info = inspect_client_secret(client_secret_file)
-    state = load_youtube_api_state(target_state_file)
-    active, status_state = _compute_activation(secret_info, state)
-    if not active:
-        if status_state == "reauth_required":
-            raise YouTubeLiveApiError(
-                "Google 認証の再認可が必要です。",
-                category="auth_expired",
-                status_code=401,
-                reason=state.get("reauth_reason") or "reauth_required",
-            )
-        raise YouTubeLiveApiError(
-            "YouTube Live API が未設定または未認可です。",
-            category="other",
-            status_code=400,
-            reason=status_state,
-        )
-
-    stream_summary = ensure_reusable_stream(
-        client_secret_file=client_secret_file,
-        state_file=target_state_file,
-        transport=transport,
-        time_fn=clock,
+    selected = state.get("selected_stream")
+    stream_id = (
+        selected.get("stream_id", "").strip()
+        if isinstance(selected, dict) and isinstance(selected.get("stream_id"), str)
+        else ""
     )
-    stream_id = stream_summary["stream_id"]
+    if not stream_id:
+        raise YouTubeLiveApiError(
+            "紐付け先の既存ストリームが未選択です。管理ページでストリーム一覧を取得して選択してください。",
+            category="invalid_input",
+            status_code=400,
+            reason="stream_not_selected",
+        )
 
     now_ts = clock()
     scheduled_start = _now_iso(now_ts + BROADCAST_START_OFFSET_SEC)

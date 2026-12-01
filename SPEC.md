@@ -45,10 +45,10 @@
 | `GET /api/subtitle/lang` / `POST /api/subtitle/lang` | 字幕連動用の翻訳言語とタイマー状態の取得・更新 |
 | `GET /api/youtube/poll?since=<seq>` | YouTube Live チャット＆スパチャの差分取得 |
 | `GET /api/youtube/auth` / `GET /api/youtube/callback` | Google OAuth 2.0 認可フロー（localhost 専用。状態は `youtube_api_state.json` に保存） |
-| `GET /api/youtube/live/status` | YouTube 枠作成 API の認可・永続ストリーム・直近枠状態取得（`Origin` + `_can_write` 保護、秘密値非露出） |
-| `POST /api/youtube/live/stream` | YouTube 永続ストリーム (`isReusable=true`) の初回作成・再利用 |
-| `POST /api/youtube/live/stream-credentials` | 永続ストリームの RTMPS URL・ストリームキー取得（`Origin` + `_can_write` 保護） |
-| `POST /api/youtube/live/broadcast` | YouTube 配信枠の作成 (`liveBroadcasts.insert`) ＆永続ストリーム紐づけ (`liveBroadcasts.bind`) |
+| `GET /api/youtube/live/status` | YouTube 枠作成 API の認可・選択中ストリーム・直近枠状態取得（`Origin` + `_can_write` 保護、秘密値非露出） |
+| `GET /api/youtube/live/streams` | 認可済みチャンネルの既存ストリーム一覧取得（`liveStreams.list?mine=true`、非秘密メタ情報のみ、`Origin` + `_can_write` 保護） |
+| `POST /api/youtube/live/stream` | 配信枠に紐づける既存ストリーム ID・タイトルの選択保存（`Origin` + `_can_write` 保護） |
+| `POST /api/youtube/live/broadcast` | YouTube 配信枠の作成 (`liveBroadcasts.insert`) ＆選択済み既存ストリームへの紐づけ (`liveBroadcasts.bind`) |
 | `GET /api/pngtuber/stream` | PNGTuber 向け音声レベルの SSE 配信 |
 | `GET /api/pngtuber/level` | PNGTuber 向け音声レベルの単発取得 |
 | `GET /api/pngtuber/config` | PNGTuber の解決済み設定（画像 URL・しきい値・瞬き設定） |

@@ -52,7 +52,7 @@ python3 tools/sbom_audit.py --generate-sbom
 | `www.youtube.com` | YouTube Live チャット取得（スクレイピング / InnerTube）・視聴 URL 参照 | 配信 URL / チャンネルハンドル（認証なし） | `server/youtube_chat.py`, `server/youtube_live_api.py`, `CommentViewer/js/settings.js` | YouTube 仕様変更時はチャット取得不可。Twitch 単独運用への切替を案内。 |
 | `accounts.google.com` | Google OAuth 2.0 認可エンドポイント（YouTube 枠作成用） | **Client ID / OAuth 認可コード** | `server/youtube_live_api.py` | 事案時は `youtube_api_state.json` を削除し Google アカウント側の連携解除と再認可を案内。 |
 | `oauth2.googleapis.com` | Google OAuth 2.0 トークン発行・更新 | **Client ID / Secret / OAuth トークン** | `server/youtube_live_api.py` | 同上。 |
-| `www.googleapis.com` | YouTube Data API v3（チャンネル確認・永続ストリーム・枠作成/紐づけ） | **OAuth Bearer Token** | `server/youtube_live_api.py` | API 障害・クォータ超過時は YouTube Studio からの手動作成へ暫定退避を案内。 |
+| `www.googleapis.com` | YouTube Data API v3（チャンネル確認・既存ストリーム一覧・枠作成/紐づけ） | **OAuth Bearer Token** | `server/youtube_live_api.py` | API 障害・クォータ超過時は YouTube Studio からの手動作成へ暫定退避を案内。 |
 | `translate.googleapis.com` | 非公式 Google 翻訳エンドポイント | **チャット本文・発話テキスト**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js`, `jimakuChan-auto-lang/manifest.json`, `jimakuChan-auto-lang/page_bridge.js` | 機密情報を含むテキストを流さないよう注意喚起。障害時は翻訳機能をオフにする。 |
 | `api.mymemory.translated.net` | MyMemory 翻訳 API（フォールバック） | **チャット本文**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js` | 第三者公開翻訳 DB に送信される点に留意。不要時は翻訳機能オフを案内。 |
 | `decapi.me` | Twitch ユーザーアバター URL 取得 | Twitch ログイン名のみ（認証なし） | `CommentViewer/js/feed-renderer.js` | 外部サードパーティ API。事案・停止時はアバター表示がフォールバックアイコンになる。 |

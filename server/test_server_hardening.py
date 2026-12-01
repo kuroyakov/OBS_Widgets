@@ -102,7 +102,6 @@ class TestServerHardeningHttp(unittest.TestCase):
             "/api/youtube/reconnect",
             "/api/youtube/test",
             "/api/youtube/live/stream",
-            "/api/youtube/live/stream-credentials",
             "/api/youtube/live/broadcast",
             "/api/launcher/action",
             "/api/voicevox/tts",
