@@ -16,6 +16,7 @@ TTS 読み上げ状態管理モジュール (server/tts_state.py, Issue #81)
 - import 時にスレッドを起動しない (T7)。
 """
 
+import math
 import re
 import threading
 import time
@@ -57,8 +58,13 @@ class TtsStateStore:
         max_clients=MAX_TRACKED_CLIENTS,
         time_fn=None,
     ):
-        if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, (int, float)) or ttl_sec <= 0:
-            raise ValueError("ttl_sec must be a positive number")
+        if (
+            isinstance(ttl_sec, bool)
+            or not isinstance(ttl_sec, (int, float))
+            or not math.isfinite(ttl_sec)
+            or ttl_sec <= 0
+        ):
+            raise ValueError("ttl_sec must be a positive finite number")
         if isinstance(max_clients, bool) or not isinstance(max_clients, int) or max_clients < 1:
             raise ValueError("max_clients must be a positive integer")
         self._lock = threading.RLock()
@@ -134,10 +140,12 @@ class TtsStateStore:
             if existing is None:
                 self._evict_if_needed_locked(now)
 
+            preserved_seq = max(existing["seq"], norm_seq) if existing is not None else norm_seq
+
             self._clients[norm_client_id] = {
                 "speaking": norm_speaking,
                 "queue_len": norm_queue_len if norm_speaking else 0,
-                "seq": norm_seq,
+                "seq": preserved_seq,
                 "updated_at": now,
             }
             self._seq += 1
