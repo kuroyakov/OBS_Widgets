@@ -14,7 +14,19 @@ from collections import OrderedDict
 
 from .config import SSL_CONTEXT
 
-JP_CHAR_REGEX = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\uFF66-\uFF9D]")  # ひらがな・カタカナ（半角カタカナ含む）
+JP_KANA_REGEX = re.compile(r"[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9D]")  # ひらがな・カタカナ（半角カタカナ含む）
+JP_CHAR_REGEX = JP_KANA_REGEX
+KANJI_REGEX = re.compile(r"[\u4E00-\u9FFF]")
+CHINESE_MARKER_REGEX = re.compile(
+    r"[你您们这吗么谁谢请欢爱听说话语读时间个为对错还进过问题觉见开关门长电脑网书乐戏给让样东经现认识发实该无动两妳們這嗎麼沒說對聽歡樣覺喔啦吧啊呢很]"
+)
+CHINESE_LONG_KANJI_REGEX = re.compile(r"[\u4E00-\u9FFF]{10,}")
+NON_CJK_FOREIGN_SCRIPT_REGEX = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u0400-\u04FF\u0600-\u06FF\u0E00-\u0E7F\u0900-\u097F]")
+LATIN_FOREIGN_REGEX = re.compile(r"[A-Za-z\u00C0-\u024F\u0370-\u03FF]")
+_URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
+_NOISE_REGEX = re.compile(
+    r"[0-9０-９\s!-/:-@\[-`{-~\u2026\u3000-\u3004\u3006-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65・ーｗＷwW８8]+"
+)
 HAS_LETTER_REGEX = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\uAC00-\uD7AF\u4E00-\u9FFF]")
 
 # 翻訳キャッシュ（最大300件）と GTX 429 レート制限クールダウン管理
@@ -23,23 +35,44 @@ _TRANSLATION_CACHE_MAX = 300
 _GTX_COOLDOWN_UNTIL = 0.0
 
 
+def _strip_urls(text):
+    return _URL_REGEX.sub("", text)
+
+
+def _clean_text_for_detection(text_without_urls):
+    return _NOISE_REGEX.sub("", text_without_urls)
+
+
+def _is_likely_chinese(text):
+    if not isinstance(text, str) or not text:
+        return False
+    no_url = _strip_urls(text)
+    if JP_KANA_REGEX.search(no_url):
+        return False
+    cleaned = _clean_text_for_detection(no_url)
+    if not cleaned or not KANJI_REGEX.search(cleaned):
+        return False
+    return bool(CHINESE_MARKER_REGEX.search(cleaned) or CHINESE_LONG_KANJI_REGEX.search(cleaned))
+
+
 def infer_foreign_lang(text):
     """GTXが429等で言語コードを返せなかった場合の文字種・特徴語ベースの言語推定"""
-    if not text:
+    if not isinstance(text, str) or not text:
         return "en"
-    if re.search(r"[\uAC00-\uD7AF\u1100-\u11FF]", text):
+    no_url = _strip_urls(text)
+    if re.search(r"[\uAC00-\uD7AF\u1100-\u11FF]", no_url):
         return "ko"
-    if re.search(r"[\u0400-\u04FF]", text):
+    if re.search(r"[\u0400-\u04FF]", no_url):
         return "ru"
-    if re.search(r"[\u0600-\u06FF]", text):
+    if re.search(r"[\u0600-\u06FF]", no_url):
         return "ar"
-    if re.search(r"[\u0E00-\u0E7F]", text):
+    if re.search(r"[\u0E00-\u0E7F]", no_url):
         return "th"
-    if re.search(r"[\u0900-\u097F]", text):
+    if re.search(r"[\u0900-\u097F]", no_url):
         return "hi"
-    if re.search(r"[\u4E00-\u9FFF]", text) and not JP_CHAR_REGEX.search(text):
+    if _is_likely_chinese(no_url):
         return "zh-CN"
-    low = f" {text.lower()} "
+    low = f" {no_url.lower()} "
     if re.search(r"[àâçéèêëîïôùûüœ]", low) or any(w in low for w in (" tu ", " vous ", " suis ", " est ", " combien ", " merci ", " bonjour ")):
         return "fr"
     if re.search(r"[ñ¿¡]", low) or any(w in low for w in (" hola ", " gracias ", " cómo ", " estas ", " muy ")):
@@ -52,16 +85,20 @@ def infer_foreign_lang(text):
 
 
 def is_probably_japanese(text):
-    """ひらがな・カタカナが含まれていれば日本語と判定。また英数字・記号のみも翻訳不要"""
-    if not text:
+    """ひらがな・カタカナ主体および中国語判定に当たらない漢字文を日本語と判定。英数字・記号・絵文字のみも翻訳不要"""
+    if not isinstance(text, str) or not text:
         return True
-    if JP_CHAR_REGEX.search(text):
-        return True
-    cleaned = re.sub(r"https?://\S+", "", text)
-    cleaned = re.sub(r"[0-9\s!-/:-@\[-`{-~！？。、…「」『』（）【】ｗwW８8]+", "", cleaned)
+    no_url = _strip_urls(text)
+    cleaned = _clean_text_for_detection(no_url)
     if not cleaned:
         return True
-    return False
+    if JP_KANA_REGEX.search(no_url):
+        return True
+    if NON_CJK_FOREIGN_SCRIPT_REGEX.search(cleaned):
+        return False
+    if KANJI_REGEX.search(cleaned):
+        return not bool(CHINESE_MARKER_REGEX.search(cleaned) or CHINESE_LONG_KANJI_REGEX.search(cleaned))
+    return not bool(LATIN_FOREIGN_REGEX.search(cleaned))
 
 
 def is_valid_japanese_translation(original_text, translated_text):
@@ -84,7 +121,7 @@ def _save_cache(raw_text, result_dict):
 def translate_to_japanese(text):
     """外国語テキストを日本語へ翻訳する。すでに日本語の場合や記号のみはそのまま返す"""
     global _GTX_COOLDOWN_UNTIL
-    raw = (text or "").strip()
+    raw = text.strip() if isinstance(text, str) else ""
     if not raw or is_probably_japanese(raw):
         return {
             "original_text": raw,

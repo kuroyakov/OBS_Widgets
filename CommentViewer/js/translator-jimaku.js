@@ -85,14 +85,43 @@ function saveTranslationCache(rawKey, resultObj) {
   }
 }
 
+const JP_KANA_REGEX = /[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9D]/;
+const KANJI_REGEX = /[\u4E00-\u9FFF]/;
+const CHINESE_MARKER_REGEX = /[你您们这吗么谁谢请欢爱听说话语读时间个为对错还进过问题觉见开关门长电脑网书乐戏给让样东经现认识发实该无动两妳們這嗎麼沒說對聽歡樣覺喔啦吧啊呢很]/;
+const CHINESE_LONG_KANJI_REGEX = /[\u4E00-\u9FFF]{10,}/;
+const NON_CJK_FOREIGN_SCRIPT_REGEX = /[\uAC00-\uD7AF\u1100-\u11FF\u0400-\u04FF\u0600-\u06FF\u0E00-\u0E7F\u0900-\u097F]/;
+const LATIN_FOREIGN_REGEX = /[A-Za-z\u00C0-\u024F\u0370-\u03FF]/;
+
+function stripUrlsForLanguageDetection(text) {
+  return text.replace(/https?:\/\/\S+/gi, '');
+}
+
+function cleanTextForLanguageDetection(textWithoutUrls) {
+  return textWithoutUrls.replace(
+    /[0-9０-９\s!-/:-@\[-`{-~\u2026\u3000-\u3004\u3006-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65・ーｗＷwW８8]+/g,
+    ''
+  );
+}
+
+function isLikelyChineseText(text) {
+  if (typeof text !== 'string' || !text) return false;
+  const noUrl = stripUrlsForLanguageDetection(text);
+  if (JP_KANA_REGEX.test(noUrl)) return false;
+  const cleaned = cleanTextForLanguageDetection(noUrl);
+  if (!cleaned || !KANJI_REGEX.test(cleaned)) return false;
+  return CHINESE_MARKER_REGEX.test(cleaned) || CHINESE_LONG_KANJI_REGEX.test(cleaned);
+}
+
 function inferForeignLanguageFromText(text) {
-  if (!text) return 'EN';
-  if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(text)) return 'KO';
-  if (/[\u0400-\u04FF]/.test(text)) return 'RU';
-  if (/[\u0600-\u06FF]/.test(text)) return 'AR';
-  if (/[\u0E00-\u0E7F]/.test(text)) return 'TH';
-  if (/[\u4E00-\u9FFF]/.test(text) && !/[\u3040-\u309F\u30A0-\u30FF]/.test(text)) return 'ZH-CN';
-  const low = ` ${text.toLowerCase()} `;
+  if (typeof text !== 'string' || !text) return 'EN';
+  const noUrl = stripUrlsForLanguageDetection(text);
+  if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(noUrl)) return 'KO';
+  if (/[\u0400-\u04FF]/.test(noUrl)) return 'RU';
+  if (/[\u0600-\u06FF]/.test(noUrl)) return 'AR';
+  if (/[\u0E00-\u0E7F]/.test(noUrl)) return 'TH';
+  if (/[\u0900-\u097F]/.test(noUrl)) return 'HI';
+  if (isLikelyChineseText(noUrl)) return 'ZH-CN';
+  const low = ` ${noUrl.toLowerCase()} `;
   if (/[àâçéèêëîïôùûüœ]/.test(low) || /\b(tu|vous|suis|est|combien|merci|bonjour|depuis)\b/.test(low)) return 'FR';
   if (/[ñ¿¡]/.test(low) || /\b(hola|gracias|cómo|estas|muy)\b/.test(low)) return 'ES';
   if (/[äöüß]/.test(low) || /\b(ich|nicht|danke|gut)\b/.test(low)) return 'DE';
@@ -330,30 +359,28 @@ const EN_WORD_KATAKANA = {
 };
 
 function needsJapaneseTranslation(text) {
-  if (!text) return false;
-  // URLや数字・記号・w・8を除いた文字を調べる
-  const cleaned = text
-    .replace(/https?:\/\/\S+/gi, '')
-    .replace(/[0-9\s!-/:-@\[-`{-~！？。、…「」『』（）【】・ーｗwW８8]+/g, '');
+  if (typeof text !== 'string' || !text) return false;
+  const noUrl = stripUrlsForLanguageDetection(text);
+  const cleaned = cleanTextForLanguageDetection(noUrl);
   if (!cleaned) return false;
 
-  // ひらがな・カタカナ（長音「ー」や中黒「・」を除く、半角カタカナ含む）の数をカウント
-  const jpMatches = cleaned.match(/[\u3041-\u3096\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9D]/g) || [];
-  // ラテン文字（英語等）・ハングル・キリル文字の数をカウント
-  const foreignMatches = cleaned.match(/[A-Za-z\u00C0-\u024F\u0400-\u04FF\uAC00-\uD7AF]/g) || [];
+  // ひらがな・カタカナ（半角含む）を含む文は日本語として扱う（英単語・ブランド名の文字数で覆らない）
+  if (JP_KANA_REGEX.test(noUrl)) {
+    return false;
+  }
 
-  // ひらがな・カタカナが1文字も無ければ（英語・韓国語・中国語など）必ず翻訳
-  if (jpMatches.length === 0) {
+  // ハングル・キリル・アラビア・タイ・デーヴァナーガリー等の明確な外国語文字を含む場合は翻訳
+  if (NON_CJK_FOREIGN_SCRIPT_REGEX.test(cleaned)) {
     return true;
   }
-  // 英語などの外国語文字が含まれており、かつ2文字以上の英単語がある場合は翻訳
-  if (foreignMatches.length >= 2 && /[A-Za-z]{2,}/.test(cleaned)) {
-    // 日本語文字より外国語文字の方が多い場合、または英語フレーズが含まれる場合
-    if (foreignMatches.length >= jpMatches.length) {
-      return true;
-    }
+
+  // かな無しの漢字を含む文は、中国語の積極的証拠（固有字マーカーまたは10文字以上の漢字連続）がある場合のみ翻訳
+  if (KANJI_REGEX.test(cleaned)) {
+    return CHINESE_MARKER_REGEX.test(cleaned) || CHINESE_LONG_KANJI_REGEX.test(cleaned);
   }
-  return false;
+
+  // ラテン文字等（英語・欧州言語）を含む場合は翻訳。絵文字・記号のみは翻訳不要
+  return LATIN_FOREIGN_REGEX.test(cleaned);
 }
 
 function replaceRemainingEnglishWithJapanese(text) {
@@ -416,7 +443,7 @@ async function fetchGoogleTranslateDirect(text, sourceLang = 'auto') {
  * この関数の戻り値（日本語テキスト）をビュワー表示とVOICEVOX読み上げの両方に使用する。
  */
 async function convertCommentToJapanese(rawText) {
-  const trimmed = (rawText || '').trim();
+  const trimmed = (typeof rawText === 'string' ? rawText : '').trim();
   if (!trimmed || !settings.translate_enabled) {
     return { text: trimmed, isTranslated: false, lang: 'JA' };
   }
