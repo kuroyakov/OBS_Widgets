@@ -25,7 +25,7 @@ NON_CJK_FOREIGN_SCRIPT_REGEX = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u0400-\u
 LATIN_FOREIGN_REGEX = re.compile(r"[A-Za-z\u00C0-\u024F\u0370-\u03FF]")
 _URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
 _NOISE_REGEX = re.compile(
-    r"[0-9０-９\s!-/:-@\[-`{-~\u3000-\u3004\u3006-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65・ーｗＷwW８8]+"
+    r"[0-9０-９\s!-/:-@\[-`{-~\u2026\u3000-\u3004\u3006-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65・ーｗＷwW８8]+"
 )
 HAS_LETTER_REGEX = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\uAC00-\uD7AF\u4E00-\u9FFF]")
 

@@ -98,7 +98,7 @@ function stripUrlsForLanguageDetection(text) {
 
 function cleanTextForLanguageDetection(textWithoutUrls) {
   return textWithoutUrls.replace(
-    /[0-9０-９\s!-/:-@\[-`{-~\u3000-\u3004\u3006-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65・ーｗＷwW８8]+/g,
+    /[0-9０-９\s!-/:-@\[-`{-~\u2026\u3000-\u3004\u3006-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65・ーｗＷwW８8]+/g,
     ''
   );
 }
@@ -443,7 +443,7 @@ async function fetchGoogleTranslateDirect(text, sourceLang = 'auto') {
  * この関数の戻り値（日本語テキスト）をビュワー表示とVOICEVOX読み上げの両方に使用する。
  */
 async function convertCommentToJapanese(rawText) {
-  const trimmed = (rawText || '').trim();
+  const trimmed = (typeof rawText === 'string' ? rawText : '').trim();
   if (!trimmed || !settings.translate_enabled) {
     return { text: trimmed, isTranslated: false, lang: 'JA' };
   }

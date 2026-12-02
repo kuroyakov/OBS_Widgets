@@ -1,9 +1,12 @@
+import io
+import json
 import os
 import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
 
+import server.translator as translator_mod
 from server.translator import (
     infer_foreign_lang,
     is_probably_japanese,
@@ -97,11 +100,46 @@ class TestPythonTranslatorDetection(unittest.TestCase):
             "漢字十文字連続中国語",  # 10文字境界 (== 10)
             "今日天気非常良好大家一起加油",
             "今日天気非常良好，大家一起加油！",
+            "今日天気非常…良好大家一起加油",  # U+2026 を挟んだ 10文字以上
         ]
         for text in chinese_long_kanji_cases:
             with self.subTest(lang="zh-long", text=text):
                 self.assertFalse(is_probably_japanese(text))
                 self.assertEqual(infer_foreign_lang(text), "zh-CN")
+
+    def test_translate_to_japanese_translates_foreign_regressions(self):
+        cases = [
+            ("This stream is awesome!", "en", "この配信は最高です！"),
+            ("안녕하세요", "ko", "こんにちは"),
+            ("你好", "zh-CN", "こんにちは"),
+            ("今日天気非常良好大家一起加油", "zh-CN", "今日は天気がとても良いのでみんなで頑張ろう"),
+        ]
+
+        class _FakeResp:
+            def __init__(self, payload):
+                self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+            def read(self):
+                return self._buf.getvalue()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        translator_mod._TRANSLATION_CACHE.clear()
+        translator_mod._GTX_COOLDOWN_UNTIL = 0.0
+        for raw, lang, ja_text in cases:
+            with self.subTest(raw=raw, lang=lang):
+                payload = [[[ja_text, raw, None, None, 10]], None, lang]
+                with patch("server.translator.urllib.request.urlopen", return_value=_FakeResp(payload)) as mock_urlopen:
+                    res = translate_to_japanese(raw)
+                mock_urlopen.assert_called_once()
+                self.assertTrue(res["is_translated"])
+                self.assertEqual(res["detected_lang"], lang)
+                self.assertEqual(res["translated_text"], ja_text)
+        translator_mod._TRANSLATION_CACHE.clear()
 
     def test_other_foreign_languages_inference(self):
         cases = [
@@ -168,8 +206,7 @@ function createHarness(options = {}) {
     obsBridge: 0,
     fetch: [],
   };
-  const fetchImpl = options.fetchImpl || (async (url) => {
-    calls.fetch.push(url);
+  const fetchImpl = options.fetchImpl || (async () => {
     return { ok: false, status: 500, json: async () => ({}) };
   });
   const obsCallImpl = options.obsCallImpl || (async () => {
@@ -320,6 +357,7 @@ async ({ createHarness, assert }) => {
     '漢字十文字連続中国語',
     '今日天気非常良好大家一起加油',
     '今日天気非常良好，大家一起加油！',
+    '今日天気非常…良好大家一起加油',
   ]) {
     assert.strictEqual(needs(text), true, `expected ZH-CN long-kanji translation for: ${text}`);
     assert.strictEqual(infer(text), 'ZH-CN', `expected ZH-CN lang for: ${text}`);
@@ -404,6 +442,11 @@ async ({ createHarness, assert }) => {
         `unexpected translation for: ${text}`
       );
     }
+    const nonStrRes = await sandbox.convertCommentToJapanese(123);
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(nonStrRes)),
+      { text: '', isTranslated: false, lang: 'JA' }
+    );
     assert.strictEqual(externalCalled, 0, 'Japanese comments must not trigger any translation API');
   }
 
