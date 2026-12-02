@@ -48,17 +48,20 @@ def _raw_http_request(port, method, path, body=b"", headers=None, host_header=No
         conn.close()
 
 
-def _send_raw_ws_upgrade(port, path="/obs-ws", origin=None):
+def _send_raw_ws_upgrade(port, path="/obs-ws", origin=None, host=None):
     """生のソケットで WebSocket アップグレード要求を送り、(status_line, sock) を返す。"""
     sock = socket.create_connection(("127.0.0.1", port), timeout=5)
-    lines = [
-        f"GET {path} HTTP/1.1",
-        f"Host: 127.0.0.1:{port}",
+    lines = [f"GET {path} HTTP/1.1"]
+    if host is None:
+        lines.append(f"Host: 127.0.0.1:{port}")
+    elif host != "":
+        lines.append(f"Host: {host}")
+    lines.extend([
         "Upgrade: websocket",
         "Connection: Upgrade",
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
         "Sec-WebSocket-Version: 13",
-    ]
+    ])
     if origin is not None:
         lines.append(f"Origin: {origin}")
     req = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
@@ -371,36 +374,94 @@ class TestObsWsTunnelProtectionPhase2b(unittest.TestCase):
             sock.close()
             self.assertIn("403", status_line, f"Origin={origin!r} should be 403, got {status_line!r}")
 
-        allowed_origins = (
-            f"https://localhost:{self.port}",
-            f"https://127.0.0.1:{self.port}",
-            f"https://[::1]:{self.port}",
-            f"https://my-mac.local:{self.port}",
-            f"https://{'.'.join(('192', '168', '1', '50'))}:{self.port}",
-            f"https://{'.'.join(('10', '0', '0', '5'))}:{self.port}",
-            f"https://{'.'.join(('172', '16', '0', '5'))}:{self.port}",
-            f"https://169.254.1.10:{self.port}",
+        # Host が一致していても許可外ホスト・ポート不一致の Origin は 403 で拒否される
+        disallowed_matching_pairs = (
+            (f"evil.example:{self.port}", f"https://evil.example:{self.port}"),
+            (f"8.8.8.8:{self.port}", f"https://8.8.8.8:{self.port}"),
+            (f"localhost.evil.example:{self.port}", f"https://localhost.evil.example:{self.port}"),
+            (f"localhost:{self.port + 1}", f"https://localhost:{self.port + 1}"),
+            ("localhost", "https://localhost"),
         )
-        for origin in allowed_origins:
-            status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin)
+        for host, origin in disallowed_matching_pairs:
+            status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
+            sock.close()
+            self.assertIn(
+                "403",
+                status_line,
+                f"Host={host!r}, Origin={origin!r} should be 403, got {status_line!r}",
+            )
+
+        lan_192 = ".".join(("192", "168", "1", "50"))
+        lan_10 = ".".join(("10", "0", "0", "5"))
+        lan_172 = ".".join(("172", "16", "0", "5"))
+        allowed_pairs = (
+            (f"localhost:{self.port}", f"https://localhost:{self.port}"),
+            (f"127.0.0.1:{self.port}", f"https://127.0.0.1:{self.port}"),
+            (f"[::1]:{self.port}", f"https://[::1]:{self.port}"),
+            (f"my-mac.local:{self.port}", f"https://my-mac.local:{self.port}"),
+            (f"My-Mac.LOCAL:{self.port}", f"https://my-mac.local:{self.port}"),
+            (f"{lan_192}:{self.port}", f"https://{lan_192}:{self.port}"),
+            (f"{lan_10}:{self.port}", f"https://{lan_10}:{self.port}"),
+            (f"{lan_172}:{self.port}", f"https://{lan_172}:{self.port}"),
+            (f"169.254.1.10:{self.port}", f"https://169.254.1.10:{self.port}"),
+        )
+        for host, origin in allowed_pairs:
+            status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
             try:
-                self.assertIn("101", status_line, f"Origin={origin!r} should succeed, got {status_line!r}")
+                self.assertIn(
+                    "101",
+                    status_line,
+                    f"Host={host!r}, Origin={origin!r} should succeed, got {status_line!r}",
+                )
                 sock.sendall(b"ping")
                 self.assertEqual(sock.recv(16), b"ping")
             finally:
                 sock.close()
 
+    def test_obs_ws_rejects_cross_origin_host_mismatch_and_missing_host(self):
+        lan_192_a = ".".join(("192", "168", "1", "50"))
+        lan_192_b = ".".join(("192", "168", "1", "99"))
+        mismatched_cases = (
+            (f"{lan_192_a}:{self.port}", f"https://{lan_192_b}:{self.port}"),
+            (f"127.0.0.1:{self.port}", f"https://localhost:{self.port}"),
+            (f"{lan_192_a}:{self.port}", f"https://my-mac.local:{self.port}"),
+            (f"localhost:{self.port}", f"https://[::1]:{self.port}"),
+            (f"localhost:{self.port + 1}", f"https://localhost:{self.port}"),
+            ("", f"https://localhost:{self.port}"),
+        )
+        with mock.patch.object(
+            server_handler.socket,
+            "create_connection",
+            wraps=server_handler.socket.create_connection,
+        ) as mock_connect:
+            for host, origin in mismatched_cases:
+                status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
+                sock.close()
+                self.assertIn(
+                    "403",
+                    status_line,
+                    f"Host={host!r}, Origin={origin!r} should be 403, got {status_line!r}",
+                )
+            upstream_calls = [
+                c
+                for c in mock_connect.call_args_list
+                if c.args and c.args[0] == ("127.0.0.1", self.upstream.port)
+            ]
+            self.assertEqual(upstream_calls, [])
+            self.assertEqual(self.upstream._conns, [])
+
     def test_obs_ws_concurrency_limit_6_returns_503_and_releases_on_close(self):
+        host = f"localhost:{self.port}"
         origin = f"https://localhost:{self.port}"
         open_socks = []
         try:
             for i in range(6):
-                status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin)
+                status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
                 self.assertIn("101", status_line, f"Tunnel #{i+1} should succeed")
                 open_socks.append(sock)
 
             # 7本目は 503 で即切断されること
-            status_7, sock_7 = _send_raw_ws_upgrade(self.port, origin=origin)
+            status_7, sock_7 = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
             sock_7.close()
             self.assertIn("503", status_7, f"7th tunnel should be 503, got {status_7!r}")
 
@@ -411,7 +472,7 @@ class TestObsWsTunnelProtectionPhase2b(unittest.TestCase):
             # 1本閉じれば再び接続できること (finally 解放の確認)
             open_socks.pop().close()
             time.sleep(0.1)
-            status_reopen, sock_reopen = _send_raw_ws_upgrade(self.port, origin=origin)
+            status_reopen, sock_reopen = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
             try:
                 self.assertIn("101", status_reopen, f"Reopened tunnel should succeed, got {status_reopen!r}")
             finally:
@@ -424,21 +485,23 @@ class TestObsWsTunnelProtectionPhase2b(unittest.TestCase):
                     pass
 
     def test_obs_ws_upstream_failure_releases_semaphore(self):
+        host = f"localhost:{self.port}"
         origin = f"https://localhost:{self.port}"
         with mock.patch.object(server_handler, "OBS_WS_UPSTREAM_PORT", 1):
             for _ in range(server_handler.OBS_WS_MAX_TUNNELS + 2):
-                status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin)
+                status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
                 sock.close()
                 self.assertIn("502", status_line)
 
         # すべて 502 で解放されているため正規上流へ 101 で接続できる
-        status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin)
+        status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
         try:
             self.assertIn("101", status_line)
         finally:
             sock.close()
 
     def test_obs_ws_idle_timeout_disconnects_and_switches_socket_timeout(self):
+        host = f"localhost:{self.port}"
         origin = f"https://localhost:{self.port}"
         recorded_timeouts = []
         orig_select = server_handler.select.select
@@ -453,7 +516,7 @@ class TestObsWsTunnelProtectionPhase2b(unittest.TestCase):
             mock.patch.object(server_handler, "OBS_WS_IDLE_TIMEOUT", 0.2),
             mock.patch.object(server_handler.select, "select", side_effect=spy_select),
         ):
-            status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin)
+            status_line, sock = _send_raw_ws_upgrade(self.port, origin=origin, host=host)
             try:
                 self.assertIn("101", status_line)
                 sock.settimeout(3)

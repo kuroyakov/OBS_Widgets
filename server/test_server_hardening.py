@@ -22,6 +22,7 @@ if REPO_ROOT not in sys.path:
 
 from server import config as server_config  # noqa: E402
 from server import handler as server_handler  # noqa: E402
+from server import voicevox as server_voicevox  # noqa: E402
 
 
 def _http_request(url, method="GET", body=None, headers=None):
@@ -225,6 +226,97 @@ class TestServerHardeningHttp(unittest.TestCase):
             self.assertEqual(json.loads(body.decode("utf-8")), {"ok": True})
 
         self.assertEqual(called, ["dict", "none"])
+
+
+class TestVoicevoxTextLimit(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), server_handler.UnifiedWidgetHandler)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+    def _post_json(self, path, payload):
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+
+    def test_voicevox_endpoints_accept_normal_and_boundary_text(self):
+        fake_wav = b"RIFF\x00\x00\x00\x00WAVE"
+        limit = server_voicevox.MAX_VOICEVOX_TEXT_LENGTH
+        for ep in ("/api/voicevox/tts", "/api/voicevox/synthesis"):
+            for raw_text, expected_text in (
+                ("こんにちは", "こんにちは"),
+                ("あ" * limit, "あ" * limit),
+                ("  " + ("あ" * limit) + "  ", "あ" * limit),
+            ):
+                with mock.patch.object(
+                    server_handler, "synthesize_voicevox_wav", return_value=fake_wav
+                ) as mock_synth:
+                    status, content_type, body = self._post_json(ep, {"text": raw_text})
+                    self.assertEqual(status, 200, f"POST {ep} len={len(expected_text)} should be 200")
+                    self.assertIn("audio/wav", content_type)
+                    self.assertEqual(body, fake_wav)
+                    mock_synth.assert_called_once()
+                    self.assertEqual(mock_synth.call_args.kwargs["text"], expected_text)
+
+    def test_voicevox_endpoints_reject_over_limit_empty_and_non_string_without_synthesis(self):
+        over_text = "あ" * (server_voicevox.MAX_VOICEVOX_TEXT_LENGTH + 1)
+        invalid_payloads = (
+            {},
+            {"text": None},
+            {"text": ""},
+            {"text": "   \t\n  "},
+            {"text": over_text},
+            {"text": 123},
+            {"text": ["hello"]},
+            {"text": True},
+            {"text": {"a": 1}},
+        )
+        with mock.patch.object(server_handler, "synthesize_voicevox_wav") as mock_synth:
+            for ep in ("/api/voicevox/tts", "/api/voicevox/synthesis"):
+                for payload in invalid_payloads:
+                    status, _, raw_body = self._post_json(ep, payload)
+                    self.assertEqual(status, 400, f"POST {ep} with {payload!r} should be 400")
+                    data = json.loads(raw_body.decode("utf-8"))
+                    self.assertIn("error", data)
+                    if payload.get("text") == over_text:
+                        self.assertIn(str(server_voicevox.MAX_VOICEVOX_TEXT_LENGTH), data["error"])
+            mock_synth.assert_not_called()
+
+    def test_voicevox_text_limit_uses_production_constant_and_guards_direct_call(self):
+        fake_wav = b"RIFF\x00\x00\x00\x00WAVE"
+        with mock.patch.object(server_voicevox, "MAX_VOICEVOX_TEXT_LENGTH", 10):
+            with mock.patch.object(
+                server_handler, "synthesize_voicevox_wav", return_value=fake_wav
+            ) as mock_synth:
+                status_ok, _, body_ok = self._post_json("/api/voicevox/tts", {"text": "あ" * 10})
+                self.assertEqual(status_ok, 200)
+                self.assertEqual(body_ok, fake_wav)
+                mock_synth.assert_called_once()
+
+            with mock.patch.object(server_handler, "synthesize_voicevox_wav") as mock_synth_reject:
+                status_ng, _, _ = self._post_json("/api/voicevox/tts", {"text": "あ" * 11})
+                self.assertEqual(status_ng, 400)
+                mock_synth_reject.assert_not_called()
+
+            with mock.patch("urllib.request.urlopen") as mock_urlopen:
+                with self.assertRaises(ValueError):
+                    server_voicevox.synthesize_voicevox_wav("あ" * 11)
+                mock_urlopen.assert_not_called()
 
 
 if __name__ == "__main__":

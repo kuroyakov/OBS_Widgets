@@ -14,6 +14,7 @@ from .config import load_twitch_config
 
 DEFAULT_VOICEVOX_URL = "http://127.0.0.1:50021"
 ENV_ALLOW_PRIVATE_VOICEVOX_URL = "OBS_WIDGETS_ALLOW_PRIVATE_VOICEVOX_URL"
+MAX_VOICEVOX_TEXT_LENGTH = 1000
 
 
 def validate_voicevox_url(url, allow_private=None):
@@ -65,6 +66,27 @@ def validate_voicevox_url(url, allow_private=None):
                 raise ValueError(f"voicevox_url に許可されていないホストです: {host!r}")
 
     return raw.rstrip("/")
+
+
+def validate_voicevox_text(text, max_length=None):
+    """VOICEVOX 合成用テキストを検証し、前後空白を除いた文字列を返す (Issue #98)。
+
+    - 未指定 (None)・空白のみは拒否
+    - 文字列以外の型は拒否
+    - トリム後文字数が max_length (既定 MAX_VOICEVOX_TEXT_LENGTH) を超える場合は拒否
+    """
+    if max_length is None:
+        max_length = MAX_VOICEVOX_TEXT_LENGTH
+    if text is None:
+        raise ValueError("text が空です")
+    if not isinstance(text, str):
+        raise ValueError("text は文字列で指定してください")
+    normalized = text.strip()
+    if not normalized:
+        raise ValueError("text が空です")
+    if len(normalized) > max_length:
+        raise ValueError(f"text は {max_length} 文字以内で指定してください")
+    return normalized
 
 
 def get_voicevox_base_url(config=None):
@@ -124,6 +146,7 @@ def synthesize_voicevox_wav(
     intonation_scale=1.0,
     config=None
 ):
+    text = validate_voicevox_text(text)
     base_url = get_voicevox_base_url(config)
     query_params = urllib.parse.urlencode({"text": text, "speaker": int(speaker_id)})
     query_url = f"{base_url}/audio_query?{query_params}"
