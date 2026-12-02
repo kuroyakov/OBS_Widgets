@@ -150,6 +150,7 @@ except ImportError as e:
 from .voicevox import (
     fetch_voicevox_speakers,
     synthesize_voicevox_wav,
+    validate_voicevox_text,
     validate_voicevox_url
 )
 from .youtube_chat import YOUTUBE_MANAGER, validate_youtube_handle
@@ -1125,16 +1126,19 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         return config.get("obs_password", "") or read_env_local_obs_password()
 
     def _is_valid_obs_ws_origin(self):
-        """/obs-ws トンネル接続時の Origin を厳密に検証する (Issue #52)。
+        """/obs-ws トンネル接続時の Origin を厳密に検証する (Issue #52 / #98)。
 
         CORS 用の _origin_is_allowed() とは異なり、以下をすべて満たす場合のみ許可する:
         1. Origin ヘッダ必須（未指定・空文字・"null" は拒否）
         2. スキームが https のみ
         3. ポートが自サーバーの待受ポートと一致（明示なし時は 443）
         4. ホストが localhost / *.local / ループバック・プライベート・リンクローカル IP のいずれか
+        5. Origin がリクエスト先 (https + Host ヘッダ) と同一オリジンであること (_is_same_request_origin による照合、Issue #98)
         """
         origin = (self.headers.get("Origin") or "").strip()
         if not origin or origin.lower() == "null":
+            return False
+        if not self._is_same_request_origin(origin):
             return False
         try:
             parsed = urllib.parse.urlparse(origin)
@@ -3131,9 +3135,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         # 7. VOICEVOX 音声合成 (WAVバイナリ返却)
         if parsed.path in ("/api/voicevox/tts", "/api/voicevox/synthesis"):
-            text = (req_data.get("text") or "").strip()
-            if not text:
-                self.send_json({"error": "text が空です"}, 400)
+            try:
+                text = validate_voicevox_text(req_data.get("text"))
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
                 return
 
             config = load_twitch_config()
