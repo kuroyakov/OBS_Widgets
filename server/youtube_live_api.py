@@ -11,7 +11,7 @@ Google OAuth 2.0 認可、YouTube Data API v3 によるチャンネル既存ス�
 - クライアント資格情報 (youtube_api_client_secret.json) と状態 (youtube_api_state.json) が
   揃っていない状態では完全に不活性（外部 API 未呼出）とする。
 - アクセストークンはメモリキャッシュ専用とし、状態ファイルには永続化しない。
-- ストリームキー (streamName) および RTMPS URL は取得・保存・返却・ログ出力しない。
+- ストリームキー (streamName) および RTMPS URL は保存・返却・表示・ログ出力しない。
 - 定期ポーリングによる配信状態推測は行わない。
 """
 
