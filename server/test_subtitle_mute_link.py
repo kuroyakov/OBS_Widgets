@@ -51,6 +51,13 @@ class _FakeObsClient:
         self.get_canvas_list_hook = None
         self.connected_event = threading.Event()
         self.reconcile_done_event = threading.Event()
+        self.closed_event = threading.Event()
+        self._sync_cond = threading.Condition()
+        self._pushed_event_seq = 0
+        self._in_flight_event_seq = None
+        self._processed_event_seq = 0
+        self._mutation_seq = 0
+        self._completed_mutation_seq = 0
 
     def connect(self):
         if self.connect_hook is not None:
@@ -62,26 +69,76 @@ class _FakeObsClient:
         self.closed = True
         self.connected = False
         self.events.put(None)
+        self.closed_event.set()
+        with self._sync_cond:
+            self._sync_cond.notify_all()
 
     def push_event(self, event_type, event_data):
-        self.events.put({
-            "op": 5,
-            "d": {
-                "eventType": event_type,
-                "eventData": event_data,
+        with self._sync_cond:
+            self._pushed_event_seq += 1
+            seq = self._pushed_event_seq
+        self.events.put((
+            seq,
+            {
+                "op": 5,
+                "d": {
+                    "eventType": event_type,
+                    "eventData": event_data,
+                },
             },
-        })
+        ))
+        return seq
+
+    def wait_event_processed(self, seq, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        with self._sync_cond:
+            while self._processed_event_seq < seq:
+                if self.closed:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._sync_cond.wait(timeout=remaining)
+            return True
+
+    def wait_condition_settled(self, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        with self._sync_cond:
+            while not (
+                predicate()
+                and self.reconcile_done_event.is_set()
+                and self._completed_mutation_seq == self._mutation_seq
+            ):
+                if self.closed:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._sync_cond.wait(timeout=remaining)
+            return True
 
     def poll_message(self, timeout=0.5):
-        self.reconcile_done_event.set()
+        with self._sync_cond:
+            self.reconcile_done_event.set()
+            if self._in_flight_event_seq is not None:
+                self._processed_event_seq = max(
+                    self._processed_event_seq,
+                    self._in_flight_event_seq,
+                )
+                self._in_flight_event_seq = None
+            self._completed_mutation_seq = self._mutation_seq
+            self._sync_cond.notify_all()
         if self.closed:
             raise ObsWsError("WebSocket が切断されました")
         try:
-            msg = self.events.get(timeout=timeout)
+            item = self.events.get(timeout=timeout)
         except queue.Empty:
             return None
-        if msg is None:
+        if item is None:
             raise ObsWsError("WebSocket が切断されました")
+        seq, msg = item
+        with self._sync_cond:
+            self._in_flight_event_seq = seq
         return msg
 
     def get_input_mute(self, input_name):
@@ -182,7 +239,9 @@ class _FakeObsClient:
                 )
             for item in target_dict[scene_name]:
                 if item["sceneItemId"] == item_id:
-                    item["sceneItemEnabled"] = enabled
+                    with self._sync_cond:
+                        item["sceneItemEnabled"] = enabled
+                        self._mutation_seq += 1
                     return {}
             raise ObsWsError(
                 f"SetSceneItemEnabled が失敗しました: code=600 No scene item {item_id}",
@@ -807,19 +866,21 @@ class TestSubtitleMuteLinkServiceUnit(unittest.TestCase):
 
                 # 対象外マイクのイベントは無視
                 c1.mutes["Mic B"] = True
-                c1.push_event("InputMuteStateChanged", {"inputName": "Mic B", "inputMuted": True})
-                time.sleep(0.1)
+                seq_ignored = c1.push_event("InputMuteStateChanged", {"inputName": "Mic B", "inputMuted": True})
+                self.assertTrue(c1.wait_event_processed(seq_ignored))
                 self.assertTrue(c1.scenes["Scene 1"][0]["sceneItemEnabled"])
 
                 # 対象マイクのミュートイベントで非表示
                 c1.mutes["Mic A"] = True
-                c1.push_event("InputMuteStateChanged", {"inputName": "Mic A", "inputMuted": True})
-                self.assertTrue(_wait_until(lambda: not c1.scenes["Scene 1"][0]["sceneItemEnabled"]))
+                seq_hide = c1.push_event("InputMuteStateChanged", {"inputName": "Mic A", "inputMuted": True})
+                self.assertTrue(c1.wait_event_processed(seq_hide))
+                self.assertFalse(c1.scenes["Scene 1"][0]["sceneItemEnabled"])
 
                 # 解除イベントで復帰
                 c1.mutes["Mic A"] = False
-                c1.push_event("InputMuteStateChanged", {"inputName": "Mic A", "inputMuted": False})
-                self.assertTrue(_wait_until(lambda: c1.scenes["Scene 1"][0]["sceneItemEnabled"]))
+                seq_show = c1.push_event("InputMuteStateChanged", {"inputName": "Mic A", "inputMuted": False})
+                self.assertTrue(c1.wait_event_processed(seq_show))
+                self.assertTrue(c1.scenes["Scene 1"][0]["sceneItemEnabled"])
                 self.assertEqual(sml.load_hidden_state(state_path), [])
 
                 # 対象マイクを変更して reconfigure -> 旧接続を閉じて再構成
@@ -897,9 +958,10 @@ class TestSubtitleMuteLinkServiceUnit(unittest.TestCase):
             )
             try:
                 self.assertTrue(svc.start())
+                self.assertTrue(_wait_until(lambda: len(clients) >= 2, timeout=3.0))
                 self.assertTrue(
-                    _wait_until(
-                        lambda: len(clients) >= 2 and clients[1].scenes["Scene 1"][0]["sceneItemEnabled"],
+                    clients[1].wait_condition_settled(
+                        lambda: clients[1].scenes["Scene 1"][0]["sceneItemEnabled"],
                         timeout=3.0,
                     )
                 )
@@ -946,8 +1008,9 @@ class TestSubtitleMuteLinkServiceUnit(unittest.TestCase):
 
                 stopper = threading.Thread(target=svc.stop)
                 stopper.start()
-                # connect() が戻る直前に stop_event が立っている状態を再現
-                time.sleep(0.05)
+                # _stop_worker_locked() が stop_event.set() の直後に client.close() を呼ぶため、
+                # closed_event で stop_event 設定完了を待ってから connect() を解放する
+                self.assertTrue(obs.closed_event.wait(timeout=2.0))
                 release_connect.set()
                 stopper.join(timeout=3.0)
 
