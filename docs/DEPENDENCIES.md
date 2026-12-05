@@ -55,7 +55,6 @@ python3 tools/sbom_audit.py --generate-sbom
 | `www.googleapis.com` | YouTube Data API v3（チャンネル確認・既存ストリーム一覧・枠作成/紐づけ・動画カテゴリ取得/更新） | **OAuth Bearer Token** | `server/youtube_live_api.py` | API 障害・クォータ超過時は YouTube Studio からの手動作成・手動カテゴリ変更へ暫定退避を案内。 |
 | `translate.googleapis.com` | 非公式 Google 翻訳エンドポイント | **チャット本文・発話テキスト**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js`, `jimakuChan-auto-lang/manifest.json`, `jimakuChan-auto-lang/page_bridge.js` | 機密情報を含むテキストを流さないよう注意喚起。障害時は翻訳機能をオフにする。 |
 | `api.mymemory.translated.net` | MyMemory 翻訳 API（フォールバック） | **チャット本文**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js` | 第三者公開翻訳 DB に送信される点に留意。不要時は翻訳機能オフを案内。 |
-| `decapi.me` | Twitch ユーザーアバター URL 取得 | Twitch ログイン名のみ（認証なし） | `CommentViewer/js/feed-renderer.js` | 外部サードパーティ API。事案・停止時はアバター表示がフォールバックアイコンになる。 |
 | `sayonari.github.io` | 音声認識字幕ちゃん (v2) ホスト | Chrome 拡張のコンテンツスクリプト注入先 | `jimakuChan-auto-lang/manifest.json`, `content.js`, `page_bridge.js` | 字幕ちゃん側の DOM 変更やドメイン事案時は拡張機能を無効化するよう案内。 |
 | `www.sayonari.com` | 音声認識字幕ちゃん (v1) ホスト | Chrome 拡張のコンテンツスクリプト注入先 | `jimakuChan-auto-lang/manifest.json`, `content.js`, `page_bridge.js` | 同上。 |
 | `cdn.jsdelivr.net` | `obs-websocket-js` の配信元 | スクリプト取得のみ（SRI 付き） | 各ウィジェット HTML（上記参照） | CDN 事案時は SRI により自動ブロック。必要に応じローカル同梱へ切替。 |
