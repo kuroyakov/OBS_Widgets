@@ -63,6 +63,7 @@ from .twitch_api import (
     get_broadcaster_id_by_login,
     register_eventsub_subscriptions,
     search_twitch_categories,
+    resolve_twitch_user_avatar,
 )
 try:
     from .translator import translate_to_japanese
@@ -1670,6 +1671,22 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "first は 1〜50 の整数で指定してください。"}, 400)
                     return
             res_data, code = search_twitch_categories(q, first=first)
+            self.send_json(res_data, code)
+            return
+
+        # 1-C. Twitch ユーザーアバター解決プロキシ (Issue #106)
+        if parsed.path == "/api/twitch/avatar":
+            if not self._require_strict_write_access():
+                return
+            raw_query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            login_list = raw_query.get("login")
+            if not login_list:
+                self.send_json({"error": "login を指定してください。"}, 400)
+                return
+            if len(login_list) > 1:
+                self.send_json({"error": "login は 1 つだけ指定してください。"}, 400)
+                return
+            res_data, code = resolve_twitch_user_avatar(login_list[0])
             self.send_json(res_data, code)
             return
 

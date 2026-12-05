@@ -83,33 +83,51 @@ function getAvatarInitial(name) {
   return clean ? Array.from(clean)[0] : String(name).charAt(0);
 }
 
-// Twitch ユーザーのアバター画像キャッシュ (login -> url)
+// Twitch ユーザーのアバター画像キャッシュ (login -> url | null) と in-flight 共有
 const twitchAvatarCache = new Map();
+const twitchAvatarInflight = new Map();
 
 async function getTwitchUserAvatarUrl(userLogin) {
   if (!userLogin) return null;
   const login = String(userLogin).trim().toLowerCase().replace(/^@/, '');
-  if (!login || login === 'anonymous' || login === 'user') return null;
+  if (!login || login === 'anonymous' || login === 'user' || !/^[a-z0-9_]{1,25}$/.test(login)) {
+    return null;
+  }
 
   if (twitchAvatarCache.has(login)) {
     return twitchAvatarCache.get(login);
   }
+  if (twitchAvatarInflight.has(login)) {
+    return twitchAvatarInflight.get(login);
+  }
 
-  // 1. DecAPI による高速アバターURL取得 (CORS許可・OAuth不要・Twitch公式CDN URLを返却)
-  try {
-    const res = await fetch(`https://decapi.me/twitch/avatar/${encodeURIComponent(login)}`, {
-      signal: AbortSignal.timeout(2200)
-    });
-    if (res.ok) {
-      const url = (await res.text()).trim();
-      if (url && /^https?:\/\//i.test(url) && !url.includes('User not found') && !url.includes('error')) {
+  const promise = (async () => {
+    try {
+      const fetcher = (typeof authFetch === 'function') ? authFetch : fetch;
+      const res = await fetcher(`${API_BASE}/api/twitch/avatar?login=${encodeURIComponent(login)}`, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data || data.status !== 'ok') return null;
+      if (data.found === false) {
+        twitchAvatarCache.set(login, null);
+        return null;
+      }
+      const url = typeof data.avatar_url === 'string' ? data.avatar_url.trim() : '';
+      if (url && isSafeImageUrl(url)) {
         twitchAvatarCache.set(login, url);
         return url;
       }
-    }
-  } catch (e) {}
+    } catch (e) {}
+    return null;
+  })().finally(() => {
+    twitchAvatarInflight.delete(login);
+  });
 
-  return null;
+  twitchAvatarInflight.set(login, promise);
+  return promise;
 }
 
 function createUserAvatarElement(userName, userColor, avatarUrl, userLogin, platform) {
@@ -305,13 +323,11 @@ async function processIncomingChatInternal({
   const ledgerUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
   reportUserVisitAsync(platform, ledgerUserId, userName, messageId);
 
-  // Twitch でアバター未取得なら事前フェッチ（キャッシュがあれば即座にURLが入る）
+  // Twitch でアバター未取得ならキャッシュ済みURLのみ即適用（未キャッシュ時は createUserAvatarElement で非同期取得）
   if (platform === 'twitch' && !avatarUrl) {
-    const login = userLogin || userName;
-    if (login) {
-      try {
-        avatarUrl = await getTwitchUserAvatarUrl(login);
-      } catch (e) {}
+    const login = String(userLogin || userName || '').trim().toLowerCase().replace(/^@/, '');
+    if (login && twitchAvatarCache.has(login)) {
+      avatarUrl = twitchAvatarCache.get(login);
     }
   }
 
@@ -503,13 +519,11 @@ async function handleIncomingAlert({
     if (m) effectiveUserName = m[1].trim();
   }
 
-  // Twitch アバターの遅延取得
+  // Twitch でアバター未取得ならキャッシュ済みURLのみ即適用（未キャッシュ時は createUserAvatarElement で非同期取得）
   if (platform === 'twitch' && !avatarUrl) {
-    const login = userLogin || effectiveUserName;
-    if (login) {
-      try {
-        avatarUrl = await getTwitchUserAvatarUrl(login);
-      } catch (e) {}
+    const login = String(userLogin || effectiveUserName || '').trim().toLowerCase().replace(/^@/, '');
+    if (login && twitchAvatarCache.has(login)) {
+      avatarUrl = twitchAvatarCache.get(login);
     }
   }
 

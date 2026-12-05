@@ -307,19 +307,6 @@
       ]
     },
     {
-      "bom-ref": "service:decapi.me",
-      "name": "decapi.me",
-      "endpoints": [
-        "https://decapi.me"
-      ],
-      "properties": [
-        {
-          "name": "obs_widgets:used_in",
-          "value": "CommentViewer/js/feed-renderer.js"
-        }
-      ]
-    },
-    {
       "bom-ref": "service:eventsub.wss.twitch.tv",
       "name": "eventsub.wss.twitch.tv",
       "endpoints": [

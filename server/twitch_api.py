@@ -7,6 +7,9 @@ Twitch Helix API ＆ OAuth 連携モジュール (server/twitch_api.py)
 """
 
 import json
+import re
+import threading
+import time
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -306,3 +309,172 @@ def register_eventsub_subscriptions(session_id, b_id, user_id, config):
             "error": res_data.get("error") if code not in (200, 202) else None
         })
     return results
+
+
+_TWITCH_LOGIN_RE = re.compile(r"^[a-z0-9_]{1,25}$")
+_AVATAR_POSITIVE_TTL_SEC = 6 * 3600
+_AVATAR_NEGATIVE_TTL_SEC = 10 * 60
+_AVATAR_CACHE_MAX_ENTRIES = 1000
+
+_avatar_cache_lock = threading.Lock()
+_avatar_cache = {}
+_avatar_inflight = {}
+
+
+def clear_twitch_avatar_cache():
+    """テスト・再設定用: Twitch アバターインメモリキャッシュを初期化する。"""
+    with _avatar_cache_lock:
+        _avatar_cache.clear()
+        _avatar_inflight.clear()
+
+
+def normalize_twitch_login(raw_login):
+    """Twitch ログイン名を正規化・検証する。不正時は (None, error_message) を返す。"""
+    if not isinstance(raw_login, str):
+        return None, "login は文字列で指定してください。"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_login):
+        return None, "login に制御文字は指定できません。"
+    login = raw_login.strip().lower()
+    if not login or not _TWITCH_LOGIN_RE.match(login):
+        return None, "login は英数字・アンダースコア (1〜25文字) で指定してください。"
+    return login, None
+
+
+def _store_avatar_cache_locked(login, *, avatar_url, found, expires_at):
+    if login in _avatar_cache:
+        del _avatar_cache[login]
+    while len(_avatar_cache) >= _AVATAR_CACHE_MAX_ENTRIES:
+        oldest_key = next(iter(_avatar_cache))
+        del _avatar_cache[oldest_key]
+    _avatar_cache[login] = {
+        "avatar_url": avatar_url,
+        "found": found,
+        "expires_at": expires_at,
+    }
+
+
+def resolve_twitch_user_avatar(raw_login, config=None, clock=time.monotonic):
+    """Twitch Helix users API からユーザーのアバター画像 URL を解決する。
+
+    - 成功 (ユーザー存在): ({"status": "ok", ..., "found": True}, 200) を 6 時間キャッシュ
+    - 未存在 (data: []): ({"status": "ok", ..., "found": False}, 200) を 10 分ネガティブキャッシュ
+    - 一時エラー (未設定/401/429/5xx/タイムアウト): degraded 200 を返しキャッシュしない
+    """
+    login, err_msg = normalize_twitch_login(raw_login)
+    if login is None:
+        return {"error": err_msg}, 400
+
+    with _avatar_cache_lock:
+        now = clock()
+        entry = _avatar_cache.get(login)
+        if entry is not None:
+            if now < entry["expires_at"]:
+                return {
+                    "status": "ok",
+                    "login": login,
+                    "avatar_url": entry["avatar_url"],
+                    "found": entry["found"],
+                    "cached": True,
+                }, 200
+            del _avatar_cache[login]
+
+        inflight = _avatar_inflight.get(login)
+        if inflight is None:
+            ev = threading.Event()
+            holder = {}
+            _avatar_inflight[login] = (ev, holder)
+            is_leader = True
+        else:
+            ev, holder = inflight
+            is_leader = False
+
+    if not is_leader:
+        ev.wait(timeout=10.0)
+        shared = holder.get("res")
+        if shared is not None:
+            body, code = shared
+            return dict(body), code
+        return {
+            "status": "degraded",
+            "login": login,
+            "avatar_url": None,
+            "found": None,
+            "cached": False,
+            "reason": "twitch_unavailable",
+        }, 200
+
+    try:
+        try:
+            data, code = twitch_request(
+                f"users?login={urllib.parse.quote(login)}",
+                "GET",
+                config=config,
+            )
+        except Exception:
+            data, code = {"error": "twitch_request_failed"}, 500
+
+        if code == 200 and isinstance(data, dict) and isinstance(data.get("data"), list):
+            users = data["data"]
+            if len(users) > 0 and isinstance(users[0], dict):
+                raw_url = users[0].get("profile_image_url")
+                avatar_url = (
+                    raw_url.strip()
+                    if isinstance(raw_url, str) and raw_url.strip().startswith("https://")
+                    else None
+                )
+                with _avatar_cache_lock:
+                    _store_avatar_cache_locked(
+                        login,
+                        avatar_url=avatar_url,
+                        found=True,
+                        expires_at=clock() + _AVATAR_POSITIVE_TTL_SEC,
+                    )
+                result = (
+                    {
+                        "status": "ok",
+                        "login": login,
+                        "avatar_url": avatar_url,
+                        "found": True,
+                        "cached": False,
+                    },
+                    200,
+                )
+            else:
+                with _avatar_cache_lock:
+                    _store_avatar_cache_locked(
+                        login,
+                        avatar_url=None,
+                        found=False,
+                        expires_at=clock() + _AVATAR_NEGATIVE_TTL_SEC,
+                    )
+                result = (
+                    {
+                        "status": "ok",
+                        "login": login,
+                        "avatar_url": None,
+                        "found": False,
+                        "cached": False,
+                    },
+                    200,
+                )
+        else:
+            result = (
+                {
+                    "status": "degraded",
+                    "login": login,
+                    "avatar_url": None,
+                    "found": None,
+                    "cached": False,
+                    "reason": "twitch_unavailable",
+                },
+                200,
+            )
+
+        holder["res"] = result
+        return dict(result[0]), result[1]
+    finally:
+        with _avatar_cache_lock:
+            current = _avatar_inflight.get(login)
+            if current is not None and current[0] is ev:
+                del _avatar_inflight[login]
+        ev.set()
