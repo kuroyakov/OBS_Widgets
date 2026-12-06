@@ -54,6 +54,7 @@ _RESTORE_FILE_COUNT = 2
 _OFF_STREAM_SEEN_MAX = 500
 
 _lock = threading.Lock()
+_restore_lock = threading.Lock()
 _session_open = False
 _seen_ids = set()
 _off_stream_seen_ids = OrderedDict()
@@ -124,26 +125,20 @@ def _twitch_stream_is_live():
     return len(streams) > 0
 
 
-def _restore_state_locked():
-    """再起動時に直近のログ末尾からセッション状態を復元する (Issue #179)。
+def _read_restore_candidate():
+    """再起動時に直近のログ末尾から復元候補の id リストを読み取る (Issue #179)。
 
     最後に記録された stream マーカーが start で、その時刻が
-    _RESTORE_MAX_AGE 以内ならセッションを開いた状態に戻し、その
-    セッション内のレコード id を重複排除用に復元する。
-    ただし Twitch API で現在オフラインと確認できた場合は、終了マーカーの
-    取りこぼしと判断して復元しない。Twitch の状態が判定不能な場合は復元
-    する (フォールバック方針はモジュール docstring を参照)。
-    呼び出し側で _lock を保持していること。
+    _RESTORE_MAX_AGE 以内なら、そのセッション内のレコード id リストを返す。
+    復元対象がなければ None を返す。
     """
-    global _session_open, _state_restored
-    _state_restored = True
     try:
         names = sorted(
             n for n in os.listdir(LOG_DIR)
             if n.startswith("feed-") and n.endswith(".jsonl")
         )
     except OSError:
-        return
+        return None
     entries = []
     for name in names[-_RESTORE_FILE_COUNT:]:
         try:
@@ -163,25 +158,55 @@ def _restore_state_locked():
             elif e.get("event") == "end":
                 last_start_idx = -1
     if last_start_idx < 0:
-        return
+        return None
     if not _ts_is_recent(entries[last_start_idx].get("ts")):
-        return
-    if _twitch_stream_is_live() is False:
-        # 終了マーカーを取りこぼした start: Twitch はオフラインなので
-        # 復元しない (配信外の記録が混入するのを防ぐ)。
-        print("feed_log: 未クローズの start がありますが Twitch はオフラインのためセッションを復元しません")
-        return
-    _session_open = True
-    for e in entries[last_start_idx + 1:]:
-        if isinstance(e, dict) and e.get("id"):
-            _seen_ids.add(str(e["id"]))
+        return None
+    return [
+        str(e["id"])
+        for e in entries[last_start_idx + 1:]
+        if isinstance(e, dict) and e.get("id")
+    ]
+
+
+def _ensure_state_restored():
+    """初回のみログ末尾からセッション状態を復元する。
+
+    Twitch API で現在オフラインと確認できた場合は、終了マーカーの
+    取りこぼしと判断して復元しない。外部通信 (_twitch_stream_is_live) は
+    _lock を保持せずに実行し、結果の反映のみ _lock 内で原子的に行う。
+    """
+    global _session_open, _state_restored
+    with _lock:
+        if _state_restored:
+            return
+    with _restore_lock:
+        with _lock:
+            if _state_restored:
+                return
+        candidate_ids = _read_restore_candidate()
+        if candidate_ids is None:
+            with _lock:
+                _state_restored = True
+            return
+        if _twitch_stream_is_live() is False:
+            # 終了マーカーを取りこぼした start: Twitch はオフラインなので
+            # 復元しない (配信外の記録が混入するのを防ぐ)。
+            print("feed_log: 未クローズの start がありますが Twitch はオフラインのためセッションを復元しません")
+            with _lock:
+                _state_restored = True
+            return
+        with _lock:
+            _state_restored = True
+            if not _session_open:
+                _session_open = True
+                for cid in candidate_ids:
+                    _seen_ids.add(cid)
 
 
 def session_open():
     """現在のセッション状態を返す。未復元なら復元してから返す。"""
+    _ensure_state_restored()
     with _lock:
-        if not _state_restored:
-            _restore_state_locked()
         return _session_open
 
 
@@ -194,9 +219,8 @@ def record_events(records):
     recorded = 0
     if not isinstance(records, list):
         return 0
+    _ensure_state_restored()
     with _lock:
-        if not _state_restored:
-            _restore_state_locked()
         for rec in records:
             try:
                 if not isinstance(rec, dict):

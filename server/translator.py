@@ -7,6 +7,7 @@
 import re
 import time
 import json
+import threading
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -32,6 +33,7 @@ HAS_LETTER_REGEX = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\uAC00-\uD7AF\u
 # 翻訳キャッシュ（最大300件）と GTX 429 レート制限クールダウン管理
 _TRANSLATION_CACHE = OrderedDict()
 _TRANSLATION_CACHE_MAX = 300
+_CACHE_LOCK = threading.Lock()
 _GTX_COOLDOWN_UNTIL = 0.0
 
 
@@ -112,10 +114,11 @@ def is_valid_japanese_translation(original_text, translated_text):
 
 
 def _save_cache(raw_text, result_dict):
-    _TRANSLATION_CACHE[raw_text] = result_dict
-    _TRANSLATION_CACHE.move_to_end(raw_text)
-    while len(_TRANSLATION_CACHE) > _TRANSLATION_CACHE_MAX:
-        _TRANSLATION_CACHE.popitem(last=False)
+    with _CACHE_LOCK:
+        _TRANSLATION_CACHE[raw_text] = result_dict
+        _TRANSLATION_CACHE.move_to_end(raw_text)
+        while len(_TRANSLATION_CACHE) > _TRANSLATION_CACHE_MAX:
+            _TRANSLATION_CACHE.popitem(last=False)
 
 
 def translate_to_japanese(text):
@@ -131,9 +134,10 @@ def translate_to_japanese(text):
         }
 
     # 0. キャッシュヒット時は外部APIを叩かず即返却（429防止）
-    if raw in _TRANSLATION_CACHE:
-        _TRANSLATION_CACHE.move_to_end(raw)
-        return _TRANSLATION_CACHE[raw]
+    with _CACHE_LOCK:
+        if raw in _TRANSLATION_CACHE:
+            _TRANSLATION_CACHE.move_to_end(raw)
+            return _TRANSLATION_CACHE[raw]
 
     detected_source = infer_foreign_lang(raw)
     now = time.time()

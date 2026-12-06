@@ -169,14 +169,15 @@ class YouTubeLiveChatManager:
     def _mark_seen(self, item_id):
         if not item_id:
             return False
-        if item_id in self.seen_ids:
-            return True
-        self.seen_ids.add(item_id)
-        self.seen_order.append(item_id)
-        if len(self.seen_order) > 500:
-            oldest = self.seen_order.pop(0)
-            self.seen_ids.discard(oldest)
-        return False
+        with self.lock:
+            if item_id in self.seen_ids:
+                return True
+            self.seen_ids.add(item_id)
+            self.seen_order.append(item_id)
+            if len(self.seen_order) > 500:
+                oldest = self.seen_order.pop(0)
+                self.seen_ids.discard(oldest)
+            return False
 
     def _append_event(self, payload):
         with self.lock:

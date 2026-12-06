@@ -905,9 +905,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
     def log_message(self, format, *args):
         # OAuth コールバックの認可コード・state がログに残らないようクエリ部をマスクする
-        if args and isinstance(args[0], str) and "/api/youtube/callback?" in args[0]:
+        if args and isinstance(args[0], str) and "/callback?" in args[0]:
             masked_line = re.sub(
-                r"(/api/youtube/callback)\?[^\s]+",
+                r"([^\s?]+/callback)\?[^\s]+",
                 r"\1?<redacted>",
                 args[0],
             )
