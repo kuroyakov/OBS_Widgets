@@ -21,6 +21,24 @@
     'https://www.sayonari.com'
   ]);
 
+  function updateAuthErrorHintForResponse(method, path, res) {
+    const isUnauthenticatedRoute = method === 'GET' && path === '/api/subtitle/lang';
+    if (isUnauthenticatedRoute || !res) {
+      return;
+    }
+    const prevHint = authErrorHint;
+    if (res.ok) {
+      authErrorHint = '';
+    } else if (res.errorType === 'no_token' || res.errorType === 'unauthorized') {
+      authErrorHint = '要トークン設定';
+    } else if (res.errorType === 'forbidden') {
+      authErrorHint = '接続拒否403';
+    }
+    if (authErrorHint !== prevHint) {
+      tickLocalCountdown();
+    }
+  }
+
   function bgRequest(method, path, bodyObj) {
     return new Promise((resolve) => {
       try {
@@ -41,7 +59,9 @@
             resolve({ ok: false, status: 0, errorType: 'runtime_error', data: null });
             return;
           }
-          resolve(response || { ok: false, status: 0, errorType: 'empty_response', data: null });
+          const resolved = response || { ok: false, status: 0, errorType: 'empty_response', data: null };
+          updateAuthErrorHintForResponse(method, path, resolved);
+          resolve(resolved);
         });
       } catch (e) {
         resolve({ ok: false, status: 0, errorType: 'runtime_error', data: null });
@@ -441,7 +461,6 @@
   async function syncServerSubtitleLang() {
     const res = await bgRequest('GET', '/api/subtitle/lang');
     if (res.ok && res.data) {
-      authErrorHint = '';
       const data = res.data;
       const serverLang = normalizeLang(data.lang || 'en');
       const serverTsMs = Number(data.last_foreign_comment_ts || 0) * 1000;
@@ -460,15 +479,6 @@
       } else {
         updateBadgeUI('en', 0);
       }
-      return;
-    }
-
-    if (res.errorType === 'unauthorized') {
-      authErrorHint = '要トークン設定';
-    } else if (res.errorType === 'forbidden') {
-      authErrorHint = '接続拒否403';
-    } else {
-      authErrorHint = '';
     }
   }
 

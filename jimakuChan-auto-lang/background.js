@@ -57,6 +57,11 @@
     }
 
     const { serverPort, apiToken } = await loadSettings();
+    const requiresToken = !(method === 'GET' && path === '/api/subtitle/lang');
+    if (requiresToken && !apiToken) {
+      return { ok: false, status: 0, errorType: 'no_token', data: null };
+    }
+
     const url = `http://localhost:${serverPort}${path}`;
     const headers = {};
     if (apiToken) {
