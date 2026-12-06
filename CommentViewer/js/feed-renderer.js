@@ -83,9 +83,37 @@ function getAvatarInitial(name) {
   return clean ? Array.from(clean)[0] : String(name).charAt(0);
 }
 
-// Twitch ユーザーのアバター画像キャッシュ (login -> url | null) と in-flight 共有
+// Twitch ユーザーのアバター画像キャッシュ (login -> { url, expiresAt }) と in-flight 共有
+const TWITCH_AVATAR_CACHE_MAX = 500;
+const TWITCH_AVATAR_POS_TTL_MS = 6 * 60 * 60 * 1000;
+const TWITCH_AVATAR_NEG_TTL_MS = 10 * 60 * 1000;
 const twitchAvatarCache = new Map();
 const twitchAvatarInflight = new Map();
+
+function getCachedTwitchAvatar(login) {
+  if (!twitchAvatarCache.has(login)) {
+    return { hit: false, url: null };
+  }
+  const entry = twitchAvatarCache.get(login);
+  if (!entry || Date.now() >= entry.expiresAt) {
+    twitchAvatarCache.delete(login);
+    return { hit: false, url: null };
+  }
+  return { hit: true, url: entry.url };
+}
+
+function setCachedTwitchAvatar(login, url) {
+  if (twitchAvatarCache.has(login)) {
+    twitchAvatarCache.delete(login);
+  }
+  const ttlMs = url ? TWITCH_AVATAR_POS_TTL_MS : TWITCH_AVATAR_NEG_TTL_MS;
+  twitchAvatarCache.set(login, { url: url || null, expiresAt: Date.now() + ttlMs });
+  while (twitchAvatarCache.size > TWITCH_AVATAR_CACHE_MAX) {
+    const oldestKey = twitchAvatarCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    twitchAvatarCache.delete(oldestKey);
+  }
+}
 
 async function getTwitchUserAvatarUrl(userLogin) {
   if (!userLogin) return null;
@@ -94,8 +122,9 @@ async function getTwitchUserAvatarUrl(userLogin) {
     return null;
   }
 
-  if (twitchAvatarCache.has(login)) {
-    return twitchAvatarCache.get(login);
+  const cached = getCachedTwitchAvatar(login);
+  if (cached.hit) {
+    return cached.url;
   }
   if (twitchAvatarInflight.has(login)) {
     return twitchAvatarInflight.get(login);
@@ -112,12 +141,12 @@ async function getTwitchUserAvatarUrl(userLogin) {
       const data = await res.json();
       if (!data || data.status !== 'ok') return null;
       if (data.found === false) {
-        twitchAvatarCache.set(login, null);
+        setCachedTwitchAvatar(login, null);
         return null;
       }
       const url = typeof data.avatar_url === 'string' ? data.avatar_url.trim() : '';
       if (url && isSafeImageUrl(url)) {
-        twitchAvatarCache.set(login, url);
+        setCachedTwitchAvatar(login, url);
         return url;
       }
     } catch (e) {}
@@ -326,8 +355,11 @@ async function processIncomingChatInternal({
   // Twitch でアバター未取得ならキャッシュ済みURLのみ即適用（未キャッシュ時は createUserAvatarElement で非同期取得）
   if (platform === 'twitch' && !avatarUrl) {
     const login = String(userLogin || userName || '').trim().toLowerCase().replace(/^@/, '');
-    if (login && twitchAvatarCache.has(login)) {
-      avatarUrl = twitchAvatarCache.get(login);
+    if (login) {
+      const cached = getCachedTwitchAvatar(login);
+      if (cached.hit && cached.url) {
+        avatarUrl = cached.url;
+      }
     }
   }
 
@@ -522,8 +554,11 @@ async function handleIncomingAlert({
   // Twitch でアバター未取得ならキャッシュ済みURLのみ即適用（未キャッシュ時は createUserAvatarElement で非同期取得）
   if (platform === 'twitch' && !avatarUrl) {
     const login = String(userLogin || effectiveUserName || '').trim().toLowerCase().replace(/^@/, '');
-    if (login && twitchAvatarCache.has(login)) {
-      avatarUrl = twitchAvatarCache.get(login);
+    if (login) {
+      const cached = getCachedTwitchAvatar(login);
+      if (cached.hit && cached.url) {
+        avatarUrl = cached.url;
+      }
     }
   }
 
