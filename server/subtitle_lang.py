@@ -3,6 +3,7 @@
 - 海外コメント検出時の字幕ちゃん翻訳言語切り替え（5分無発言で英語へ自動復帰）
 """
 
+import threading
 import time
 
 # 音声認識字幕ちゃん (jimakuChan v2) 連動用・翻訳言語ステート（5分無発言で英語へ自動復帰）
@@ -18,6 +19,7 @@ SUBTITLE_LANG_STATE = {
     "active_lang": "en",
     "last_foreign_comment_ts": 0.0
 }
+_STATE_LOCK = threading.Lock()
 
 
 def normalize_subtitle_lang(raw_lang):
@@ -39,7 +41,7 @@ def normalize_subtitle_lang(raw_lang):
     return "en"
 
 
-def get_current_subtitle_lang_status():
+def _get_current_subtitle_lang_status_locked():
     now = time.time()
     lang = SUBTITLE_LANG_STATE["active_lang"]
     last_ts = SUBTITLE_LANG_STATE["last_foreign_comment_ts"]
@@ -67,13 +69,19 @@ def get_current_subtitle_lang_status():
     }
 
 
+def get_current_subtitle_lang_status():
+    with _STATE_LOCK:
+        return _get_current_subtitle_lang_status_locked()
+
+
 def update_subtitle_lang_state(req_data):
     """POST /api/subtitle/lang のリクエスト内容に応じてステートを更新して返す"""
-    if req_data.get("reset"):
-        SUBTITLE_LANG_STATE["active_lang"] = "en"
-        SUBTITLE_LANG_STATE["last_foreign_comment_ts"] = 0.0
-    else:
-        norm_lang = normalize_subtitle_lang(req_data.get("lang", "en"))
-        SUBTITLE_LANG_STATE["active_lang"] = norm_lang
-        SUBTITLE_LANG_STATE["last_foreign_comment_ts"] = time.time()
-    return get_current_subtitle_lang_status()
+    with _STATE_LOCK:
+        if req_data.get("reset"):
+            SUBTITLE_LANG_STATE["active_lang"] = "en"
+            SUBTITLE_LANG_STATE["last_foreign_comment_ts"] = 0.0
+        else:
+            norm_lang = normalize_subtitle_lang(req_data.get("lang", "en"))
+            SUBTITLE_LANG_STATE["active_lang"] = norm_lang
+            SUBTITLE_LANG_STATE["last_foreign_comment_ts"] = time.time()
+        return _get_current_subtitle_lang_status_locked()
