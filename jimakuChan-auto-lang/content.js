@@ -28,7 +28,16 @@
     }
     const prevHint = authErrorHint;
     if (res.ok) {
-      authErrorHint = '';
+      const isTokenVerifiedPost =
+        method === 'POST' &&
+        (path === '/api/subtitle/lang' || path === '/api/voice-command/utterance');
+      const isTokenVerifiedConfig =
+        method === 'GET' &&
+        path === '/api/config' &&
+        Boolean(res.data && typeof res.data.obs_password === 'string' && res.data.obs_password.length > 0);
+      if (isTokenVerifiedPost || isTokenVerifiedConfig) {
+        authErrorHint = '';
+      }
     } else if (res.errorType === 'no_token' || res.errorType === 'unauthorized') {
       authErrorHint = '要トークン設定';
     } else if (res.errorType === 'forbidden') {
