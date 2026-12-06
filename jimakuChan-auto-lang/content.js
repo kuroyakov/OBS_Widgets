@@ -1,9 +1,9 @@
 /**
- * content.js
+ * content.js (Isolated World)
  * 音声認識字幕ちゃん (https://sayonari.github.io/jimakuChan/v2/ 等) 上で動作するコンテンツスクリプト。
- * - page_bridge.js をページ開始時に注入
- * - CommentViewer からの言語通知を server.py (/api/subtitle/lang) と OBS WebSocket CustomEvent の両方で受信
- * - 最後の外国語コメントから5分（300秒）経過するまでその言語を維持し、5分間外国語コメントが来なければ英語（en）に自動復帰
+ * - page_bridge.js (MAIN world) をページ開始時に注入し、翻訳リクエスト・言語切替・確定発話のみを中継
+ * - サーバーへの HTTP 通信は background.js (MV3 Service Worker) 経由で X-Widget-Token を付与して実行
+ * - OBS WebSocket (ws://localhost:4455) ブリッジを Isolated World 内で維持し、obs_password / api_token をページへ露出させない
  * - 【重要】字幕ちゃんの音声認識セッションをリセットさせないよう、実際に翻訳言語が変化した瞬間だけ DOM 変更イベントを送出する
  */
 (() => {
@@ -14,49 +14,39 @@
     return;
   }
 
-  const DEFAULT_SERVER_PORT = 8080;
-  let serverPort = DEFAULT_SERVER_PORT;
+  const OBS_WS_URL = 'ws://localhost:4455';
   const FIVE_MIN_MS = 5 * 60 * 1000;
   const ALLOWED_ORIGINS = new Set([
     'https://sayonari.github.io',
     'https://www.sayonari.com'
   ]);
 
-  function normalizePort(raw) {
-    const n = Number(raw);
-    return (Number.isInteger(n) && n >= 1 && n <= 65535) ? n : DEFAULT_SERVER_PORT;
-  }
-
-  function getSubtitleApiUrl() {
-    return `http://localhost:${serverPort}/api/subtitle/lang`;
-  }
-
-  function getVoiceCmdApiUrl() {
-    return `http://localhost:${serverPort}/api/voice-command/utterance`;
-  }
-
-  function postServerPortToPage() {
-    try {
-      window.postMessage({
-        type: 'OBS_WIDGETS_SERVER_PORT',
-        port: serverPort
-      }, window.location.origin);
-    } catch (e) {}
-  }
-
-  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get({ serverPort: DEFAULT_SERVER_PORT }, (items) => {
-      serverPort = normalizePort(items && items.serverPort);
-      postServerPortToPage();
-    });
-    if (chrome.storage.onChanged) {
-      chrome.storage.onChanged.addListener((changes, areaName) => {
-        if (areaName === 'local' && changes.serverPort) {
-          serverPort = normalizePort(changes.serverPort.newValue);
-          postServerPortToPage();
+  function bgRequest(method, path, bodyObj) {
+    return new Promise((resolve) => {
+      try {
+        if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+          resolve({ ok: false, status: 0, errorType: 'runtime_unavailable', data: null });
+          return;
         }
-      });
-    }
+        const payload = {
+          type: 'OBS_WIDGETS_HTTP_REQUEST',
+          method,
+          path
+        };
+        if (bodyObj !== undefined) {
+          payload.body = JSON.stringify(bodyObj);
+        }
+        chrome.runtime.sendMessage(payload, (response) => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            resolve({ ok: false, status: 0, errorType: 'runtime_error', data: null });
+            return;
+          }
+          resolve(response || { ok: false, status: 0, errorType: 'empty_response', data: null });
+        });
+      } catch (e) {
+        resolve({ ok: false, status: 0, errorType: 'runtime_error', data: null });
+      }
+    });
   }
 
   // 1. page_bridge.js を親フレームにのみ注入
@@ -97,6 +87,7 @@
     lastForeignCommentMs: 0
   };
   let lastAppliedLangToPage = 'en';
+  let authErrorHint = '';
 
   // 2. 右下ステータスバッジUI（クリックで手動英語リセットも可能）
   let badge = null;
@@ -145,13 +136,7 @@
       localState.lastForeignCommentMs = 0;
       sendLangToPageIfChanged('en', { manualReset: true }, true);
       updateBadgeUI('en', 0);
-      try {
-        await fetch(getSubtitleApiUrl(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ lang: 'en', reset: true })
-        });
-      } catch (e) {}
+      await bgRequest('POST', '/api/subtitle/lang', { lang: 'en', reset: true });
     });
   }
 
@@ -184,19 +169,26 @@
     const cleanCode = langCode || 'en';
     const jaName = LANG_NAMES_JA[cleanCode] || LANG_NAMES_JA[cleanCode.split('-')[0]] || cleanCode.toUpperCase();
     const isSwitched = remainingSec > 0 && cleanCode.toLowerCase() !== 'en';
+    const suffix = authErrorHint ? ` (${authErrorHint})` : '';
 
     if (isSwitched) {
       badge.style.borderColor = '#38bdf8';
       badge.style.background = 'rgba(12, 45, 72, 0.94)';
       dotEl.style.background = '#38bdf8';
       dotEl.style.boxShadow = '0 0 8px #38bdf8';
-      textEl.textContent = `🌐 自動翻訳切替中: ${jaName} (${cleanCode.toUpperCase()}) ⏱ ${formatMmSs(remainingSec)}`;
+      textEl.textContent = `🌐 自動翻訳切替中: ${jaName} (${cleanCode.toUpperCase()}) ⏱ ${formatMmSs(remainingSec)}${suffix}`;
+    } else if (authErrorHint) {
+      badge.style.borderColor = '#f59e0b';
+      badge.style.background = 'rgba(17, 18, 24, 0.92)';
+      dotEl.style.background = '#f59e0b';
+      dotEl.style.boxShadow = '0 0 6px #f59e0b';
+      textEl.textContent = `🌐 コメビュ連動: 英語 (EN)${suffix}`;
     } else {
       badge.style.borderColor = '#a970ff';
       badge.style.background = 'rgba(17, 18, 24, 0.92)';
       dotEl.style.background = '#10b981';
       dotEl.style.boxShadow = '0 0 6px #10b981';
-      textEl.textContent = `🌐 コメビュ連動: 英語 (EN / デフォルト)`;
+      textEl.textContent = '🌐 コメビュ連動: 英語 (EN / デフォルト)';
     }
   }
 
@@ -241,75 +233,243 @@
   }
 
   async function forwardUtteranceToVoiceCommand(text) {
-    try {
-      const res = await fetch(getVoiceCmdApiUrl(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text })
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data && data.executed && data.summary) {
-        showVoiceCommandToast(data.summary, data.ok !== false);
-      }
-    } catch (e) {}
+    const res = await bgRequest('POST', '/api/voice-command/utterance', { text });
+    if (!res.ok || !res.data) return;
+    const data = res.data;
+    if (data.executed && data.summary) {
+      showVoiceCommandToast(data.summary, data.ok !== false);
+    }
   }
 
-  // OBS WebSocket 経由で直接届いた外国語コメントイベント・確定発話を受信
+  /* ========================================================
+   * OBS WebSocket ブリッジ (Isolated World 内で完結、ページへ秘密を露出しない)
+   * ======================================================== */
+  const processedReqIds = new Set();
+  let obsWsPass = '';
+  let bridgeObsWs = null;
+  let bridgeObsAuthenticated = false;
+  let bridgeReconnectTimer = null;
+
+  async function fetchObsPasswordFromBackground() {
+    const res = await bgRequest('GET', '/api/config');
+    if (res.ok && res.data && typeof res.data.obs_password === 'string') {
+      obsWsPass = res.data.obs_password;
+    }
+  }
+
+  function sendObsBroadcastCustomEvent(eventData) {
+    if (!bridgeObsWs || !bridgeObsAuthenticated || bridgeObsWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      bridgeObsWs.send(JSON.stringify({
+        op: 6,
+        d: {
+          requestType: 'BroadcastCustomEvent',
+          requestId: 'bridge-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+          requestData: { eventData }
+        }
+      }));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function applyForeignLangEvent(langRaw, isReset) {
+    if (isReset) {
+      localState.lang = 'en';
+      localState.lastForeignCommentMs = 0;
+      sendLangToPageIfChanged('en', { reset: true }, true);
+      updateBadgeUI('en', 0);
+    } else {
+      const norm = normalizeLang(langRaw);
+      localState.lang = norm;
+      localState.lastForeignCommentMs = Date.now();
+      sendLangToPageIfChanged(norm, { remaining_sec: 300 });
+      updateBadgeUI(norm, 300);
+    }
+  }
+
+  function handleIncomingObsCustomEvent(ed) {
+    if (!ed || typeof ed !== 'object') return;
+
+    if (ed.realm === 'obs-subtitle-lang-v1' && ed.type === 'FOREIGN_COMMENT_LANG') {
+      applyForeignLangEvent(ed.lang, Boolean(ed.reset));
+      return;
+    }
+
+    if (ed.realm === 'obs-chrome-translate-v1' && ed.type === 'CHROME_TRANSLATE_REQ' && ed.reqId && ed.text) {
+      if (processedReqIds.has(ed.reqId)) return;
+      processedReqIds.add(ed.reqId);
+      if (processedReqIds.size > 200) {
+        const first = processedReqIds.values().next().value;
+        processedReqIds.delete(first);
+      }
+      window.postMessage({
+        type: 'OBS_WIDGETS_CHROME_TRANSLATE_REQ',
+        reqId: ed.reqId,
+        text: ed.text,
+        hintLang: ed.hintLang || 'EN'
+      }, window.location.origin);
+    }
+  }
+
+  async function sha256Base64(inputStr) {
+    const bytes = new TextEncoder().encode(inputStr);
+    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    let binary = '';
+    const arr = new Uint8Array(digest);
+    for (let i = 0; i < arr.length; i++) {
+      binary += String.fromCharCode(arr[i]);
+    }
+    return window.btoa(binary);
+  }
+
+  async function connectDedicatedObsBridge() {
+    if (!obsWsPass) {
+      await fetchObsPasswordFromBackground();
+    }
+    if (bridgeReconnectTimer) {
+      clearTimeout(bridgeReconnectTimer);
+      bridgeReconnectTimer = null;
+    }
+    if (bridgeObsWs) {
+      const prevWs = bridgeObsWs;
+      bridgeObsWs = null;
+      bridgeObsAuthenticated = false;
+      try { prevWs.close(); } catch (e) {}
+    }
+
+    try {
+      const ws = new WebSocket(OBS_WS_URL);
+      bridgeObsWs = ws;
+      bridgeObsAuthenticated = false;
+
+      ws.addEventListener('message', async (ev) => {
+        if (bridgeObsWs !== ws) return;
+        try {
+          const packet = JSON.parse(ev.data);
+          if (!packet) return;
+
+          if (packet.op === 0 && packet.d) {
+            let authString = undefined;
+            if (packet.d.authentication && packet.d.authentication.challenge && packet.d.authentication.salt) {
+              const secret = await sha256Base64(obsWsPass + packet.d.authentication.salt);
+              authString = await sha256Base64(secret + packet.d.authentication.challenge);
+            }
+            const identifyPayload = {
+              op: 1,
+              d: { rpcVersion: 1 }
+            };
+            if (authString) {
+              identifyPayload.d.authentication = authString;
+            }
+            ws.send(JSON.stringify(identifyPayload));
+          } else if (packet.op === 2) {
+            bridgeObsAuthenticated = true;
+          } else if (packet.op === 5 && packet.d && packet.d.eventType === 'CustomEvent') {
+            handleIncomingObsCustomEvent(packet.d.eventData);
+          }
+        } catch (e) {}
+      });
+
+      ws.addEventListener('close', () => {
+        if (bridgeObsWs !== ws) return;
+        bridgeObsWs = null;
+        bridgeObsAuthenticated = false;
+        bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, 5000);
+      });
+
+      ws.addEventListener('error', () => {
+        try { ws.close(); } catch (e) {}
+      });
+    } catch (e) {
+      bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, 6000);
+    }
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && (changes.serverPort || changes.apiToken)) {
+        obsWsPass = '';
+        syncServerSubtitleLang();
+        connectDedicatedObsBridge();
+      }
+    });
+  }
+
+  // 字幕ちゃん自身の初期化を一切邪魔しないよう、ページ読み込み完了後に OBS WS 接続を開始
+  if (document.readyState === 'complete') {
+    setTimeout(connectDedicatedObsBridge, 1500);
+  } else {
+    window.addEventListener('load', () => setTimeout(connectDedicatedObsBridge, 1500), { once: true });
+  }
+
+  // page_bridge.js (MAIN world) からのメッセージ受信
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     if (!ALLOWED_ORIGINS.has(event.origin)) return;
     if (!event.data || typeof event.data !== 'object') return;
     if (typeof event.data.type !== 'string') return;
+
     if (event.data.type === 'OBS_WIDGETS_PAGE_BRIDGE_READY') {
-      postServerPortToPage();
+      if (lastAppliedLangToPage !== 'en') {
+        sendLangToPageIfChanged(lastAppliedLangToPage, { syncedOnReady: true }, true);
+      }
       return;
     }
     if (event.data.type === 'OBS_WIDGETS_JIMAKU_UTTERANCE' && typeof event.data.text === 'string') {
       forwardUtteranceToVoiceCommand(event.data.text);
       return;
     }
-    if (event.data.type === 'OBS_WIDGETS_WS_FOREIGN_LANG') {
-      if (event.data.reset) {
-        localState.lang = 'en';
-        localState.lastForeignCommentMs = 0;
-        sendLangToPageIfChanged('en', { reset: true }, true);
-        updateBadgeUI('en', 0);
-      } else {
-        const norm = normalizeLang(event.data.lang);
-        localState.lang = norm;
-        localState.lastForeignCommentMs = Date.now();
-        sendLangToPageIfChanged(norm, { remaining_sec: 300 });
-        updateBadgeUI(norm, 300);
-      }
+    if (event.data.type === 'OBS_WIDGETS_CHROME_TRANSLATE_RES' && event.data.reqId) {
+      sendObsBroadcastCustomEvent({
+        realm: 'obs-chrome-translate-v1',
+        type: 'CHROME_TRANSLATE_RES',
+        reqId: event.data.reqId,
+        ok: Boolean(event.data.ok),
+        translated: event.data.translated,
+        detectedLang: event.data.detectedLang,
+        engine: event.data.engine,
+        error: event.data.error
+      });
     }
   });
 
   // 3. サーバー同期（5秒に1回のみ軽量チェック・言語が変化した時のみ反映）
   async function syncServerSubtitleLang() {
-    try {
-      const res = await fetch(getSubtitleApiUrl(), { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        const serverLang = normalizeLang(data.lang || 'en');
-        const serverTsMs = Number(data.last_foreign_comment_ts || 0) * 1000;
-        const remSec = Number(data.remaining_sec || 0);
+    const res = await bgRequest('GET', '/api/subtitle/lang');
+    if (res.ok && res.data) {
+      authErrorHint = '';
+      const data = res.data;
+      const serverLang = normalizeLang(data.lang || 'en');
+      const serverTsMs = Number(data.last_foreign_comment_ts || 0) * 1000;
+      const remSec = Number(data.remaining_sec || 0);
 
-        if (remSec > 0 && serverTsMs > 0) {
-          localState.lang = serverLang;
-          localState.lastForeignCommentMs = serverTsMs;
-          sendLangToPageIfChanged(serverLang, data);
-          updateBadgeUI(serverLang, remSec);
-        } else if (localState.lastForeignCommentMs > 0 && serverTsMs === 0) {
-          localState.lang = 'en';
-          localState.lastForeignCommentMs = 0;
-          sendLangToPageIfChanged('en', data, true);
-          updateBadgeUI('en', 0);
-        } else {
-          updateBadgeUI('en', 0);
-        }
+      if (remSec > 0 && serverTsMs > 0) {
+        localState.lang = serverLang;
+        localState.lastForeignCommentMs = serverTsMs;
+        sendLangToPageIfChanged(serverLang, data);
+        updateBadgeUI(serverLang, remSec);
+      } else if (localState.lastForeignCommentMs > 0 && serverTsMs === 0) {
+        localState.lang = 'en';
+        localState.lastForeignCommentMs = 0;
+        sendLangToPageIfChanged('en', data, true);
+        updateBadgeUI('en', 0);
+      } else {
+        updateBadgeUI('en', 0);
       }
-    } catch (e) {}
+      return;
+    }
+
+    if (res.errorType === 'unauthorized') {
+      authErrorHint = '要トークン設定';
+    } else if (res.errorType === 'forbidden') {
+      authErrorHint = '接続拒否403';
+    } else {
+      authErrorHint = '';
+    }
   }
 
   // 4. ローカルのカウントダウン表示＆5分経過判定（1秒ごと・バッジ表示のみ更新し、5分満了時のみ英語へ戻す）

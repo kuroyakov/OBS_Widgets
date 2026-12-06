@@ -22,14 +22,20 @@
       font-weight: 600;
       margin-bottom: 6px;
     }
-    input[type="number"] {
-      width: 140px;
+    input[type="number"],
+    input[type="password"] {
+      width: 100%;
+      max-width: 280px;
+      box-sizing: border-box;
       padding: 6px 10px;
       border-radius: 6px;
       border: 1px solid #475569;
       background: #1e293b;
       color: #f8fafc;
       font-size: 14px;
+    }
+    input[type="number"] {
+      width: 140px;
     }
     .hint {
       font-size: 12px;
@@ -72,6 +78,11 @@
   <input type="number" id="server-port" min="1" max="65535" step="1" value="8080">
   <p class="hint">
     <code>server.py</code> の待ち受けポート（環境変数 <code>OBS_WIDGETS_PORT</code>）に合わせて設定してください。既定値は <code>8080</code> です。
+  </p>
+  <label for="api-token">API トークン（X-Widget-Token）</label>
+  <input type="password" id="api-token" autocomplete="off" placeholder="サーバーの API トークンを入力">
+  <p class="hint">
+    <code>server.py</code> と連携するための認証トークンです（ウィジェット設定画面や <code>twitch_config.json</code> の <code>api_token</code>）。未設定でも字幕ちゃん本体の音声認識は停止しません。
   </p>
   <div class="actions">
     <button id="btn-save" type="button">保存</button>
