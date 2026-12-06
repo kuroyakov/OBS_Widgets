@@ -933,50 +933,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     return
         super().log_message(format, *args)
 
-    @staticmethod
-    def _origin_is_allowed(origin):
-        """CORS を許可する Origin かをホスト名単位で厳密に判定する (Issue #64 / #49)。
+    def _origin_is_allowed(self, origin):
+        """CORS の Access-Control-Allow-Origin を返す対象か判定する (Issue #108 C(3))。
 
-        前方一致・部分一致は使わない: `localhost.evil.example` や
-        `evil.local.evil.com`、プライベート帯域外の 172.x 等は許可しない。
-        Origin: null は特権剥奪のため許可しない (Issue #49)。
-        字幕ちゃん公式ドメインは https のみ許可する (Issue #49)。
+        Origin なし時は ACAO: * を返さず、Origin が存在し同一オリジンのときのみ反射する。
+        Origin: null および越境 Origin（sayonari / *.local / LAN IP 等を含む）はすべて反射しない。
         """
-        if not origin:
-            # Origin なし (同一オリジン等) は従来どおり許可
-            return True
-        if origin.lower() == "null":
+        if not origin or origin.lower() == "null":
             return False
-        # chrome-extension:// は一律許可しない (Issue #96)。自前拡張は拡張オリジンで
-        # 通信しない (jimakuChan-auto-lang は字幕ちゃんページ内で動作し Origin は
-        # sayonari.github.io / www.sayonari.com、MixConsole はサーバーへアクセスしない)
-        # ため正規利用に不要。
-        try:
-            parsed = urllib.parse.urlparse(origin)
-        except Exception:
-            return False
-        if parsed.scheme not in ("http", "https"):
-            return False
-        host = (parsed.hostname or "").lower()
-        if not host:
-            return False
-        # 字幕ちゃん公式ページは v2 (sayonari.github.io) と v1 (www.sayonari.com) の
-        # https のみを許可する (Issue #49)。
-        if host in ("sayonari.github.io", "www.sayonari.com"):
-            return parsed.scheme == "https"
-        if host == "localhost" or host.endswith(".local"):
-            return True
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            return False
-        return ip.is_loopback or ip.is_private or ip.is_link_local
+        return self._is_same_request_origin(origin)
 
     def end_headers(self):
         origin = (self.headers.get("Origin") or "").strip()
-        # ローカルホスト・同一LAN(IPv4/IPv6/.local)・字幕ちゃん(https) から CORS を許可
+        # 同一オリジンのみ Access-Control-Allow-Origin を反射する
         if self._origin_is_allowed(origin):
-            self.send_header("Access-Control-Allow-Origin", origin if origin else "*")
+            self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Widget-Token")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -1049,9 +1020,16 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         provided = self.headers.get("X-Widget-Token", "")
         return bool(expected) and hmac.compare_digest(provided, expected)
 
+    def _is_cross_origin_without_token(self):
+        """Origin ヘッダがあり、同一オリジンでなく、有効な API トークンもない越境リクエストか。"""
+        origin = (self.headers.get("Origin") or "").strip()
+        return bool(origin) and not self._is_same_request_origin(origin) and not self._has_valid_api_token()
+
     def _can_write(self):
-        """状態変更を許可するか: Origin: null でなく、localhost 発信か有効なトークンを所持している場合のみ。"""
+        """状態変更・機密取得を許可するか: Origin: null やトークンなし越境 Origin は拒否し、localhost 発信か有効なトークンを所持している場合のみ。"""
         if self._is_null_origin():
+            return False
+        if self._is_cross_origin_without_token():
             return False
         return self._client_is_local() or self._has_valid_api_token()
 
@@ -1088,15 +1066,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
     def _require_strict_write_access(self):
         """厳格ガード: _can_write() + 越境 Origin 遮断（YouTube Live / Twitch 操作 API 向け）。"""
-        if self._is_null_origin():
+        if self._is_null_origin() or self._is_cross_origin_without_token():
             self.send_json({"error": "Forbidden"}, 403)
             return False
         if not self._can_write():
             self.send_json({"error": "unauthorized: API token required"}, 401)
-            return False
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and not self._is_same_request_origin(origin) and not self._has_valid_api_token():
-            self.send_json({"error": "Forbidden"}, 403)
             return False
         return True
 
@@ -1478,9 +1452,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.path = urllib.parse.quote(rewritten, safe="/:@-._~") + (f"?{parsed.query}" if parsed.query else "")
             parsed = urllib.parse.urlparse(self.path)
 
-        # 0-D0. API トークン発行（localhost 限定、Origin: null は拒否。iPad へは Mac で表示して手入力する）
+        # 0-D0. API トークン発行（localhost 限定、Origin: null および越境 Origin は拒否）
         if parsed.path == "/api/auth/token":
-            if self._client_is_local() and not self._is_null_origin():
+            origin = (self.headers.get("Origin") or "").strip()
+            if (
+                self._client_is_local()
+                and not self._is_null_origin()
+                and (not origin or self._is_same_request_origin(origin))
+            ):
                 self.send_json({"api_token": get_or_create_api_token()})
             else:
                 self.send_json({"error": "Forbidden"}, 403)
@@ -2309,6 +2288,12 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             content_length = -1
         if content_length < 0:
             self.send_json({"error": "Invalid Content-Length"}, 400)
+            return
+
+        # 越境 Origin（トークンなし）および Origin: null からの全 POST を構造的に遮断 (Issue #108 D(1))
+        if self._is_null_origin() or self._is_cross_origin_without_token():
+            self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
             return
 
         # PNGTuber 画像アップロード (バイナリ / multipart 対応、UTF-8 JSON パースの前に処理)
