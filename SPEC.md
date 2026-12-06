@@ -22,8 +22,9 @@
 - 機密保護: 設定ファイル（`twitch_config.json`、`youtube_api_client_secret.json`、
   `youtube_api_state.json` および `.corrupt*` / `.tmp.*` 等）や証明書への直接 HTTP アクセスは
   `403 Forbidden` を返します。
-- 状態変更系 POST は、localhost オリジンまたはウィジェットトークン
-  （`shared/api-token.js` の仕組み）を要求します。読み取り専用 GET は LAN からも到達可能です。
+- 状態変更系 POST は、同一オリジン（localhost）または有効なウィジェットトークン（`X-Widget-Token`、`shared/api-token.js` の仕組み）を要求します。`Origin: null` およびトークンなしの越境 `Origin` からの状態変更 POST・認証必須 GET・機密情報（`obs_password` 等）の取得は `403` / 空値で遮断します。
+- CORS（`Access-Control-Allow-Origin`）は `Origin` が存在し同一オリジンの場合のみ反射します（`Origin` なし時の `*` 反射および越境 `Origin` への反射は行いません）。`GET /api/auth/token` はローカル接続かつ `Origin` なしまたは同一オリジンの場合にのみ返却します。
+- 既知の信頼境界（字幕ちゃん連携）: `jimakuChan-auto-lang` は外部サイト（`sayonari.github.io` / `www.sayonari.com`）上で動作するため、`background.js`（トークン付与）と `content.js`（Isolated World の OBS WS 接続）により `api_token` と `obs_password` をページコンテキスト（MAIN world）から隔離しています。一方、字幕ちゃんページ自体が侵害された場合、ページ上の発話テキスト（`OBS_WIDGETS_JIMAKU_UTTERANCE`）自体は偽装され得る点が既知の信頼境界として残ります。
 - PngTuber の入力は設定ファイル（`pngtuber_config.json`）のみです。実行時の
   マイク割当変更のような運用操作は、外部ツールが設定ファイル自体を書き換える
   ことで行い、サーバーはファイルの変更を自動検出して反映します。
