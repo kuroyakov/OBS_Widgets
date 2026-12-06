@@ -219,15 +219,21 @@ class TestSecurityPhase1aHttp(unittest.TestCase):
             self.assertEqual(hdrs.get("content-security-policy"), "frame-ancestors 'self'")
             self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
 
-    # 5. jimakuChan CORS https-only
-    def test_cors_allows_https_sayonari_and_blocks_http_sayonari(self):
-        for origin in ("https://www.sayonari.com", "https://sayonari.github.io"):
-            _, hdrs, _ = _raw_http_request(
-                self.port, "GET", "/api/subtitle/lang", headers={"Origin": origin}
-            )
-            self.assertEqual(hdrs.get("access-control-allow-origin"), origin)
+    # 5. CORS same-origin only (Issue #108 C(3): 越境 ACAO 全廃)
+    def test_cors_allows_same_origin_only_and_blocks_cross_origin(self):
+        same_origin = f"http://127.0.0.1:{self.port}"
+        _, hdrs, _ = _raw_http_request(
+            self.port, "GET", "/api/subtitle/lang", headers={"Origin": same_origin}
+        )
+        self.assertEqual(hdrs.get("access-control-allow-origin"), same_origin)
+
+        # Origin なし時は ACAO: * を返さない
+        _, no_origin_hdrs, _ = _raw_http_request(self.port, "GET", "/api/subtitle/lang")
+        self.assertNotIn("access-control-allow-origin", no_origin_hdrs)
 
         for origin in (
+            "https://www.sayonari.com",
+            "https://sayonari.github.io",
             "http://www.sayonari.com",
             "http://sayonari.github.io",
             "https://evil.example",

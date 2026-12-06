@@ -406,7 +406,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "jimakuChan-auto-lang/content.js, jimakuChan-auto-lang/manifest.json, jimakuChan-auto-lang/page_bridge.js"
+          "value": "jimakuChan-auto-lang/background.js, jimakuChan-auto-lang/content.js, jimakuChan-auto-lang/manifest.json, jimakuChan-auto-lang/page_bridge.js"
         }
       ]
     },
@@ -458,7 +458,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "jimakuChan-auto-lang/content.js, jimakuChan-auto-lang/manifest.json, jimakuChan-auto-lang/page_bridge.js"
+          "value": "jimakuChan-auto-lang/background.js, jimakuChan-auto-lang/content.js, jimakuChan-auto-lang/manifest.json, jimakuChan-auto-lang/page_bridge.js"
         }
       ]
     },

@@ -1,10 +1,11 @@
 /**
- * page_bridge.js
- * 音声認識字幕ちゃん (jimakuChan v2 / v1) のページコンテキストで動作するブリッジ。
- * 1. CommentViewer から通知されたターゲット翻訳言語に合わせて「翻訳 1」の <select> を自動切替
+ * page_bridge.js (MAIN world)
+ * 音声認識字幕ちゃん (jimakuChan v2 / v1) のページコンテキストで動作する純粋ブリッジ。
+ * 1. content.js から通知されたターゲット翻訳言語に合わせて「翻訳 1」の <select> を自動切替
  *    （※現在の選択値と実際に異なる場合のみ change イベントを発火し、不要な音声認識リセットを防止）
- * 2. OBS WebSocket (ws://localhost:4455) 経由で OBS ブラウザソース (CommentViewer) からの
- *    翻訳リクエスト (CHROME_TRANSLATE_REQ) を受け取り、Chrome 側で日本語へ翻訳して返却
+ * 2. content.js 経由の翻訳リクエスト (OBS_WIDGETS_CHROME_TRANSLATE_REQ) を受け取り、
+ *    Chrome 内蔵 Translator API / gtx フォールバックで日本語へ翻訳して返却
+ * 3. SpeechRecognition の確定発話を非破壊で取得し content.js へ中継
  */
 (() => {
   'use strict';
@@ -13,26 +14,10 @@
     return;
   }
 
-  const OBS_WS_URL = 'ws://localhost:4455';
-  const DEFAULT_SERVER_PORT = 8080;
-  let serverPort = DEFAULT_SERVER_PORT;
-  let OBS_WS_PASS = '';
   const ALLOWED_ORIGINS = new Set([
     'https://sayonari.github.io',
     'https://www.sayonari.com'
   ]);
-
-  async function fetchObsPasswordFromApi() {
-    try {
-      const res = await fetch(`http://localhost:${serverPort}/api/config`, { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.obs_password) {
-          OBS_WS_PASS = data.obs_password;
-        }
-      }
-    } catch (e) {}
-  }
 
   const LANG_META = {
     'en':    { code: 'en',    labelJa: '英語',         aliases: ['en', 'en-US', 'en-GB', '英語', 'english'] },
@@ -300,165 +285,12 @@
     };
   }
 
-  /* ========================================================
-   * OBS WebSocket ブリッジ（window.WebSocket 本体は一切書き換えず、独立ソケットで待受）
-   * ======================================================== */
-  const processedReqIds = new Set();
-  let bridgeObsWs = null;
-  let bridgeObsAuthenticated = false;
-  let bridgeReconnectTimer = null;
-
-  function sendObsBroadcastCustomEvent(eventData) {
-    if (!bridgeObsWs || !bridgeObsAuthenticated || bridgeObsWs.readyState !== WebSocket.OPEN) {
-      return false;
-    }
-    try {
-      bridgeObsWs.send(JSON.stringify({
-        op: 6,
-        d: {
-          requestType: 'BroadcastCustomEvent',
-          requestId: 'bridge-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-          requestData: { eventData }
-        }
-      }));
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  async function handleIncomingObsCustomEvent(ed) {
-    if (!ed || typeof ed !== 'object') return;
-
-    if (ed.realm === 'obs-subtitle-lang-v1' && ed.type === 'FOREIGN_COMMENT_LANG') {
-      window.postMessage({
-        type: 'OBS_WIDGETS_WS_FOREIGN_LANG',
-        lang: ed.lang,
-        reset: Boolean(ed.reset),
-        timestamp: ed.timestamp || Date.now()
-      }, window.location.origin);
-      return;
-    }
-
-    if (ed.realm === 'obs-chrome-translate-v1' && ed.type === 'CHROME_TRANSLATE_REQ' && ed.reqId && ed.text) {
-      if (processedReqIds.has(ed.reqId)) return;
-      processedReqIds.add(ed.reqId);
-      if (processedReqIds.size > 200) {
-        const first = processedReqIds.values().next().value;
-        processedReqIds.delete(first);
-      }
-
-      try {
-        const res = await translateToJapaneseInChrome(ed.text, ed.hintLang || 'EN');
-        sendObsBroadcastCustomEvent({
-          realm: 'obs-chrome-translate-v1',
-          type: 'CHROME_TRANSLATE_RES',
-          reqId: ed.reqId,
-          ok: true,
-          translated: res.translated,
-          detectedLang: res.detectedLang,
-          engine: res.engine
-        });
-      } catch (err) {
-        sendObsBroadcastCustomEvent({
-          realm: 'obs-chrome-translate-v1',
-          type: 'CHROME_TRANSLATE_RES',
-          reqId: ed.reqId,
-          ok: false,
-          error: String(err && err.message ? err.message : err)
-        });
-      }
-    }
-  }
-
-  async function sha256Base64(inputStr) {
-    const bytes = new TextEncoder().encode(inputStr);
-    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
-    let binary = '';
-    const arr = new Uint8Array(digest);
-    for (let i = 0; i < arr.length; i++) {
-      binary += String.fromCharCode(arr[i]);
-    }
-    return window.btoa(binary);
-  }
-
-  async function connectDedicatedObsBridge() {
-    if (!OBS_WS_PASS) {
-      await fetchObsPasswordFromApi();
-    }
-    if (bridgeReconnectTimer) {
-      clearTimeout(bridgeReconnectTimer);
-      bridgeReconnectTimer = null;
-    }
-    if (bridgeObsWs) {
-      try { bridgeObsWs.close(); } catch (e) {}
-      bridgeObsWs = null;
-      bridgeObsAuthenticated = false;
-    }
-
-    try {
-      const ws = new WebSocket(OBS_WS_URL);
-      bridgeObsWs = ws;
-
-      ws.addEventListener('message', async (ev) => {
-        try {
-          const packet = JSON.parse(ev.data);
-          if (!packet) return;
-
-          if (packet.op === 0 && packet.d) {
-            let authString = undefined;
-            if (packet.d.authentication && packet.d.authentication.challenge && packet.d.authentication.salt) {
-              const secret = await sha256Base64(OBS_WS_PASS + packet.d.authentication.salt);
-              authString = await sha256Base64(secret + packet.d.authentication.challenge);
-            }
-            const identifyPayload = {
-              op: 1,
-              d: { rpcVersion: 1 }
-            };
-            if (authString) {
-              identifyPayload.d.authentication = authString;
-            }
-            ws.send(JSON.stringify(identifyPayload));
-          } else if (packet.op === 2) {
-            bridgeObsAuthenticated = true;
-          } else if (packet.op === 5 && packet.d && packet.d.eventType === 'CustomEvent') {
-            handleIncomingObsCustomEvent(packet.d.eventData);
-          }
-        } catch (e) {}
-      });
-
-      ws.addEventListener('close', () => {
-        bridgeObsAuthenticated = false;
-        bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, 5000);
-      });
-
-      ws.addEventListener('error', () => {
-        try { ws.close(); } catch (e) {}
-      });
-    } catch (e) {
-      bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, 6000);
-    }
-  }
-
-  // 字幕ちゃん自身の初期化を一切邪魔しないよう、ページ読み込み完了後に接続を開始
-  if (document.readyState === 'complete') {
-    setTimeout(connectDedicatedObsBridge, 1500);
-  } else {
-    window.addEventListener('load', () => setTimeout(connectDedicatedObsBridge, 1500), { once: true });
-  }
-
-  window.addEventListener('message', (event) => {
+  window.addEventListener('message', async (event) => {
     if (event.source !== window) return;
     if (!ALLOWED_ORIGINS.has(event.origin)) return;
     if (!event.data || typeof event.data !== 'object') return;
     if (typeof event.data.type !== 'string') return;
-    if (event.data.type === 'OBS_WIDGETS_SERVER_PORT') {
-      const n = Number(event.data.port);
-      if (Number.isInteger(n) && n >= 1 && n <= 65535) {
-        serverPort = n;
-      }
-      return;
-    }
+
     if (event.data.type === 'OBS_WIDGETS_SET_JIMAKU_LANG') {
       const result = applyLanguageToJimakuChan(event.data.lang);
       window.postMessage({
@@ -466,6 +298,28 @@
         result,
         state: event.data.state
       }, window.location.origin);
+      return;
+    }
+
+    if (event.data.type === 'OBS_WIDGETS_CHROME_TRANSLATE_REQ' && event.data.reqId && event.data.text) {
+      try {
+        const res = await translateToJapaneseInChrome(event.data.text, event.data.hintLang || 'EN');
+        window.postMessage({
+          type: 'OBS_WIDGETS_CHROME_TRANSLATE_RES',
+          reqId: event.data.reqId,
+          ok: true,
+          translated: res.translated,
+          detectedLang: res.detectedLang,
+          engine: res.engine
+        }, window.location.origin);
+      } catch (err) {
+        window.postMessage({
+          type: 'OBS_WIDGETS_CHROME_TRANSLATE_RES',
+          reqId: event.data.reqId,
+          ok: false,
+          error: String(err && err.message ? err.message : err)
+        }, window.location.origin);
+      }
     }
   });
   window.postMessage({ type: 'OBS_WIDGETS_PAGE_BRIDGE_READY' }, window.location.origin);
