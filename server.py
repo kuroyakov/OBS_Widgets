@@ -84,6 +84,7 @@ class ResilientThreadingHTTPServer(ThreadingHTTPServer):
     # 正規のリクエストまで塞がれるのを防ぐ。上限超過の接続はキューに
     # 溜めず、その場で閉じて切り捨てる。
     MAX_CONCURRENT_REQUESTS = 32
+    TLS_HANDSHAKE_TIMEOUT_SEC = 10.0
 
     def __init__(self, *args, **kwargs):
         self._request_slots = threading.Semaphore(self.MAX_CONCURRENT_REQUESTS)
@@ -101,6 +102,23 @@ class ResilientThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            if isinstance(request, ssl.SSLSocket):
+                try:
+                    prev_timeout = request.gettimeout()
+                    request.settimeout(self.TLS_HANDSHAKE_TIMEOUT_SEC)
+                except OSError:
+                    self.shutdown_request(request)
+                    return
+                try:
+                    request.do_handshake()
+                except (ssl.SSLError, TimeoutError, OSError):
+                    self.shutdown_request(request)
+                    return
+                finally:
+                    try:
+                        request.settimeout(prev_timeout)
+                    except OSError:
+                        pass
             super().process_request_thread(request, client_address)
         finally:
             self._request_slots.release()
@@ -240,7 +258,9 @@ def _start_tls_server_if_configured():
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(TLS_CERT_FILE, TLS_KEY_FILE)
         httpd_tls = _create_server_on_port(TLS_PORT)
-        httpd_tls.socket = context.wrap_socket(httpd_tls.socket, server_side=True)
+        httpd_tls.socket = context.wrap_socket(
+            httpd_tls.socket, server_side=True, do_handshake_on_connect=False
+        )
         # OBS WebSocket トンネル (Issue #115) は TLS リスナーでのみ有効にする
         httpd_tls.obs_ws_tunnel_enabled = True
     except Exception as e:
