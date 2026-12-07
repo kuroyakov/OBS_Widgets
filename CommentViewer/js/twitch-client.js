@@ -294,6 +294,28 @@ function handleIrcUsernotice(tags, rest) {
   }
 }
 
+function parseIrcCommandAndParams(rest) {
+  let cursor = String(rest || '').trimStart();
+  if (cursor.startsWith(':')) {
+    const sp = cursor.indexOf(' ');
+    if (sp === -1) {
+      return { command: '', params: '' };
+    }
+    cursor = cursor.slice(sp + 1).trimStart();
+  }
+  if (!cursor) {
+    return { command: '', params: '' };
+  }
+  const cmdEnd = cursor.indexOf(' ');
+  if (cmdEnd === -1) {
+    return { command: cursor.toUpperCase(), params: '' };
+  }
+  return {
+    command: cursor.slice(0, cmdEnd).toUpperCase(),
+    params: cursor.slice(cmdEnd + 1).trimStart()
+  };
+}
+
 // IRC WebSocket の生テキストフレームを処理する関数（本番通信・重複テスト発火の両方で共用）
 function processRawIrcData(rawData, chName = channelName) {
   const ch = (chName || '').trim().toLowerCase();
@@ -306,11 +328,6 @@ function processRawIrcData(rawData, chName = channelName) {
       }
       continue;
     }
-    if (line.includes(`JOIN #${ch}`) || line.includes(':End of /NAMES list')) {
-      if (dotIrc) dotIrc.className = 'dot ok';
-      if (typeof updateViewerStatus === 'function') updateViewerStatus({ irc: 'ok' });
-      setLog(`✓ Chat接続完了 (#${ch})`);
-    }
 
     let tagPart = '';
     let rest = line;
@@ -322,17 +339,29 @@ function processRawIrcData(rawData, chName = channelName) {
       }
     }
     const tags = parseIrcTags(tagPart);
+    const { command, params } = parseIrcCommandAndParams(rest);
 
-    if (rest.includes('PRIVMSG')) {
+    if (ch) {
+      const paramTokens = params ? params.split(/\s+/) : [];
+      const joinTarget = (paramTokens[0] || '').replace(/^:/, '').toLowerCase();
+      const namesTarget = (paramTokens[1] || '').replace(/^:/, '').toLowerCase();
+      if (
+        (command === 'JOIN' && joinTarget === `#${ch}`) ||
+        (command === '366' && namesTarget === `#${ch}`)
+      ) {
+        if (dotIrc) dotIrc.className = 'dot ok';
+        if (typeof updateViewerStatus === 'function') updateViewerStatus({ irc: 'ok' });
+        setLog(`✓ Chat接続完了 (#${ch})`);
+      }
+    }
+
+    if (command === 'PRIVMSG') {
       handleIrcPrivmsg(tags, rest);
-    }
-    if (rest.includes('USERNOTICE')) {
+    } else if (command === 'USERNOTICE') {
       handleIrcUsernotice(tags, rest);
-    }
-    if (rest.includes('CLEARMSG')) {
+    } else if (command === 'CLEARMSG') {
       handleIrcClearmsg(tags, rest);
-    }
-    if (rest.includes('CLEARCHAT')) {
+    } else if (command === 'CLEARCHAT') {
       handleIrcClearchat(tags, rest);
     }
   }
