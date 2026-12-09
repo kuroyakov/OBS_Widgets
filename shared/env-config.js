@@ -77,10 +77,11 @@
   // シーン名・ソース名・フィルタ名の既定値。自分の OBS 構成に合わせて
   // env-config.local.js の OBS_LOCAL_ENV で同名キーを指定すると上書きできます。
   const OBS_SCENE_NAMES = Object.assign({
-    starting: 'Starting',
-    liveMain: 'Live Main',
-    liveChat: 'Live Chat',
-    ending:   'Ending'
+    starting:     'Starting',
+    liveMain:     'Live Main',
+    liveChat:     'Live Chat',
+    ending:       'Ending',
+    intermission: ''
   }, localEnv.OBS_SCENE_NAMES || {});
 
   const OBS_MEDIA_SOURCES = Object.assign({

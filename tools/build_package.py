@@ -134,6 +134,7 @@ PACKAGES = {
     "commentviewer": {
         "dirs": ["CommentViewer", "jimakuChan-auto-lang"],
         "shared": "ALL",
+        "exclude": ["CommentViewer/test/"],
         "extra": ["server.py",
                   "server/__init__.py", "server/away_reactors.py",
                   "server/away_state.py", "server/comment_viewer_users.py",
@@ -275,13 +276,23 @@ def collect(pkg):
         raise ValueError("LICENSE is not tracked")
     items.append(("LICENSE", "LICENSE"))
     # 除外指定の適用 (定義の誤記を検知するため、一致しない除外パスはエラーにする)
-    excludes = set(spec.get("exclude", ()))
-    if excludes:
+    raw_excludes = list(spec.get("exclude", ()))
+    if raw_excludes:
+        exact_excludes = {e for e in raw_excludes if not e.endswith("/")}
+        prefix_excludes = [e for e in raw_excludes if e.endswith("/")]
         present = {arc for _, arc in items}
-        unmatched = sorted(excludes - present)
+        unmatched = sorted(exact_excludes - present)
+        for pfx in prefix_excludes:
+            if not any(arc.startswith(pfx) for arc in present):
+                unmatched.append(pfx)
         if unmatched:
             raise ValueError(f"exclude paths not found in package: {unmatched}")
-        items = [(rel, arc) for rel, arc in items if arc not in excludes]
+        items = [
+            (rel, arc)
+            for rel, arc in items
+            if arc not in exact_excludes
+            and not any(arc.startswith(pfx) for pfx in prefix_excludes)
+        ]
     # 重複除去 (順序保持)
     seen = set()
     unique = []

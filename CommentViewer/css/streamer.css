@@ -1,0 +1,586 @@
+/* ========================================================
+ * 配信者モード専用スタイル (css/streamer.css / Issue #118)
+ * すべてのセレクタを body.mode-streamer 配下に閉じ、
+ * 通常オーバーレイ (?mode=streamer 以外) に一切影響を与えない。
+ * ======================================================== */
+
+body.mode-streamer {
+  background: #0f1117;
+  color: #f1f5f9;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  height: 100vh;
+  width: 100vw;
+  font-size: 15px;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ---------- ステータスヘッダー ---------- */
+body.mode-streamer #streamer-header {
+  flex: 0 0 auto;
+  min-height: 54px;
+  background: #171a24;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  z-index: 30;
+}
+
+body.mode-streamer .sm-header-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+body.mode-streamer .sm-header-status {
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+body.mode-streamer .sm-header-status::-webkit-scrollbar {
+  display: none;
+}
+
+body.mode-streamer .sm-header-actions {
+  flex: 0 0 auto;
+}
+
+body.mode-streamer .sm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  background: #242938;
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+body.mode-streamer .sm-badge.is-live {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #f87171;
+}
+
+body.mode-streamer .sm-badge.is-offline {
+  background: #272d3d;
+  color: #94a3b8;
+}
+
+body.mode-streamer .sm-badge.is-warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+body.mode-streamer .sm-badge.is-on {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+body.mode-streamer .sm-elapsed {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 13px;
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+body.mode-streamer .sm-scene {
+  font-size: 13px;
+  font-weight: 600;
+  color: #cbd5e1;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 接続状態ドット群 */
+body.mode-streamer .sm-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: rgba(15, 17, 23, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+body.mode-streamer .sm-dot-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+body.mode-streamer .sm-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+  flex-shrink: 0;
+}
+body.mode-streamer .sm-dot.ok { background: #22c55e; }
+body.mode-streamer .sm-dot.warn { background: #f59e0b; }
+body.mode-streamer .sm-dot.err { background: #ef4444; }
+
+/* ヘッダーボタン・フィルタ */
+body.mode-streamer .sm-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: #232836;
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 6px 11px;
+  min-height: 36px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+body.mode-streamer .sm-btn:active {
+  transform: scale(0.98);
+}
+
+body.mode-streamer .sm-btn[aria-pressed="true"] {
+  background: #3b82f6;
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+body.mode-streamer .sm-btn-danger-outline {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fca5a5;
+  background: rgba(127, 29, 29, 0.25);
+}
+
+body.mode-streamer .sm-filter-group {
+  display: inline-flex;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+body.mode-streamer .sm-filter-group .sm-btn {
+  border: none;
+  border-radius: 0;
+}
+
+/* ---------- サーバー異常警告バナー ---------- */
+body.mode-streamer #sm-server-banner {
+  flex: 0 0 auto;
+  background: #7f1d1d;
+  color: #fee2e2;
+  border-bottom: 1px solid #ef4444;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  z-index: 25;
+}
+
+/* ---------- メイン領域（タイムライン＋ドロワー） ---------- */
+body.mode-streamer #streamer-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  overflow: hidden;
+}
+
+/* タイムライン (#viewer-stage を配信者モード用に再レイアウト) */
+body.mode-streamer #viewer-stage {
+  position: relative;
+  left: auto;
+  bottom: auto;
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  height: 100%;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 10px 14px 72px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  pointer-events: auto;
+  z-index: 10;
+}
+
+body.mode-streamer #viewer-stage.filter-events-only .feed-item:not(.event-card) {
+  display: none;
+}
+
+/* 配信者モード用コンパクトカード */
+body.mode-streamer .feed-item {
+  background: #1a1e2a;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 8px;
+  padding: 8px 12px;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  animation: none;
+  transition: none;
+}
+
+body.mode-streamer .streamer-comment-card .comment-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+  flex-wrap: wrap;
+}
+
+body.mode-streamer .msg-time {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+body.mode-streamer .streamer-comment-card .user-name {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+body.mode-streamer .streamer-comment-card .comment-body {
+  font-size: 16px;
+  line-height: 1.42;
+  color: #f8fafc;
+}
+
+body.mode-streamer .comment-original {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: #94a3b8;
+  padding-left: 8px;
+  border-left: 2px solid rgba(148, 163, 184, 0.35);
+}
+
+/* 削除済みマーク (CLEARMSG / CLEARCHAT) */
+body.mode-streamer .feed-item.is-deleted {
+  opacity: 0.58;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+body.mode-streamer .feed-item.is-deleted .comment-body,
+body.mode-streamer .feed-item.is-deleted .comment-original {
+  text-decoration: line-through;
+}
+
+body.mode-streamer .deleted-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+  font-size: 11px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+/* イベントカード・システムイベントカード */
+body.mode-streamer .event-card.alert-card {
+  background: #232036;
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+body.mode-streamer .system-event-card {
+  background: #172434;
+  border-color: rgba(56, 189, 248, 0.42);
+}
+
+body.mode-streamer .system-event-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+body.mode-streamer .system-event-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #0284c7;
+  color: #ffffff;
+}
+
+body.mode-streamer .system-event-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #e0f2fe;
+}
+
+body.mode-streamer .system-event-detail {
+  margin-top: 3px;
+  font-size: 12px;
+  color: #bae6fd;
+}
+
+/* 既読ライン（単一マーカー） */
+body.mode-streamer .read-marker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+  color: #f59e0b;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+body.mode-streamer .read-marker::before,
+body.mode-streamer .read-marker::after {
+  content: '';
+  flex: 1 1 auto;
+  height: 1px;
+  background: rgba(245, 158, 11, 0.65);
+}
+
+/* 「最新へ戻る」ピル */
+body.mode-streamer #sm-scroll-latest {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 20;
+  background: #2563eb;
+  color: #ffffff;
+  border: 1px solid #60a5fa;
+  border-radius: 999px;
+  padding: 9px 18px;
+  font-size: 14px;
+  font-weight: 700;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+}
+
+/* ---------- 緊急操作ドロワー ---------- */
+body.mode-streamer #sm-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  z-index: 35;
+}
+
+body.mode-streamer #sm-drawer {
+  position: fixed;
+  top: 54px;
+  right: 0;
+  bottom: 0;
+  width: 310px;
+  max-width: 90vw;
+  background: #171b26;
+  border-left: 1px solid rgba(148, 163, 184, 0.28);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  z-index: 40;
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.5);
+}
+
+body.mode-streamer #sm-drawer[hidden],
+body.mode-streamer #sm-drawer-backdrop[hidden],
+body.mode-streamer #sm-stop-modal[hidden],
+body.mode-streamer #sm-server-banner[hidden],
+body.mode-streamer #sm-scroll-latest[hidden],
+body.mode-streamer #sm-health-warn[hidden],
+body.mode-streamer #sm-link-controller[hidden],
+body.mode-streamer #sm-away-section[hidden],
+body.mode-streamer #sm-intermission-section[hidden] {
+  display: none;
+}
+
+body.mode-streamer .sm-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+body.mode-streamer .sm-drawer-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+body.mode-streamer .sm-drawer-section {
+  background: #1e2332;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+body.mode-streamer .sm-drawer-section-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+body.mode-streamer .sm-action-btn {
+  width: 100%;
+  min-height: 44px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: #272e40;
+  color: #f8fafc;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
+body.mode-streamer .sm-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+body.mode-streamer .sm-action-btn.is-active {
+  background: #b45309;
+  border-color: #f59e0b;
+  color: #ffffff;
+}
+
+body.mode-streamer .sm-action-btn.is-confirming {
+  background: #d97706;
+  border-color: #fbbf24;
+  color: #ffffff;
+}
+
+body.mode-streamer .sm-action-btn.is-danger {
+  background: #991b1b;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+
+body.mode-streamer .sm-drawer-hint {
+  font-size: 11px;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+
+/* ---------- 緊急配信停止 2段階確認モーダル ---------- */
+body.mode-streamer #sm-stop-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+body.mode-streamer .sm-modal-card {
+  width: 100%;
+  max-width: 420px;
+  background: #1a1e2a;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  border-radius: 12px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+}
+
+body.mode-streamer .sm-modal-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #fca5a5;
+}
+
+body.mode-streamer .sm-modal-desc {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+body.mode-streamer .sm-modal-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(127, 29, 29, 0.28);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  font-size: 14px;
+  font-weight: 700;
+  color: #fee2e2;
+  cursor: pointer;
+}
+
+body.mode-streamer .sm-modal-check input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+body.mode-streamer .sm-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* ---------- 縦置き・狭幅レスポンシブ (ヘッダー2段＋ボトムシート) ---------- */
+@media (max-width: 820px), (orientation: portrait) {
+  body.mode-streamer #streamer-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  body.mode-streamer .sm-header-actions {
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+
+  body.mode-streamer #sm-drawer {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-width: none;
+    max-height: 75vh;
+    border-left: none;
+    border-top: 1px solid rgba(148, 163, 184, 0.32);
+    border-radius: 16px 16px 0 0;
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.6);
+  }
+}

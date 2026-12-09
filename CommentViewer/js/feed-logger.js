@@ -19,6 +19,16 @@
 (() => {
   'use strict';
 
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowFeedLog) {
+    window.FeedLog = {
+      record() {},
+      streamStarted() {},
+      streamEnded() {},
+      isLive() { return false; }
+    };
+    return;
+  }
+
   let streamLive = false;
   // 起動時の状態復元より先にマーカーを受けたら、復元結果で上書きしない
   let markerSeen = false;

@@ -10,16 +10,18 @@ CommentViewer/
 ├── index.html               # ステージ領域 (#viewer-stage) のみの配信オーバーレイ本体
 ├── settings.html            # 管理ページ（接続ステータス・設定・Twitch配信情報・YouTube枠作成・ユーザー台帳・テスト発火）
 ├── css/
-│   └── style.css            # コメントカード・アラートカード・アニメーション・HUDパネルのスタイル (~390行)
+│   ├── style.css            # コメントカード・アラートカード・アニメーションのスタイル
+│   └── streamer.css         # 配信者モード (?mode=streamer) 専用スタイル (body.mode-streamer 配下のみ)
 └── js/
     ├── settings.js          # 管理ページ（settings.html）のステータス・Twitch配信情報・YouTube枠作成・ユーザー台帳ロジック
-    ├── state-settings.js    # DOM参照・設定(settings)の読込/保存・重複ID排除・HキーHUD表示切替 (~155行)
-    ├── translator-jimaku.js # Chrome内蔵翻訳(直接＆OBS WebSocket×Chrome拡張ブリッジ)・Webフォールバック・字幕ちゃん連動 (~575行)
-    ├── voicevox-tts.js      # VOICEVOX話者リスト取得・読み上げテキスト整形・音声合成再生キュー・読み上げ状態通知 (~270行)
-    ├── feed-renderer.js     # Twitch/YouTubeバッジ生成・コメント/アラートDOM描画・重複耐性テスト発火 (~310行)
-    ├── feed-logger.js       # コメント・アラート履歴送信 (/api/feed-log) とセッション状態復元 (~85行)
-    ├── twitch-client.js     # Twitch IRC ＆ EventSub 接続・全イベント横断重複排除・マルチパケットテスト注入 (~640行)
-    └── youtube-poller.js    # YouTube Live ポーリング (/api/youtube/poll)・リロード時過去コメスキップ (~135行)
+    ├── state-settings.js    # DOM参照・VIEWER_MODE単一切り替え点・設定(settings)の読込/保存・重複ID排除
+    ├── translator-jimaku.js # Chrome内蔵翻訳(直接＆OBS WebSocket×Chrome拡張ブリッジ)・Webフォールバック・字幕ちゃん連動
+    ├── voicevox-tts.js      # VOICEVOX話者リスト取得・読み上げテキスト整形・音声合成再生キュー・読み上げ状態通知
+    ├── feed-renderer.js     # Twitch/YouTubeバッジ生成・コメント/アラートDOM描画・配信者モード用コンパクト描画・重複耐性テスト発火
+    ├── feed-logger.js       # コメント・アラート履歴送信 (/api/feed-log) とセッション状態復元
+    ├── twitch-client.js     # Twitch IRC ＆ EventSub 接続・全イベント横断重複排除・マルチパケットテスト注入
+    ├── youtube-poller.js    # YouTube Live ポーリング (/api/youtube/poll)・リロード時過去コメスキップ
+    └── streamer-mode.js     # 配信者モード (?mode=streamer) 専用コントローラ（通常モード時は不活性）
 ```
 
 ## 各JSモジュールの責務（`index.html` 読み込み順）
@@ -46,6 +48,18 @@ CommentViewer/
    * Twitch IRC WebSocket と Twitch EventSub WebSocket の同時接続および横断的な重複排除（チャネポ・ビッツ・継続サブスクの通常チャット混入防止、および IRC `USERNOTICE` と EventSub の二重発火防止）。
 7. **[js/youtube-poller.js](js/youtube-poller.js)**
    * 2秒間隔で `/api/youtube/poll` をポーリング（初回 `since=-1` でリロード前の過去コメント再読み上げを防止）。
+8. **[js/streamer-mode.js](js/streamer-mode.js)**
+   * `?mode=streamer` で開いた場合のみ有効化される配信者向け監視・緊急操作コントローラ（通常モード時は先頭で即 return し完全に不活性）。
+   * `state-settings.js` の単一切り替え点 `VIEWER_MODE` により、VOICEVOX 読み上げ・FeedLog 記録・字幕ちゃん連動・Chrome 拡張翻訳ブリッジ・ブラウザ直接翻訳・設定書き込み・BroadcastChannel 同期・ステータス上書き・ユーザー台帳更新・リモートコマンド実行をすべて抑止し、OBS 側オーバーレイとの同時起動でも二重読み上げやログ重複を起こしません。
+   * 最大300件のスクロールバック可能なタイムライン（未読カウンタ付き「最新へ戻る」、単一既読ライン、「イベントのみ」フィルタ、翻訳文＋原文併記、CLEARMSG/CLEARCHAT 削除マーク、`hype_train` / `stream.online` / `stream.offline` 表示）と、OBS WebSocket 共用接続によるステータスヘッダー（ON AIR/OFFLINE・経過時間・現在シーン・縦型出力・接続状態ドット・ドロップ警告）および折りたたみ式緊急操作ドロワー（離席トグル・2段階確認付き中断用シーン切替・チェックボックス付きモーダル確認による緊急配信停止）を提供します。
+   * 中断用シーン切替ボタンは `shared/env-config.local.js` の `OBS_SCENE_NAMES.intermission` にシーン名を設定した場合のみ表示されます（既定は空文字で非表示）。
+
+## 配信者モード（`?mode=streamer`）の使い方
+
+iPad などの別端末ブラウザから `https://<MacのLAN IP>:8443/CommentViewer/index.html?mode=streamer`（または `http://localhost:8080/CommentViewer/index.html?mode=streamer`）を開くと、配信画面には映さない配信者本人向けのダークテーマ画面として起動します。
+
+* 既存の OBS ブラウザソース（`?mode=streamer` なし、または `?theme=comic&hud=0`）と同時に開いても、配信者モード側からは読み上げ・FeedLog 送信・字幕連動・設定保存が一切発生しません。
+* 公開単体構成（Controller 拡張未導入・中断用シーン未設定・離席 API 無効構成）でもエラーにならず、未対応の UI は自動的に非表示になります。
 
 ## セットアップ（配布パッケージ利用時）
 
