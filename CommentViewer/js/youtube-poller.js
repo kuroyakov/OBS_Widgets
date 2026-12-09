@@ -73,6 +73,18 @@ async function pollYouTubeLiveChat() {
         }
       }
 
+      if (window.StreamerMode && typeof window.StreamerMode.onYouTubeStatus === 'function') {
+        try {
+          window.StreamerMode.onYouTubeStatus({
+            status: data.status || 'unknown',
+            videoId: data.video_id || '',
+            handle: data.youtube_handle || '',
+            error: data.error || '',
+            serverOk: true
+          });
+        } catch (e) {}
+      }
+
       // リロード直後の初回同期時は過去ログを再描画・再読み上げせず、以降の新着イベントのみ処理する
       if (!isFirstSync && Array.isArray(data.events)) {
         for (const ev of data.events) {
@@ -116,6 +128,15 @@ async function pollYouTubeLiveChat() {
     if (typeof lblYtStatus !== 'undefined' && lblYtStatus) {
       lblYtStatus.textContent = 'サーバー未応答';
       lblYtStatus.style.color = '#f87171';
+    }
+    if (window.StreamerMode && typeof window.StreamerMode.onYouTubeStatus === 'function') {
+      try {
+        window.StreamerMode.onYouTubeStatus({
+          status: 'error',
+          error: (e && e.message) || 'server_unreachable',
+          serverOk: false
+        });
+      } catch (err) {}
     }
   } finally {
     clearTimeout(timeoutId);

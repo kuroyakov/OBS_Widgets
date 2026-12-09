@@ -368,28 +368,42 @@ function processRawIrcData(rawData, chName = channelName) {
 }
 
 // 削除通知 (UC-09): 履歴に削除マーカーを残すため FeedLog へ送る。
-// 表示側のカードは従来どおり触らない (履歴でのみ削除を追えるようにする)。
+// 通常モードの表示側カードは従来どおり触らず、配信者モードのみフック経由で削除マークを付ける。
 function handleIrcClearmsg(tags, rest) {
-  if (!window.FeedLog) return;
   const targetId = tags['target-msg-id'] || '';
-  FeedLog.record({
-    kind: 'deletion',
-    id: targetId ? `del:${targetId}` : undefined,
-    targetId,
-    userLogin: tags['login'] || ''
-  });
+  const userLogin = tags['login'] || '';
+  if (window.FeedLog) {
+    FeedLog.record({
+      kind: 'deletion',
+      id: targetId ? `del:${targetId}` : undefined,
+      targetId,
+      userLogin
+    });
+  }
+  if (window.StreamerMode && typeof window.StreamerMode.onMessageDeleted === 'function') {
+    try {
+      window.StreamerMode.onMessageDeleted({ targetId, userLogin });
+    } catch (e) {}
+  }
 }
 
 function handleIrcClearchat(tags, rest) {
-  if (!window.FeedLog) return;
   const m = /CLEARCHAT #\S+(?: :(\S+))?/.exec(rest);
   const targetUser = (m && m[1]) || '';
-  FeedLog.record({
-    kind: 'deletion',
-    id: `clear:${targetUser || 'all'}:${tags['tmi-sent-ts'] || ''}`,
-    targetUser,
-    banDuration: tags['ban-duration'] || ''
-  });
+  const banDuration = tags['ban-duration'] || '';
+  if (window.FeedLog) {
+    FeedLog.record({
+      kind: 'deletion',
+      id: `clear:${targetUser || 'all'}:${tags['tmi-sent-ts'] || ''}`,
+      targetUser,
+      banDuration
+    });
+  }
+  if (window.StreamerMode && typeof window.StreamerMode.onChatCleared === 'function') {
+    try {
+      window.StreamerMode.onChatCleared({ targetUser, banDuration });
+    } catch (e) {}
+  }
 }
 
 function connectIrcChat(channel) {
@@ -695,8 +709,8 @@ function handleEventSubNotification(subType, event) {
   }
   else if (subType === 'stream.online') {
     // 配信マーカー (UC-09): タイトル・カテゴリを付けて記録を開始する
-    if (window.FeedLog) {
-      const startedAt = event.started_at || '';
+    const startedAt = event.started_at || '';
+    if (window.FeedLog && (typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowFeedLog)) {
       (async () => {
         let title = '';
         let category = '';
@@ -711,16 +725,28 @@ function handleEventSubNotification(subType, event) {
         FeedLog.streamStarted({ title, category, startedAt });
       })();
     }
+    if (window.StreamerMode && typeof window.StreamerMode.onSystemEvent === 'function') {
+      try {
+        window.StreamerMode.onSystemEvent({ type: 'stream.online', startedAt });
+      } catch (e) {}
+    }
   }
   else if (subType === 'stream.offline') {
     if (window.FeedLog) FeedLog.streamEnded();
+    if (window.StreamerMode && typeof window.StreamerMode.onSystemEvent === 'function') {
+      try {
+        window.StreamerMode.onSystemEvent({ type: 'stream.offline' });
+      } catch (e) {}
+    }
   }
   else if (subType && subType.startsWith('channel.hype_train.')) {
-    // ハイプトレイン (UC-09): カード表示はせず、履歴にだけ残す
+    const phase = subType.slice('channel.hype_train.'.length);
+    const level = event.level || 0;
+    const total = event.total || 0;
+    const goal = event.goal || 0;
+    const progress = event.progress || 0;
+    // ハイプトレイン (UC-09): 通常モードではカード表示はせず、履歴にだけ残す
     if (window.FeedLog) {
-      const phase = subType.slice('channel.hype_train.'.length);
-      const level = event.level || 0;
-      const total = event.total || 0;
       FeedLog.record({
         kind: 'alert',
         id: `hypetrain:${event.id || 'train'}:${phase}:${total}`,
@@ -728,9 +754,21 @@ function handleEventSubNotification(subType, event) {
         alertKind: `hype_train_${phase}`,
         level,
         total,
-        goal: event.goal || 0,
-        progress: event.progress || 0
+        goal,
+        progress
       });
+    }
+    if (window.StreamerMode && typeof window.StreamerMode.onSystemEvent === 'function') {
+      try {
+        window.StreamerMode.onSystemEvent({
+          type: subType,
+          phase,
+          level,
+          total,
+          goal,
+          progress
+        });
+      } catch (e) {}
     }
   }
 }

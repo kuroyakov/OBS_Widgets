@@ -24,6 +24,7 @@ let ttsStateSpeaking = false;
 let ttsHeartbeatTimer = null;
 
 function notifyTtsState(speaking, options) {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowTts) return;
   const isKeepalive = Boolean(options && options.keepalive);
   const fetcher = isKeepalive
     ? ((typeof fetch === 'function') ? fetch : null)
@@ -97,12 +98,13 @@ function notifyTtsIdleOnUnload() {
   setTtsSpeakingState(false, { keepalive: true });
 }
 
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+if ((typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowTts) && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('pagehide', notifyTtsIdleOnUnload);
   window.addEventListener('beforeunload', notifyTtsIdleOnUnload);
 }
 
 async function loadVoicevoxSpeakers() {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowTts) return;
   // 1. まずローカルの VOICEVOX Engine (127.0.0.1:50021) に直接接続を試行、失敗時は server.py 経由
   let speakersList = null;
   try {
@@ -160,11 +162,13 @@ async function loadVoicevoxSpeakers() {
 }
 
 // VOICEVOX が後から起動された場合でも自動で話者リストを取得して緑ドットにする定期チェック
-setInterval(() => {
-  if (typeof viewerStatus === 'undefined' || viewerStatus.voicevox !== 'ok') {
-    loadVoicevoxSpeakers();
-  }
-}, 6000);
+if (typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowTts) {
+  setInterval(() => {
+    if (typeof viewerStatus === 'undefined' || viewerStatus.voicevox !== 'ok') {
+      loadVoicevoxSpeakers();
+    }
+  }, 6000);
+}
 
 if (btnReloadSpeakers) btnReloadSpeakers.addEventListener('click', loadVoicevoxSpeakers);
 
@@ -195,6 +199,7 @@ function sanitizeTextForTts(rawText) {
 }
 
 function enqueueTts(japaneseText) {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowTts) return;
   if (!settings.tts_enabled) return;
   const cleaned = sanitizeTextForTts(japaneseText);
   if (!cleaned) return;

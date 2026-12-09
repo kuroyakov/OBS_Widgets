@@ -10,13 +10,36 @@ function isSafeImageUrl(url) {
   return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
 
+function formatTimestampHHMM(date = new Date()) {
+  const h = String(date.getHours()).padStart(2, '0');
+  const m = String(date.getMinutes()).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
 function appendFeedElement(el) {
   stage.appendChild(el);
-  const maxItems = settings.max_comments || 8;
-  while (stage.children.length > maxItems) {
-    stage.removeChild(stage.firstElementChild);
+  const isStreamer = (typeof VIEWER_MODE !== 'undefined' && VIEWER_MODE.isStreamer);
+  const maxItems = (typeof VIEWER_MODE !== 'undefined' && VIEWER_MODE.maxComments !== null)
+    ? VIEWER_MODE.maxComments
+    : (settings.max_comments || 8);
+  if (isStreamer) {
+    const feedItems = stage.querySelectorAll('.feed-item');
+    let excess = feedItems.length - maxItems;
+    let idx = 0;
+    while (excess > 0 && idx < feedItems.length) {
+      const oldest = feedItems[idx++];
+      if (oldest && oldest.parentNode === stage) {
+        stage.removeChild(oldest);
+        excess -= 1;
+      }
+    }
+  } else {
+    while (stage.children.length > maxItems) {
+      stage.removeChild(stage.firstElementChild);
+    }
   }
-  if (settings.hide_after_sec && settings.hide_after_sec > 0) {
+  const allowAutoHide = (typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowAutoHide);
+  if (allowAutoHide && settings.hide_after_sec && settings.hide_after_sec > 0) {
     setTimeout(() => {
       el.classList.add('fading-out');
       setTimeout(() => {
@@ -24,6 +47,48 @@ function appendFeedElement(el) {
       }, 420);
     }, settings.hide_after_sec * 1000);
   }
+  if (window.StreamerMode && typeof window.StreamerMode.onItemAppended === 'function') {
+    try {
+      window.StreamerMode.onItemAppended(el);
+    } catch (e) {}
+  }
+}
+
+function appendSystemEvent({ kind = 'system', badgeLabel = 'SYSTEM', title = '', detail = '' } = {}) {
+  if (typeof VIEWER_MODE === 'undefined' || !VIEWER_MODE.isStreamer) return null;
+  if (!stage) return null;
+  const card = document.createElement('div');
+  card.className = `feed-item system-event-card event-card${kind ? ` system-${kind}` : ''}`;
+
+  const header = document.createElement('div');
+  header.className = 'system-event-header';
+
+  const timeEl = document.createElement('span');
+  timeEl.className = 'msg-time';
+  timeEl.textContent = formatTimestampHHMM();
+  header.appendChild(timeEl);
+
+  const badgeEl = document.createElement('span');
+  badgeEl.className = 'system-event-badge';
+  badgeEl.textContent = badgeLabel;
+  header.appendChild(badgeEl);
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'system-event-title';
+  titleEl.textContent = title;
+  header.appendChild(titleEl);
+
+  card.appendChild(header);
+
+  if (detail) {
+    const detailEl = document.createElement('div');
+    detailEl.className = 'system-event-detail';
+    detailEl.textContent = detail;
+    card.appendChild(detailEl);
+  }
+
+  appendFeedElement(card);
+  return card;
 }
 
 // プラットフォーム識別アイコンバッジ生成 (Twitch: 紫グリッチロゴ / YouTube: 赤再生ロゴ)
@@ -282,6 +347,7 @@ function replaceAlertUserName(text, userName, callName) {
 }
 
 async function refreshUserLedger() {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowUserLedger) return false;
   try {
     const fetcher = (typeof authFetch === 'function') ? authFetch : fetch;
     const res = await fetcher(`${API_BASE}/api/comment-viewer/users`, { cache: 'no-store' });
@@ -301,10 +367,13 @@ async function refreshUserLedger() {
   }
 }
 
-refreshUserLedger();
-setInterval(refreshUserLedger, 60000);
+if (typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowUserLedger) {
+  refreshUserLedger();
+  setInterval(refreshUserLedger, 60000);
+}
 
 function reportUserVisitAsync(platform, userId, displayName, messageId) {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowUserLedger) return;
   if (!platform || !userId || typeof authFetch !== 'function') return;
   authFetch(`${API_BASE}/api/comment-viewer/users/visit`, {
     method: 'POST',
@@ -392,8 +461,60 @@ async function processIncomingChatInternal({
   // 3A. 日本語変換後のテキストを使ってビュワーのカードDOMを生成・表示
   const card = document.createElement('div');
   card.className = 'feed-item comment-card';
+  if (messageId) card.dataset.messageId = String(messageId);
+  if (userLogin) card.dataset.userLogin = String(userLogin).trim().toLowerCase();
 
-  if (settings.theme === 'comic') {
+  if (typeof VIEWER_MODE !== 'undefined' && VIEWER_MODE.isStreamer) {
+    // ========================================================
+    // 配信者モード用コンパクトカード（時刻・プラットフォーム・バッジ・翻訳原文併記）
+    // ========================================================
+    card.className = 'feed-item comment-card streamer-comment-card';
+
+    const header = document.createElement('div');
+    header.className = 'comment-header';
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'msg-time';
+    timeEl.textContent = formatTimestampHHMM();
+    header.appendChild(timeEl);
+
+    header.appendChild(createPlatformIconBadge(platform));
+
+    badges.forEach(b => {
+      const span = document.createElement('span');
+      span.className = `role-badge ${b.cls}`;
+      span.textContent = b.label;
+      header.appendChild(span);
+    });
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'user-name';
+    nameEl.style.color = userColor || '#a970ff';
+    nameEl.textContent = userName || '匿名ユーザー';
+    header.appendChild(nameEl);
+
+    if (japaneseResult.isTranslated) {
+      const langBadge = document.createElement('span');
+      langBadge.className = 'lang-badge';
+      langBadge.textContent = `🌐 ${japaneseResult.lang}→JA`;
+      header.appendChild(langBadge);
+    }
+
+    const body = document.createElement('div');
+    body.className = 'comment-body';
+    appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapaneseText);
+
+    card.appendChild(header);
+    card.appendChild(body);
+
+    if (japaneseResult.isTranslated && extractedText && extractedText !== finalJapaneseText) {
+      const origEl = document.createElement('div');
+      origEl.className = 'comment-original';
+      origEl.textContent = extractedText;
+      card.appendChild(origEl);
+    }
+
+  } else if (settings.theme === 'comic') {
     // ========================================================
     // コミック吹き出しスタイル（スト6風）
     // 1行目: [アバター] [名前ピル]
@@ -539,9 +660,13 @@ async function handleIncomingAlert({
 
   const rawAlertMessage = (userInput || messageText || '').trim();
   let finalInputJa = rawAlertMessage;
+  let alertTranslated = false;
+  let alertLang = 'JA';
   if (rawAlertMessage) {
     const trans = await convertCommentToJapanese(rawAlertMessage);
     finalInputJa = trans.text;
+    alertTranslated = Boolean(trans.isTranslated);
+    alertLang = trans.lang || 'JA';
   }
 
   // ユーザー名の抽出フォールバック
@@ -564,7 +689,56 @@ async function handleIncomingAlert({
 
   const card = document.createElement('div');
 
-  if (settings.theme === 'comic') {
+  if (typeof VIEWER_MODE !== 'undefined' && VIEWER_MODE.isStreamer) {
+    // ========================================================
+    // 配信者モード用イベントカード（時刻・原文併記・.event-card 付与）
+    // ========================================================
+    card.className = `feed-item alert-card event-card alert-${kind}`;
+
+    const top = document.createElement('div');
+    top.className = 'alert-top';
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'msg-time';
+    timeEl.textContent = formatTimestampHHMM();
+    top.appendChild(timeEl);
+
+    const pill = document.createElement('span');
+    pill.className = 'alert-type-label';
+    pill.appendChild(createPlatformIconBadge(platform));
+    const pillText = document.createElement('span');
+    pillText.textContent = typeLabel;
+    pill.appendChild(pillText);
+    top.appendChild(pill);
+
+    if (alertTranslated) {
+      const langBadge = document.createElement('span');
+      langBadge.className = 'lang-badge';
+      langBadge.textContent = `🌐 ${alertLang}→JA`;
+      top.appendChild(langBadge);
+    }
+
+    const title = document.createElement('div');
+    title.className = 'alert-title';
+    title.textContent = titleText;
+
+    card.appendChild(top);
+    card.appendChild(title);
+
+    if (finalInputJa) {
+      const msg = document.createElement('div');
+      msg.className = 'alert-message';
+      msg.textContent = finalInputJa;
+      card.appendChild(msg);
+      if (alertTranslated && rawAlertMessage && rawAlertMessage !== finalInputJa) {
+        const origEl = document.createElement('div');
+        origEl.className = 'comment-original';
+        origEl.textContent = rawAlertMessage;
+        card.appendChild(origEl);
+      }
+    }
+
+  } else if (settings.theme === 'comic') {
     // ========================================================
     // コミック吹き出しスタイル（スト6風）
     // 1行目: [アバター] [名前ピル (プラットフォーム + 種別バッジ + ユーザー名)]

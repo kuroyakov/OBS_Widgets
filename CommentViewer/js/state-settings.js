@@ -36,8 +36,30 @@ const chkReadAlerts = document.getElementById('chk-read-alerts');
 const btnClearFeed = document.getElementById('btn-clear-feed');
 const selTheme = document.getElementById('sel-theme');
 
-// URLパラメータ (?theme=comic / ?theme=default でスタイル指定。?hud=0 等の旧パラメータは無視して互換維持)
+// URLパラメータ (?theme=comic / ?theme=default でスタイル指定。?mode=streamer で配信者モードを有効化。?hud=0 等の旧パラメータは無視して互換維持)
 const urlParams = new URLSearchParams(window.location.search);
+
+// 単一切り替え点: ?mode=streamer のみ配信者モードを有効化し、副作用モジュールを一括ゲートする (Issue #118)
+const isStreamerMode = String(urlParams.get('mode') || '').trim().toLowerCase() === 'streamer';
+const VIEWER_MODE = Object.freeze({
+  isStreamer: isStreamerMode,
+  allowTts: !isStreamerMode,
+  allowFeedLog: !isStreamerMode,
+  allowJimakuSync: !isStreamerMode,
+  allowChromeTranslateBridge: !isStreamerMode,
+  allowBrowserDirectTranslate: !isStreamerMode,
+  allowRemoteSettingsWrite: !isStreamerMode,
+  allowBroadcastChannelSync: !isStreamerMode,
+  allowStatusReport: !isStreamerMode,
+  allowRemoteCommands: !isStreamerMode,
+  allowUserLedger: !isStreamerMode,
+  maxComments: isStreamerMode ? 300 : null,
+  allowAutoHide: !isStreamerMode
+});
+window.VIEWER_MODE = VIEWER_MODE;
+if (VIEWER_MODE.isStreamer && document.body) {
+  document.body.classList.add('mode-streamer');
+}
 
 // URLパラメータからテーマを取得（大文字小文字 ?Theme= / ?theme= / ?style= / ?Style= に完全対応）
 function getUrlTheme() {
@@ -103,15 +125,17 @@ function markProcessed(id) {
 let controlChannel = null;
 let authChannel = null;
 try {
-  controlChannel = new BroadcastChannel('obs_widgets_comment_viewer_v1');
-  controlChannel.onmessage = (ev) => {
-    const data = ev.data || {};
-    if (data.type === 'update_settings' && data.settings) {
-      applySettingsToUI(data.settings, false);
-    } else if (data.type === 'users_updated') {
-      if (typeof refreshUserLedger === 'function') refreshUserLedger();
-    }
-  };
+  if (VIEWER_MODE.allowBroadcastChannelSync) {
+    controlChannel = new BroadcastChannel('obs_widgets_comment_viewer_v1');
+    controlChannel.onmessage = (ev) => {
+      const data = ev.data || {};
+      if (data.type === 'update_settings' && data.settings) {
+        applySettingsToUI(data.settings, false);
+      } else if (data.type === 'users_updated') {
+        if (typeof refreshUserLedger === 'function') refreshUserLedger();
+      }
+    };
+  }
   authChannel = new BroadcastChannel('obs_widgets_twitch_auth_v1');
   authChannel.onmessage = (ev) => {
     if (ev.data && ev.data.type === 'auth_updated') {
@@ -134,6 +158,7 @@ let lastKnownCommandSeq = -1;
 let statusReportTimer = null;
 
 function reportViewerStatusToServer() {
+  if (!VIEWER_MODE.allowStatusReport) return;
   if (typeof authFetch !== 'function') return;
   authFetch(`${API_BASE}/api/comment-viewer/status`, {
     method: 'POST',
@@ -151,12 +176,21 @@ function updateViewerStatus(partial) {
     }
   }
   if (changed) {
-    if (statusReportTimer) clearTimeout(statusReportTimer);
-    statusReportTimer = setTimeout(reportViewerStatusToServer, 150);
+    if (VIEWER_MODE.allowStatusReport) {
+      if (statusReportTimer) clearTimeout(statusReportTimer);
+      statusReportTimer = setTimeout(reportViewerStatusToServer, 150);
+    }
+    if (window.StreamerMode && typeof window.StreamerMode.onViewerStatusChanged === 'function') {
+      try {
+        window.StreamerMode.onViewerStatusChanged(Object.assign({}, viewerStatus));
+      } catch (e) {}
+    }
   }
 }
 
-setInterval(reportViewerStatusToServer, 10000);
+if (VIEWER_MODE.allowStatusReport) {
+  setInterval(reportViewerStatusToServer, 10000);
+}
 
 async function syncSettingsFromServerIfChanged() {
   try {
@@ -177,7 +211,7 @@ async function syncSettingsFromServerIfChanged() {
     }
 
     const usersSeq = typeof data.users_seq === 'number' ? data.users_seq : -1;
-    if (usersSeq > 0 && usersSeq !== lastKnownUsersSeq) {
+    if (VIEWER_MODE.allowUserLedger && usersSeq > 0 && usersSeq !== lastKnownUsersSeq) {
       if (typeof refreshUserLedger === 'function') {
         const ok = await refreshUserLedger();
         if (ok) lastKnownUsersSeq = usersSeq;
@@ -186,7 +220,7 @@ async function syncSettingsFromServerIfChanged() {
       }
     }
 
-    if (Array.isArray(data.commands)) {
+    if (VIEWER_MODE.allowRemoteCommands && Array.isArray(data.commands)) {
       if (lastKnownCommandSeq < 0) {
         // 初回同期時は既存コマンドをスキップして最新 seq に合わせる
         lastKnownCommandSeq = data.commands.reduce((m, c) => Math.max(m, Number(c.seq || 0)), 0);
@@ -247,18 +281,20 @@ function applySettingsToUI(newSettings, saveRemote = true) {
   if (chkReadUser) chkReadUser.checked = Boolean(settings.read_username);
   if (chkReadAlerts) chkReadAlerts.checked = Boolean(settings.read_alerts);
 
-  try {
-    localStorage.setItem('obs_comment_viewer_settings_v1', JSON.stringify(settings));
-  } catch (e) {}
+  if (VIEWER_MODE.allowRemoteSettingsWrite) {
+    try {
+      localStorage.setItem('obs_comment_viewer_settings_v1', JSON.stringify(settings));
+    } catch (e) {}
 
-  if (saveRemote) {
-    authFetch(`${API_BASE}/api/twitch/save-config`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ viewer_settings: settings })
-    }).catch(() => {});
-    if (controlChannel) {
-      controlChannel.postMessage({ type: 'settings_synced', settings });
+    if (saveRemote) {
+      authFetch(`${API_BASE}/api/twitch/save-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ viewer_settings: settings })
+      }).catch(() => {});
+      if (controlChannel) {
+        controlChannel.postMessage({ type: 'settings_synced', settings });
+      }
     }
   }
 }

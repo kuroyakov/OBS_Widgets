@@ -207,6 +207,9 @@ async function translateWithChromeBuiltIn(text, hintLang = 'EN') {
  * Chrome内蔵翻訳を呼び出すブリッジ関数（OBSブラウザソース CEF 用）
  * ======================================================== */
 function translateViaChromeExtensionBridge(text, hintLang = 'EN', timeoutMs = 1500) {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowChromeTranslateBridge) {
+    return Promise.resolve(null);
+  }
   if (!obsForJimakuConnected || !obsForJimaku) {
     return Promise.resolve(null);
   }
@@ -475,44 +478,50 @@ async function convertCommentToJapanese(rawText) {
   }
 
   let detectedSourceLang = inferForeignLanguageFromText(trimmed);
+  const allowDirectTranslate = (typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowBrowserDirectTranslate);
+  const allowChromeBridge = (typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowChromeTranslateBridge);
 
   // 3-A. ステージ0-A: ローカル Chrome 内蔵オンデバイス翻訳 (CommentViewer 自体を Chrome で開いている場合)
-  const chromeBuiltInRes = await translateWithChromeBuiltIn(trimmed, detectedSourceLang);
-  if (chromeBuiltInRes && isValidJapaneseTranslation(trimmed, chromeBuiltInRes.translated)) {
-    const finalJa = replaceRemainingEnglishWithJapanese(chromeBuiltInRes.translated);
-    const resObj = {
-      text: finalJa,
-      isTranslated: true,
-      lang: (chromeBuiltInRes.detectedLang || detectedSourceLang || 'EN').toUpperCase()
-    };
-    saveTranslationCache(trimmed, resObj);
-    if (dotTranslate) dotTranslate.className = 'dot ok';
-    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
-    noteTranslationStageSuccess('chrome');
-    setLog(`🌐 翻訳完了(Chrome内蔵/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
-    return resObj;
+  if (allowDirectTranslate) {
+    const chromeBuiltInRes = await translateWithChromeBuiltIn(trimmed, detectedSourceLang);
+    if (chromeBuiltInRes && isValidJapaneseTranslation(trimmed, chromeBuiltInRes.translated)) {
+      const finalJa = replaceRemainingEnglishWithJapanese(chromeBuiltInRes.translated);
+      const resObj = {
+        text: finalJa,
+        isTranslated: true,
+        lang: (chromeBuiltInRes.detectedLang || detectedSourceLang || 'EN').toUpperCase()
+      };
+      saveTranslationCache(trimmed, resObj);
+      if (dotTranslate) dotTranslate.className = 'dot ok';
+      if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
+      noteTranslationStageSuccess('chrome');
+      setLog(`🌐 翻訳完了(Chrome内蔵/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
+      return resObj;
+    }
   }
 
   // 3-B. ステージ0-B: OBS ブラウザソース (CEF) から OBS WebSocket 経由で
   //      裏で開いている Chrome 拡張 (jimakuChan-auto-lang) の Chrome 内蔵翻訳を呼び出すブリッジ
-  const bridgeRes = await translateViaChromeExtensionBridge(trimmed, detectedSourceLang, 1500);
-  if (bridgeRes && bridgeRes.ok && isValidJapaneseTranslation(trimmed, bridgeRes.translated)) {
-    const finalJa = replaceRemainingEnglishWithJapanese(bridgeRes.translated);
-    const resObj = {
-      text: finalJa,
-      isTranslated: true,
-      lang: (bridgeRes.detectedLang || detectedSourceLang || 'EN').toUpperCase()
-    };
-    saveTranslationCache(trimmed, resObj);
-    if (dotTranslate) dotTranslate.className = 'dot ok';
-    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
-    noteTranslationStageSuccess('bridge');
-    setLog(`🌐 翻訳完了(Chrome拡張内蔵/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
-    return resObj;
+  if (allowChromeBridge) {
+    const bridgeRes = await translateViaChromeExtensionBridge(trimmed, detectedSourceLang, 1500);
+    if (bridgeRes && bridgeRes.ok && isValidJapaneseTranslation(trimmed, bridgeRes.translated)) {
+      const finalJa = replaceRemainingEnglishWithJapanese(bridgeRes.translated);
+      const resObj = {
+        text: finalJa,
+        isTranslated: true,
+        lang: (bridgeRes.detectedLang || detectedSourceLang || 'EN').toUpperCase()
+      };
+      saveTranslationCache(trimmed, resObj);
+      if (dotTranslate) dotTranslate.className = 'dot ok';
+      if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
+      noteTranslationStageSuccess('bridge');
+      setLog(`🌐 翻訳完了(Chrome拡張内蔵/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
+      return resObj;
+    }
   }
 
   // 4. ステージ1: ブラウザから直接 Google 翻訳 (Chromeが閉じている時などのフォールバック・429クールダウン制御付き)
-  if (Date.now() >= browserGtxCooldownUntil) {
+  if (allowDirectTranslate && Date.now() >= browserGtxCooldownUntil) {
     try {
       const { translated, detectedLang } = await fetchGoogleTranslateDirect(trimmed, 'auto');
       if (detectedLang && detectedLang !== 'auto') {
@@ -527,7 +536,7 @@ async function convertCommentToJapanese(rawText) {
         };
         saveTranslationCache(trimmed, resObj);
         if (dotTranslate) dotTranslate.className = 'dot ok';
-    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
+        if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
         noteTranslationStageSuccess('google');
         setLog(`🌐 翻訳完了(${resObj.lang}): "${finalJa.slice(0, 22)}"`);
         return resObj;
@@ -538,12 +547,20 @@ async function convertCommentToJapanese(rawText) {
   }
 
   // 5. ステージ2: ローカルサーバー (/api/translate) 経由の翻訳フォールバック
+  const serverTranslateController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const serverTranslateTimer = serverTranslateController
+    ? setTimeout(() => serverTranslateController.abort(), 5000)
+    : null;
   try {
-    const res = await fetch(`${API_BASE}/api/translate`, {
+    const fetchOpts = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: trimmed })
-    });
+    };
+    if (serverTranslateController) {
+      fetchOpts.signal = serverTranslateController.signal;
+    }
+    const res = await fetch(`${API_BASE}/api/translate`, fetchOpts);
     if (res.ok) {
       const data = await res.json();
       if (data.detected_lang && data.detected_lang !== 'error' && data.detected_lang !== 'auto') {
@@ -558,7 +575,7 @@ async function convertCommentToJapanese(rawText) {
         };
         saveTranslationCache(trimmed, resObj);
         if (dotTranslate) dotTranslate.className = 'dot ok';
-    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
+        if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
         noteTranslationStageSuccess('server');
         setLog(`🌐 翻訳完了(Server/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
         return resObj;
@@ -566,32 +583,36 @@ async function convertCommentToJapanese(rawText) {
     }
   } catch (errServer) {
     console.warn('Server translate fallback:', errServer);
+  } finally {
+    if (serverTranslateTimer !== null) clearTimeout(serverTranslateTimer);
   }
 
   // 6. ステージ3: MyMemory 翻訳API フォールバック
-  try {
-    const langPair = `${detectedSourceLang.toLowerCase()}|ja`;
-    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=${encodeURIComponent(langPair)}`;
-    const mmRes = await fetch(mmUrl);
-    if (mmRes.ok) {
-      const mmData = await mmRes.json();
-      const mmText = mmData && mmData.responseData && mmData.responseData.translatedText;
-      if (isValidJapaneseTranslation(trimmed, mmText)) {
-        const finalJa = replaceRemainingEnglishWithJapanese(mmText);
-        const resObj = {
-          text: finalJa,
-          isTranslated: true,
-          lang: detectedSourceLang.toUpperCase()
-        };
-        saveTranslationCache(trimmed, resObj);
-        if (dotTranslate) dotTranslate.className = 'dot ok';
-    if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
-        noteTranslationStageSuccess('mymemory');
-        setLog(`🌐 翻訳完了(MM/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
-        return resObj;
+  if (allowDirectTranslate) {
+    try {
+      const langPair = `${detectedSourceLang.toLowerCase()}|ja`;
+      const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=${encodeURIComponent(langPair)}`;
+      const mmRes = await fetch(mmUrl);
+      if (mmRes.ok) {
+        const mmData = await mmRes.json();
+        const mmText = mmData && mmData.responseData && mmData.responseData.translatedText;
+        if (isValidJapaneseTranslation(trimmed, mmText)) {
+          const finalJa = replaceRemainingEnglishWithJapanese(mmText);
+          const resObj = {
+            text: finalJa,
+            isTranslated: true,
+            lang: detectedSourceLang.toUpperCase()
+          };
+          saveTranslationCache(trimmed, resObj);
+          if (dotTranslate) dotTranslate.className = 'dot ok';
+          if (typeof updateViewerStatus === 'function') updateViewerStatus({ translate: 'ok' });
+          noteTranslationStageSuccess('mymemory');
+          setLog(`🌐 翻訳完了(MM/${resObj.lang}): "${finalJa.slice(0, 22)}"`);
+          return resObj;
+        }
       }
-    }
-  } catch (errMm) {}
+    } catch (errMm) {}
+  }
 
   // 7. 最終フォールバック: 単語辞書でカタカナ・日本語化
   const fallbackJa = replaceRemainingEnglishWithJapanese(trimmed);
@@ -647,15 +668,25 @@ const jimakuObsClient = window.OBSWidgetsClient.createManagedObsClient({
         }
       }
     });
+    if (window.StreamerMode && typeof window.StreamerMode.onObsSetupListeners === 'function') {
+      try { window.StreamerMode.onObsSetupListeners(instance); } catch (e) {}
+    }
   },
   onConnected: (instance) => {
     obsForJimaku = instance;
     obsForJimakuConnected = true;
+    if (window.StreamerMode && typeof window.StreamerMode.onObsConnected === 'function') {
+      try { window.StreamerMode.onObsConnected(instance); } catch (e) {}
+    }
   },
-  onDisconnected: () => {
+  onDisconnected: (err) => {
     obsForJimakuConnected = false;
+    if (window.StreamerMode && typeof window.StreamerMode.onObsDisconnected === 'function') {
+      try { window.StreamerMode.onObsDisconnected(err); } catch (e) {}
+    }
   }
 });
+window.CommentViewerObsClient = jimakuObsClient;
 
 jimakuObsClient.connect();
 
@@ -693,9 +724,12 @@ function renderJimakuLangStatus() {
   }
 }
 
-setInterval(renderJimakuLangStatus, 1000);
+if (typeof VIEWER_MODE === 'undefined' || VIEWER_MODE.allowJimakuSync) {
+  setInterval(renderJimakuLangStatus, 1000);
+}
 
 async function notifyForeignCommentToJimakuChan(detectedLangCode, isReset = false) {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowJimakuSync) return;
   if (isReset) {
     jimakuLangState.lang = 'en';
     jimakuLangState.lastForeignCommentMs = 0;

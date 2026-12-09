@@ -9,7 +9,7 @@ window.OBS_LOCAL_ENV = {
   STREAMER_NAME: 'STREAMER_NAME'
   // OBS のシーン名・ソース名・フィルタ名が既定値と異なる場合は、必要なものだけ
   // 上書きできます（例）:
-  // OBS_SCENE_NAMES: { starting: '開始画面', liveMain: 'メイン', liveChat: '雑談', ending: '終了画面' },
+  // OBS_SCENE_NAMES: { starting: '開始画面', liveMain: 'メイン', liveChat: '雑談', ending: '終了画面', intermission: '中断画面' },
   // OBS_MEDIA_SOURCES: { intro: 'イントロ', bgm: 'BGMソース', outro: 'アウトロ', keyboardVisualizer: 'KeyboardVisualizer' },
   // OBS_FILTER_NAMES: { bgmFadeIn: 'フェードイン', bgmFadeOut: 'フェードアウト' },
   // OBS_AUDIO_SOURCES: { desktop: 'デスクトップ音声' },
