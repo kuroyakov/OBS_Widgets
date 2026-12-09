@@ -139,5 +139,61 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
         self.assertNotIn("Full Changelog", notes)
 
 
+class TestDirectoryPrefixExclude(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        _git(self.repo, "init")
+        for rel in (
+            "LICENSE",
+            "SampleWidget/index.html",
+            "SampleWidget/test/unit.test.js",
+            "SampleWidget/test/nested/helper.js",
+        ):
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"init {rel}\n", encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "chore: initial commit")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_trailing_slash_prefix_excludes_matching_files(self):
+        fake_packages = {
+            "sample": {
+                "dirs": ["SampleWidget"],
+                "shared": [],
+                "extra": [],
+                "exclude": ["SampleWidget/test/"],
+            }
+        }
+        with (
+            mock.patch.object(build_package, "REPO", self.repo),
+            mock.patch.dict(build_package.PACKAGES, fake_packages, clear=True),
+        ):
+            items = build_package.collect("sample")
+        arcs = {arc for _, arc in items}
+        self.assertIn("SampleWidget/index.html", arcs)
+        self.assertNotIn("SampleWidget/test/unit.test.js", arcs)
+        self.assertNotIn("SampleWidget/test/nested/helper.js", arcs)
+
+    def test_unmatched_trailing_slash_prefix_raises_value_error(self):
+        fake_packages = {
+            "sample": {
+                "dirs": ["SampleWidget"],
+                "shared": [],
+                "extra": [],
+                "exclude": ["SampleWidget/nonexistent/"],
+            }
+        }
+        with (
+            mock.patch.object(build_package, "REPO", self.repo),
+            mock.patch.dict(build_package.PACKAGES, fake_packages, clear=True),
+        ):
+            with self.assertRaises(ValueError):
+                build_package.collect("sample")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

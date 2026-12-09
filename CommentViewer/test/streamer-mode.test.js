@@ -351,7 +351,7 @@ function createHarness({
   };
 
   const sandbox = {
-    console: { log() {}, warn() {}, error() {} },
+    console: { log() {}, info() {}, warn() {}, error() {} },
     URLSearchParams,
     AbortController,
     AbortSignal,
@@ -931,6 +931,79 @@ test('Emergency operations require 2-step confirmation, stop vertical before Sto
   assert.equal(h.doc.getElementById('sm-vertical').textContent, '縦: --');
   assert.equal(h.doc.getElementById('sm-btn-intermission').disabled, true);
   assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, true);
+
+  h.ctx.StreamerMode.destroy();
+});
+
+test('Non-stream outputs (aitum_vertical_record, vertical_backtrack, virtualcam) do not set verticalActive and are not passed to StopOutput', async () => {
+  let mainStreaming = false;
+  const h = createHarness({
+    search: '?mode=streamer',
+    obsCallImpl: async (method) => {
+      if (method === 'GetStreamStatus') {
+        return { outputActive: mainStreaming, outputDuration: 10000, outputTotalFrames: 100, outputSkippedFrames: 0, outputCongestion: 0 };
+      }
+      if (method === 'GetCurrentProgramScene') {
+        return { currentProgramSceneName: 'Live Main' };
+      }
+      if (method === 'GetSceneList') {
+        return { scenes: [{ sceneName: 'Live Main' }] };
+      }
+      if (method === 'GetOutputList') {
+        return {
+          outputs: [
+            { outputName: 'adv_stream', outputKind: 'rtmp_output', outputActive: mainStreaming, outputFlags: { OBS_OUTPUT_SERVICE: true } },
+            { outputName: 'aitum_vertical_record', outputKind: 'ffmpeg_muxer', outputActive: true, outputFlags: { OBS_OUTPUT_SERVICE: false } },
+            { outputName: 'vertical_backtrack', outputKind: 'replay_buffer', outputActive: true, outputFlags: { OBS_OUTPUT_SERVICE: false } },
+            { outputName: 'virtualcam_output', outputKind: 'virtualcam_output', outputActive: true, outputFlags: { OBS_OUTPUT_SERVICE: true } }
+          ]
+        };
+      }
+      if (method === 'GetStats') {
+        return { outputTotalFrames: 100, outputSkippedFrames: 0 };
+      }
+      return {};
+    },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/away-state') || url.endsWith('/api/launcher/status')) {
+        return { ok: false, status: 404, async json() { return {}; } };
+      }
+      return { ok: true, status: 200, async json() { return { status: 'live', latest_seq: 1, events: [] }; } };
+    }
+  });
+
+  h.loadScripts(ALL_VIEWER_SCRIPTS);
+  h.triggerObsConnect();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  // Only non-stream outputs are active while main stream is offline -> verticalActive must stay false
+  assert.equal(h.ctx.StreamerMode.getState().verticalActive, false);
+  assert.equal(h.doc.getElementById('sm-vertical').textContent, '縦: OFF');
+  assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, true);
+
+  // Now main stream goes live; emergency stop must call StopStream but NEVER StopOutput for non-stream outputs
+  mainStreaming = true;
+  h.mockObsInstance.emit('StreamStateChanged', { outputActive: true });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(h.ctx.StreamerMode.getState().verticalActive, false);
+  assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, false);
+
+  h.obsCalls.length = 0;
+  h.doc.getElementById('sm-btn-stop-stream').click();
+  const chk = h.doc.getElementById('sm-stop-confirm-chk');
+  chk.checked = true;
+  chk.dispatchEvent('change');
+  h.doc.getElementById('sm-stop-confirm-exec').click();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const stopOutputCalls = h.obsCalls.filter(c => c.method === 'StopOutput');
+  assert.equal(stopOutputCalls.length, 0);
+  const stopStreamCalls = h.obsCalls.filter(c => c.method === 'StopStream');
+  assert.equal(stopStreamCalls.length, 1);
 
   h.ctx.StreamerMode.destroy();
 });

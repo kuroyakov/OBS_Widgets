@@ -93,9 +93,13 @@
     const name = String(output.outputName || '');
     const kind = String(output.outputKind || '');
     if (!name || name === 'adv_stream' || name === 'simple_stream') return false;
+    const combined = `${name} ${kind}`;
+    if (/virtualcam|replay|backtrack|record|file_output|archive/i.test(combined)) {
+      return false;
+    }
     const flags = output.outputFlags || {};
     if (flags.OBS_OUTPUT_SERVICE) return true;
-    return /vertical|aitum|multi|rtmp/i.test(`${kind} ${name}`);
+    return /vertical|aitum|multi|rtmp/i.test(combined);
   }
 
   function buildDom() {
@@ -776,6 +780,15 @@
     }
   }
 
+  function disableAwaySupportOn404() {
+    if (!state.awaySupported) return;
+    state.awaySupported = false;
+    stopAwayPolling();
+    if (typeof console !== 'undefined' && typeof console.info === 'function') {
+      console.info('[streamer-mode] /api/away-state returned 404; disabling away toggle UI and stopping polling.');
+    }
+  }
+
   async function pollAwayState() {
     if (!state.awaySupported || state.awayInFlight) return;
     const myGen = state.awayGen;
@@ -783,9 +796,8 @@
       const res = await getAuthFetch()(`${getApiBase()}/api/away-state`, { cache: 'no-store' });
       if (myGen !== state.awayGen) return;
       if (res.status === 404) {
-        state.awaySupported = false;
+        disableAwaySupportOn404();
         state.awayServerOk = true;
-        stopAwayPolling();
         updateAwayUi();
         updateServerBanner();
         return;
@@ -822,8 +834,7 @@
         body: JSON.stringify({ active: nextActive, source: 'streamer-mode' })
       });
       if (res.status === 404) {
-        state.awaySupported = false;
-        stopAwayPolling();
+        disableAwaySupportOn404();
       } else if (res.ok) {
         const data = await res.json().catch(() => null);
         if (myGen === state.awayGen) {
