@@ -124,6 +124,11 @@ button:disabled {
   color: #ffffff;
 }
 
+.btn-icon {
+  padding: 0 9px;
+  font-size: 15px;
+}
+
 #btn-api-token {
   padding: 0 8px;
   font-size: 15px;
@@ -353,6 +358,35 @@ button:disabled {
 .token-btn-primary {
   background: #3b82f6;
   color: #ffffff;
+}
+
+@media (max-width: 1280px) {
+  #toolbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .tool-group {
+    padding: 4px 5px;
+    gap: 4px;
+  }
+
+  .tool-group button {
+    padding: 0 9px;
+  }
+
+  #select-source {
+    max-width: 155px;
+  }
+
+  .share-pill {
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+
+  .dirty-badge {
+    padding: 4px 6px;
+  }
 }
 
 @media (max-width: 960px) {

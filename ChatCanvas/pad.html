@@ -24,18 +24,18 @@
 
     <!-- 2. ボカシ編集（ドラッグで矩形指定） -->
     <div class="tool-group">
-      <button id="btn-undo" type="button" title="直前のボカシを元に戻す" disabled>↩️ 戻す</button>
-      <button id="btn-redo" type="button" title="元に戻したボカシをやり直す" disabled>↪️ やり直す</button>
-      <button id="btn-clear-blur" type="button" title="下書きのボカシをすべて解除" disabled>🧹 全解除</button>
+      <button id="btn-undo" type="button" class="btn-icon" title="直前のボカシを元に戻す" aria-label="直前のボカシを元に戻す" disabled>↩️</button>
+      <button id="btn-redo" type="button" class="btn-icon" title="元に戻したボカシをやり直す" aria-label="元に戻したボカシをやり直す" disabled>↪️</button>
+      <button id="btn-clear-blur" type="button" class="btn-icon" title="下書きのボカシをすべて解除" aria-label="下書きのボカシをすべて解除" disabled>🧹</button>
       <span id="blur-count" class="meta-badge" title="適用中のボカシ矩形数">ボカシ: 0</span>
     </div>
 
     <!-- 3. 共有・共有解除（配信への反映はここだけ） -->
     <div class="tool-group share-group">
       <span id="share-status-pill" class="share-pill">未共有</span>
-      <span id="draft-dirty-badge" class="dirty-badge" hidden>未反映の変更あり</span>
-      <button id="btn-share" type="button" class="btn-share" title="ボカシ焼き込み済みの画像を配信（overlay）に反映" disabled>📺 共有（配信に反映）</button>
-      <button id="btn-unshare" type="button" class="btn-unshare" title="配信（overlay）を空白に戻す（下書きは残ります）" disabled>🚫 共有解除（配信を空白に）</button>
+      <span id="draft-dirty-badge" class="dirty-badge" title="共有後にボカシまたはキャプチャが変更されています" hidden>未反映あり</span>
+      <button id="btn-share" type="button" class="btn-share" title="ボカシ焼き込み済みの画像を配信（overlay）に反映" disabled>📺 共有</button>
+      <button id="btn-unshare" type="button" class="btn-unshare" title="配信（overlay）を空白に戻す（下書きは残ります）" disabled>🚫 共有解除</button>
     </div>
   </header>
 
@@ -50,7 +50,7 @@
       <p class="guide-desc">
         1. 上のメニューから OBS ソースを選び「📸 キャプチャ」を押します（この時点では配信に出ません）。<br>
         2. 隠したい部分をマウス・ペン・指でドラッグしてボカシを入れます。<br>
-        3. 確認できたら「📺 共有（配信に反映）」を押すと、ボカシ焼き込み済みの画像だけが overlay に表示されます。
+        3. 確認できたら「📺 共有」を押すと、ボカシ焼き込み済みの画像だけが overlay に表示されます。
       </p>
     </div>
   </main>
