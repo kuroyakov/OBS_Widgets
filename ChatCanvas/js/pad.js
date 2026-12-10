@@ -73,15 +73,22 @@
   let draftBaseImage = null;
   const blurHistory = Blur.createBlurHistory();
   const overlayItems = [];
+  let draftRevision = 0;
   let draftDirty = false;
 
   // 公開中状態（サーバーの /api/chatcanvas/state と同期）
   let liveState = { active: false, seq: 0, width: 0, height: 0, updated_at: 0 };
+  let shareStateEpoch = 0;
 
   // 非同期操作の排他・世代管理
   let isFetchingScreenshot = false;
   let captureSeq = 0;
   let isShareBusy = false;
+
+  function markDraftChanged() {
+    draftRevision += 1;
+    draftDirty = true;
+  }
 
   // Pointer Events 矩形選択状態
   let activePointerId = null;
@@ -301,16 +308,16 @@
     const blurCount = blurHistory.count();
 
     if (btnCapture) {
-      btnCapture.disabled = !isConnected || !selectSource.value || isFetchingScreenshot;
+      btnCapture.disabled = !isConnected || !selectSource.value || isFetchingScreenshot || isShareBusy;
     }
     if (btnUndo) {
-      btnUndo.disabled = !hasDraft || !blurHistory.canUndo() || isShareBusy;
+      btnUndo.disabled = !hasDraft || !blurHistory.canUndo() || isShareBusy || isFetchingScreenshot;
     }
     if (btnRedo) {
-      btnRedo.disabled = !hasDraft || !blurHistory.canRedo() || isShareBusy;
+      btnRedo.disabled = !hasDraft || !blurHistory.canRedo() || isShareBusy || isFetchingScreenshot;
     }
     if (btnClearBlur) {
-      btnClearBlur.disabled = !hasDraft || blurCount === 0 || isShareBusy;
+      btnClearBlur.disabled = !hasDraft || blurCount === 0 || isShareBusy || isFetchingScreenshot;
     }
     if (blurCountEl) {
       blurCountEl.textContent = `ボカシ: ${blurCount}`;
@@ -324,7 +331,7 @@
       draftDirtyBadge.hidden = !(hasDraft && draftDirty);
     }
     if (btnShare) {
-      btnShare.disabled = !hasDraft || isShareBusy;
+      btnShare.disabled = !hasDraft || isShareBusy || isFetchingScreenshot;
     }
     if (btnUnshare) {
       btnUnshare.disabled = !(liveState && liveState.active) || isShareBusy;
@@ -415,7 +422,7 @@
   }
 
   previewCanvas.addEventListener('pointerdown', (e) => {
-    if (!draftBaseImage || isShareBusy) return;
+    if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (activePointerId !== null) return;
     e.preventDefault();
@@ -453,7 +460,7 @@
       const rect = Blur.normalizeRect(start.x, start.y, end.x, end.y);
       if (rect) {
         blurHistory.push(rect);
-        draftDirty = true;
+        markDraftChanged();
       }
     }
     renderPreview();
@@ -466,25 +473,25 @@
    * Undo / Redo / ボカシ全解除
    * ======================================================== */
   btnUndo.addEventListener('click', () => {
-    if (!draftBaseImage || isShareBusy) return;
+    if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
     if (blurHistory.undo()) {
-      draftDirty = true;
+      markDraftChanged();
       renderPreview();
     }
   });
 
   btnRedo.addEventListener('click', () => {
-    if (!draftBaseImage || isShareBusy) return;
+    if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
     if (blurHistory.redo()) {
-      draftDirty = true;
+      markDraftChanged();
       renderPreview();
     }
   });
 
   btnClearBlur.addEventListener('click', () => {
-    if (!draftBaseImage || isShareBusy) return;
+    if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
     if (blurHistory.clear()) {
-      draftDirty = true;
+      markDraftChanged();
       renderPreview();
     }
   });
@@ -511,7 +518,7 @@
       showNotice('キャプチャするソースを選択してください。', 'error');
       return;
     }
-    if (isFetchingScreenshot) return;
+    if (isFetchingScreenshot || isShareBusy) return;
     isFetchingScreenshot = true;
     const mySeq = ++captureSeq;
     updateActionButtons();
@@ -535,7 +542,7 @@
       // 下書きのみ更新する。公開中 (liveState / overlay) は一切変更しない
       draftBaseImage = decodedImg;
       blurHistory.clear();
-      draftDirty = true;
+      markDraftChanged();
       renderPreview();
       showNotice(`「${targetSource}」をキャプチャしました（配信にはまだ反映されていません）。`, 'info');
     } catch (err) {
@@ -568,10 +575,13 @@
   }
 
   async function fetchServerShareState() {
+    const myEpoch = ++shareStateEpoch;
     try {
       const res = await fetch('/api/chatcanvas/state', { cache: 'no-store' });
+      if (myEpoch !== shareStateEpoch) return;
       if (!res.ok) return;
       const data = await res.json();
+      if (myEpoch !== shareStateEpoch) return;
       if (data && typeof data === 'object') {
         liveState = data;
         updateActionButtons();
@@ -580,8 +590,9 @@
   }
 
   async function shareComposedImage() {
-    if (!draftBaseImage || isShareBusy) return;
+    if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
     isShareBusy = true;
+    const sharedRevision = draftRevision;
     updateActionButtons();
 
     try {
@@ -616,11 +627,14 @@
       }
       const data = await res.json();
       if (data && data.state) {
+        shareStateEpoch += 1;
         liveState = data.state;
       } else {
         await fetchServerShareState();
       }
-      draftDirty = false;
+      if (draftRevision === sharedRevision) {
+        draftDirty = false;
+      }
       showNotice('ボカシ焼き込み済みの画像を配信（overlay）へ共有しました。', 'success');
     } catch (_) {
       showNotice('共有の送信に失敗しました。サーバー接続を確認してください。', 'error');
@@ -655,6 +669,7 @@
       }
       const data = await res.json();
       if (data && data.state) {
+        shareStateEpoch += 1;
         liveState = data.state;
       } else {
         await fetchServerShareState();
@@ -826,6 +841,16 @@
       populateSourceDropdown(rawObsInputs);
     });
   }
+
+  // 他端末からの共有・共有解除を反映するため、タブ復帰・フォーカス時に再同期する
+  window.addEventListener('focus', () => {
+    fetchServerShareState();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      fetchServerShareState();
+    }
+  });
 
   // 初期化: サーバーの公開状態を取得し、OBS へ接続する（自動キャプチャは行わない）
   updateActionButtons();

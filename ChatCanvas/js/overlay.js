@@ -4,7 +4,8 @@
  * - サーバー側の /api/chatcanvas/stream (SSE) と /api/chatcanvas/state にのみ従う。
  * - OBS WebSocket には依存しない。
  * - 未共有時・エラー時・切断時（再同期失敗時）は常に空白（完全透過）へ倒す (Fail-Closed)。
- * - 非同期画像取得には seq 世代一致チェックを行い、古い画像完了による上書きを防ぐ。
+ * - 単調増加する世代カウンタ (stateEpoch) と (seq, updated_at) 複合キーにより、
+ *   古い同期結果・古い画像読み込み完了・再起動後の同一 seq 衝突による上書きを防ぐ。
  */
 (() => {
   'use strict';
@@ -15,9 +16,17 @@
   let eventSource = null;
   let reconnectTimer = null;
   let currentObjectUrl = null;
-  let appliedSeq = null;
-  let latestDesiredSeq = null;
+  let stateEpoch = 0;
+  let appliedImageKey = null;
+  let latestDesiredKey = null;
   let desiredActive = false;
+
+  function makeImageKey(seq, updatedAt) {
+    const normalizedUpdatedAt = (typeof updatedAt === 'number' && Number.isFinite(updatedAt))
+      ? String(updatedAt)
+      : String(updatedAt || '');
+    return `${seq}:${normalizedUpdatedAt}`;
+  }
 
   function revokeCurrentUrl() {
     if (currentObjectUrl) {
@@ -30,7 +39,8 @@
 
   function clearDisplay() {
     desiredActive = false;
-    appliedSeq = null;
+    appliedImageKey = null;
+    latestDesiredKey = null;
     if (imgEl) {
       imgEl.hidden = true;
       imgEl.removeAttribute('src');
@@ -47,12 +57,13 @@
     });
   }
 
-  async function loadImageForSeq(seq) {
-    const url = `/api/chatcanvas/image?seq=${encodeURIComponent(String(seq))}`;
+  async function loadImageForState(seq, updatedAt, imageKey, epoch) {
+    const qs = `seq=${encodeURIComponent(String(seq))}&t=${encodeURIComponent(String(updatedAt || ''))}`;
+    const url = `/api/chatcanvas/image?${qs}`;
     let blobUrl = null;
     try {
       const res = await fetch(url, { cache: 'no-store' });
-      if (!desiredActive || latestDesiredSeq !== seq) {
+      if (epoch !== stateEpoch || !desiredActive || latestDesiredKey !== imageKey) {
         return;
       }
       if (!res.ok) {
@@ -60,12 +71,12 @@
         return;
       }
       const blob = await res.blob();
-      if (!desiredActive || latestDesiredSeq !== seq) {
+      if (epoch !== stateEpoch || !desiredActive || latestDesiredKey !== imageKey) {
         return;
       }
       blobUrl = URL.createObjectURL(blob);
       await decodeImageUrl(blobUrl);
-      if (!desiredActive || latestDesiredSeq !== seq) {
+      if (epoch !== stateEpoch || !desiredActive || latestDesiredKey !== imageKey) {
         try { URL.revokeObjectURL(blobUrl); } catch (_) {}
         return;
       }
@@ -76,7 +87,7 @@
         imgEl.src = currentObjectUrl;
         imgEl.hidden = false;
       }
-      appliedSeq = seq;
+      appliedImageKey = imageKey;
       if (prevUrl) {
         try { URL.revokeObjectURL(prevUrl); } catch (_) {}
       }
@@ -84,49 +95,58 @@
       if (blobUrl) {
         try { URL.revokeObjectURL(blobUrl); } catch (_) {}
       }
-      if (latestDesiredSeq === seq) {
+      if (epoch === stateEpoch && latestDesiredKey === imageKey) {
         clearDisplay();
       }
     }
   }
 
-  function applyState(state) {
+  function applyState(state, epoch) {
+    if (epoch !== stateEpoch) {
+      return;
+    }
     if (!state || typeof state !== 'object') {
-      latestDesiredSeq = null;
       clearDisplay();
       return;
     }
     const seq = Number(state.seq);
     if (!Number.isFinite(seq)) {
-      latestDesiredSeq = null;
       clearDisplay();
       return;
     }
     if (state.active !== true) {
-      latestDesiredSeq = seq;
       clearDisplay();
       return;
     }
+    const imageKey = makeImageKey(seq, state.updated_at);
     desiredActive = true;
-    latestDesiredSeq = seq;
-    if (appliedSeq === seq && imgEl && !imgEl.hidden) {
+    latestDesiredKey = imageKey;
+    if (appliedImageKey === imageKey && imgEl && !imgEl.hidden) {
       return;
     }
-    loadImageForSeq(seq);
+    loadImageForState(seq, state.updated_at, imageKey, epoch);
   }
 
   async function syncStateOnce() {
+    const myEpoch = ++stateEpoch;
     try {
       const res = await fetch('/api/chatcanvas/state', { cache: 'no-store' });
+      if (myEpoch !== stateEpoch) {
+        return;
+      }
       if (!res.ok) {
-        latestDesiredSeq = null;
         clearDisplay();
         return;
       }
       const data = await res.json();
-      applyState(data);
+      if (myEpoch !== stateEpoch) {
+        return;
+      }
+      applyState(data, myEpoch);
     } catch (_) {
-      latestDesiredSeq = null;
+      if (myEpoch !== stateEpoch) {
+        return;
+      }
       clearDisplay();
     }
   }
@@ -160,12 +180,14 @@
       };
 
       es.onmessage = (event) => {
+        const myEpoch = ++stateEpoch;
         try {
           const data = JSON.parse(event.data);
-          applyState(data);
+          applyState(data, myEpoch);
         } catch (_) {
-          latestDesiredSeq = null;
-          clearDisplay();
+          if (myEpoch === stateEpoch) {
+            clearDisplay();
+          }
         }
       };
 
@@ -176,7 +198,7 @@
         scheduleReconnect();
       };
     } catch (_) {
-      latestDesiredSeq = null;
+      stateEpoch += 1;
       clearDisplay();
       scheduleReconnect();
     }
