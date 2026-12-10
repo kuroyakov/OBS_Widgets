@@ -41,7 +41,7 @@
         },
         {
           "name": "obs_widgets:used_in",
-          "value": "CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
+          "value": "ChatCanvas/pad.html, CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
         }
       ]
     },
@@ -302,7 +302,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
+          "value": "ChatCanvas/pad.html, CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
         }
       ]
     },

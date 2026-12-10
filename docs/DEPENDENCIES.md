@@ -26,7 +26,7 @@ python3 tools/sbom_audit.py --generate-sbom
 
 | コンポーネント | バージョン | 取得元 / 参照 | 整合性保護 | 利用ウィジェット | 脆弱性・事案時の対応 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **obs-websocket-js** | `5.0.8` | `https://cdn.jsdelivr.net/npm/obs-websocket-js@5.0.8/dist/obs-ws.global.js` | SRI (`sha384-lY77rD++w3IGkFCrXckuC7IRv29rr92Bx9Ofo6vqsf4y3mFyPzWbHmNkCo5I3hbe`) | `CommentViewer/index.html`, `Ticker/info.html`, `WebCanvas/overlay.html`, `WebCanvas/pad.html`, `KeyboardVisualizer/keyboard.html`, `KeyboardVisualizer/viewer.html` | CDN 改ざん時は SRI により実行が拒否される。ライブラリ脆弱性時はバージョン更新＋SRI 再計算。 |
+| **obs-websocket-js** | `5.0.8` | `https://cdn.jsdelivr.net/npm/obs-websocket-js@5.0.8/dist/obs-ws.global.js` | SRI (`sha384-lY77rD++w3IGkFCrXckuC7IRv29rr92Bx9Ofo6vqsf4y3mFyPzWbHmNkCo5I3hbe`) | `ChatCanvas/pad.html`, `CommentViewer/index.html`, `Ticker/info.html`, `WebCanvas/overlay.html`, `WebCanvas/pad.html`, `KeyboardVisualizer/keyboard.html`, `KeyboardVisualizer/viewer.html` | CDN 改ざん時は SRI により実行が拒否される。ライブラリ脆弱性時はバージョン更新＋SRI 再計算。 |
 | **OneSDK (OneComme)** | わんコメ本体準拠 | `../../preset/__origin/js/onesdk.js`（ローカル相対参照・未同梱） | ローカル配置 | `EndRoll/index.html` | わんコメ本体のアップデートに追従。 |
 | **Google Fonts** | — | `fonts.googleapis.com` / `fonts.gstatic.com` | — | `Clock/Date.html`, `Ticker/info.html`, `EndRoll/index.html` | フォント配信障害時はシステムフォントへフォールバック。 |
 

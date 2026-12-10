@@ -275,6 +275,8 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
 
     def test_allowed_widgets_extension_mount_and_exception_routes_succeed(self):
         allowed_pages = (
+            "/ChatCanvas/overlay.html",
+            "/ChatCanvas/pad.html",
             "/Clock/Date.html",
             "/CommentViewer/index.html",
             "/EndRoll/index.html",

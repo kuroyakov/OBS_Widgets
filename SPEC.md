@@ -65,6 +65,11 @@
 | `GET/POST /api/voice-command/config` / `obs-resources` / `history` / `utterance` / `test` | 音声コマンド設定・OBS リソース取得・発話判定/テスト実行（認証必須） |
 | `GET /api/away-state` / `POST /api/away-state` | 離席状態の現在値取得 / 状態更新（POST は localhost または API トークン必須） |
 | `GET /api/tts/status` / `POST /api/tts/state` | TTS 読み上げ状態の集約取得 / クライアント状態更新（POST は localhost または API トークン必須） |
+| `GET /api/chatcanvas/stream` | ChatCanvas 共有状態の SSE 配信（同時接続上限 8、超過時は `503` + `Retry-After: 2`） |
+| `GET /api/chatcanvas/state` | ChatCanvas の現在共有状態（`active`・`seq`・`width`・`height`・`updated_at`、画像バイト列は含めない） |
+| `GET /api/chatcanvas/image` | ChatCanvas のボカシ焼き込み済み共有画像の取得（`active=true` 時のみ `200`、未共有時は `404`） |
+| `POST /api/chatcanvas/share` | ChatCanvas の焼き込み済み静止画（`image/png` / `image/jpeg`、上限 10 MiB）のインメモリ共有登録（`Origin` + `_can_write` 保護、ディスク非保存） |
+| `POST /api/chatcanvas/unshare` | ChatCanvas の共有解除（メモリ上の画像破棄・`active=false` 通知、`Origin` + `_can_write` 保護） |
 
 拡張モジュールが有効な場合、上記に加えてモジュール固有のエンドポイントが追加されます。
 
