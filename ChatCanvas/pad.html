@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>ChatCanvas（確認付き画面共有）</title>
+  <script src="https://cdn.jsdelivr.net/npm/obs-websocket-js@5.0.8/dist/obs-ws.global.js" integrity="sha384-lY77rD++w3IGkFCrXckuC7IRv29rr92Bx9Ofo6vqsf4y3mFyPzWbHmNkCo5I3hbe" crossorigin="anonymous"></script>
+  <link rel="stylesheet" href="css/pad.css">
+</head>
+<body>
+
+  <header id="toolbar">
+    <!-- 1. OBS ソース選択・手動キャプチャ -->
+    <div class="tool-group">
+      <select id="select-source" title="キャプチャする OBS ソースを選択">
+        <option value="">ソース取得中...</option>
+      </select>
+      <button id="btn-fav-source" type="button" class="btn-toggle" title="選択中のソースをお気に入り(★)にピン留め/解除">☆</button>
+      <button id="btn-filter-source" type="button" class="btn-toggle active" title="映像キャプチャ＆お気に入りのみ表示 / 全ソース表示を切替">🎯 映像のみ</button>
+      <button id="btn-capture" type="button" class="btn-capture" title="選択中のソースを手動キャプチャ（配信にはまだ出ません）" disabled>📸 キャプチャ</button>
+      <div id="status-pill">未接続</div>
+      <button id="btn-api-token" type="button" title="API トークン設定">🔑</button>
+    </div>
+
+    <!-- 2. ボカシ編集（ドラッグで矩形指定） -->
+    <div class="tool-group">
+      <button id="btn-undo" type="button" title="直前のボカシを元に戻す" disabled>↩️ 戻す</button>
+      <button id="btn-redo" type="button" title="元に戻したボカシをやり直す" disabled>↪️ やり直す</button>
+      <button id="btn-clear-blur" type="button" title="下書きのボカシをすべて解除" disabled>🧹 全解除</button>
+      <span id="blur-count" class="meta-badge" title="適用中のボカシ矩形数">ボカシ: 0</span>
+    </div>
+
+    <!-- 3. 共有・共有解除（配信への反映はここだけ） -->
+    <div class="tool-group share-group">
+      <span id="share-status-pill" class="share-pill">未共有</span>
+      <span id="draft-dirty-badge" class="dirty-badge" hidden>未反映の変更あり</span>
+      <button id="btn-share" type="button" class="btn-share" title="ボカシ焼き込み済みの画像を配信（overlay）に反映" disabled>📺 共有（配信に反映）</button>
+      <button id="btn-unshare" type="button" class="btn-unshare" title="配信（overlay）を空白に戻す（下書きは残ります）" disabled>🚫 共有解除（配信を空白に）</button>
+    </div>
+  </header>
+
+  <div id="notice-bar" role="status" aria-live="polite" hidden></div>
+
+  <main id="canvas-container">
+    <div id="canvas-stage" hidden>
+      <canvas id="preview-canvas"></canvas>
+    </div>
+    <div id="empty-guide">
+      <p class="guide-title">確認付き画面共有（ChatCanvas）</p>
+      <p class="guide-desc">
+        1. 上のメニューから OBS ソースを選び「📸 キャプチャ」を押します（この時点では配信に出ません）。<br>
+        2. 隠したい部分をマウス・ペン・指でドラッグしてボカシを入れます。<br>
+        3. 確認できたら「📺 共有（配信に反映）」を押すと、ボカシ焼き込み済みの画像だけが overlay に表示されます。
+      </p>
+    </div>
+  </main>
+
+  <div id="token-modal" class="token-modal-backdrop" hidden>
+    <form id="token-modal-form" class="token-modal-card" autocomplete="off">
+      <h2 class="token-modal-title">API トークン認証</h2>
+      <p class="token-modal-desc">
+        LAN 経由で OBS 接続や共有操作を行うには、配信 PC 側の設定画面または <code>/api/auth/token</code> に表示された API トークンを入力してください。
+      </p>
+      <input id="api-token-input" type="password" autocomplete="off" placeholder="API トークンを入力" />
+      <p id="token-modal-msg" class="token-modal-msg" hidden></p>
+      <div class="token-modal-actions">
+        <button id="btn-token-close" type="button" class="token-btn-secondary">閉じる</button>
+        <button id="btn-token-apply" type="submit" class="token-btn-primary">適用して再接続</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="../shared/env-config.local.js" onerror="void 0"></script>
+  <script src="../shared/api-token.js"></script>
+  <script src="../shared/env-config.js"></script>
+  <script src="../shared/obs-client.js"></script>
+  <script src="../shared/page-ready.js"></script>
+  <script src="js/blur.js"></script>
+  <script src="js/pad.js"></script>
+</body>
+</html>

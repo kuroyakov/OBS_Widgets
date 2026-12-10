@@ -148,6 +148,41 @@ except ImportError as e:
     _update_tts_state = None
     _TTS_STATE_ENABLED = False
 
+try:
+    from .chatcanvas import (
+        MAX_IMAGE_BYTES as _MAX_CHATCANVAS_IMAGE_BYTES,
+        ImageTooLargeError as _ChatCanvasImageTooLargeError,
+        get_state as _get_chatcanvas_state,
+        get_image as _get_chatcanvas_image,
+        share_image as _share_chatcanvas_image,
+        unshare_image as _unshare_chatcanvas_image,
+        register_stream as _register_chatcanvas_stream,
+        unregister_stream as _unregister_chatcanvas_stream,
+        wait_stream_update as _wait_chatcanvas_stream_update,
+        is_stopped as _is_chatcanvas_stopped,
+        stop as _stop_chatcanvas,
+    )
+    _CHATCANVAS_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "chatcanvas.py")):
+        print(
+            f"[handler] 警告: server/chatcanvas.py は存在しますが import に失敗しました"
+            f" (ChatCanvas 機能は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _MAX_CHATCANVAS_IMAGE_BYTES = 10 * 1024 * 1024
+    _ChatCanvasImageTooLargeError = None
+    _get_chatcanvas_state = None
+    _get_chatcanvas_image = None
+    _share_chatcanvas_image = None
+    _unshare_chatcanvas_image = None
+    _register_chatcanvas_stream = None
+    _unregister_chatcanvas_stream = None
+    _wait_chatcanvas_stream_update = None
+    _is_chatcanvas_stopped = None
+    _stop_chatcanvas = None
+    _CHATCANVAS_ENABLED = False
+
 from .voicevox import (
     fetch_voicevox_speakers,
     synthesize_voicevox_wav,
@@ -519,6 +554,11 @@ def stop_optional_modules():
             _stop_subtitle_mute_link()
         except Exception:
             pass
+    if _CHATCANVAS_ENABLED and callable(_stop_chatcanvas):
+        try:
+            _stop_chatcanvas()
+        except Exception:
+            pass
 
 
 def _settings_guide():
@@ -825,6 +865,7 @@ def _parse_multipart_file_upload(content_type, body_bytes):
 
 # 静的配信を許可するウィジェットディレクトリ（大文字・小文字を区別した完全一致, Issue #52 / SPEC.md §1・§4）
 ALLOWED_STATIC_DIRS = frozenset({
+    "ChatCanvas",
     "Clock",
     "CommentViewer",
     "EndRoll",
@@ -924,6 +965,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     or "GET /api/config" in req_line
                     or "GET /api/pngtuber/level" in req_line
                     or "GET /api/pngtuber/stream" in req_line
+                    or "GET /api/chatcanvas/stream" in req_line
                     or "GET /api/tts/status" in req_line
                     or "favicon.ico" in req_line
                     or "apple-touch-icon" in req_line
@@ -2211,6 +2253,81 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json(_get_cubase_state())
             return
 
+        # 9-B. ChatCanvas: 共有画像状態 SSE ストリーム・単発状態・焼き込み済み画像取得 (読み取り専用)
+        if parsed.path == "/api/chatcanvas/stream":
+            if not _CHATCANVAS_ENABLED:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            self.close_connection = True
+            if not _register_chatcanvas_stream():
+                try:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Retry-After", "2")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "too many sse streams"}).encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+            try:
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+
+                last_seq = None
+                while not _is_chatcanvas_stopped():
+                    changed, last_seq, payload = _wait_chatcanvas_stream_update(
+                        last_seq=last_seq,
+                        timeout=2.0,
+                    )
+                    if _is_chatcanvas_stopped():
+                        break
+                    if changed and payload is not None:
+                        chunk = f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
+                    else:
+                        chunk = b": keepalive\n\n"
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                _unregister_chatcanvas_stream()
+            return
+
+        if parsed.path == "/api/chatcanvas/state":
+            if not _CHATCANVAS_ENABLED:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            self.send_json(_get_chatcanvas_state())
+            return
+
+        if parsed.path == "/api/chatcanvas/image":
+            if not _CHATCANVAS_ENABLED:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            img_bytes, content_type = _get_chatcanvas_image()
+            if not img_bytes or not content_type:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(img_bytes)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(img_bytes)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
         # 10. VoiceCommand: 設定・OBS リソース・実行履歴取得 (認証必須)
         if parsed.path in (
             "/api/voice-command/config",
@@ -2364,6 +2481,59 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             })
             return
 
+        # ChatCanvas 焼き込み済み共有画像アップロード (バイナリ PNG/JPEG、JSON パース・MAX_POST_BODY チェック前に処理)
+        if parsed.path == "/api/chatcanvas/share":
+            if self._is_null_origin() or self._is_cross_origin_without_token():
+                self.close_connection = True
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            if not _CHATCANVAS_ENABLED:
+                self.close_connection = True
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._can_write():
+                self.close_connection = True
+                self.send_json({"error": "unauthorized: API token required"}, 401)
+                return
+            if content_length == 0:
+                self.send_json({"error": "Empty request body"}, 400)
+                return
+            if content_length > _MAX_CHATCANVAS_IMAGE_BYTES:
+                self.close_connection = True
+                self.send_json({"error": "Image file too large"}, 413)
+                return
+            req_content_type = (self.headers.get("Content-Type") or "").strip().lower()
+            req_media_type = req_content_type.split(";", 1)[0].strip()
+            if req_media_type not in ("image/png", "image/jpeg"):
+                self.close_connection = True
+                self.send_json({"error": "Content-Type must be image/png or image/jpeg"}, 415)
+                return
+            try:
+                self.connection.settimeout(self.POST_READ_TIMEOUT)
+                raw_body = self.rfile.read(content_length)
+            except Exception:
+                self.close_connection = True
+                self.send_json({"error": "Failed to read request body"}, 400)
+                return
+            if len(raw_body) != content_length:
+                self.close_connection = True
+                self.send_json({"error": "Incomplete request body"}, 400)
+                return
+            try:
+                state = _share_chatcanvas_image(raw_body, req_media_type)
+            except ValueError as exc:
+                if _ChatCanvasImageTooLargeError is not None and isinstance(exc, _ChatCanvasImageTooLargeError):
+                    self.close_connection = True
+                    self.send_json({"error": str(exc)}, 413)
+                    return
+                self.send_json({"error": str(exc)}, 400)
+                return
+            self.send_json({
+                "status": "shared",
+                "state": state,
+            })
+            return
+
         # JSON エンドポイントの Content-Type 検証 (Issue #49):
         # プリフライトなしの単純リクエスト CSRF (text/plain, form-urlencoded 等) を拒否する。
         req_content_type = (self.headers.get("Content-Type") or "").strip().lower()
@@ -2414,6 +2584,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/avatar-layouts",
             "/api/cubase-bridge/event",
             "/api/cubase-bridge/clear",
+            "/api/chatcanvas/unshare",
             "/api/pngtuber/config",
             "/api/pngtuber/mic-assignment",
             "/api/voicevox/tts",
@@ -2693,6 +2864,18 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json(result)
             else:
                 self.send_json({"ok": True})
+            return
+
+        # ChatCanvas: 共有解除 (インメモリ画像を破棄し active=False へ戻す)
+        if parsed.path == "/api/chatcanvas/unshare":
+            if not _CHATCANVAS_ENABLED:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            state = _unshare_chatcanvas_image()
+            self.send_json({
+                "status": "unshared",
+                "state": state,
+            })
             return
 
         # PNGTuber: 設定のマージ保存（対象外のアバター・未知キーは保持）
