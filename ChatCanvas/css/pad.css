@@ -22,25 +22,26 @@ html, body {
   min-height: 64px;
   background: #1e293b;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 8px 12px;
   border-bottom: 2px solid #334155;
   gap: 8px;
   z-index: 100;
-  overflow-x: auto;
-  touch-action: pan-x;
   flex-shrink: 0;
 }
 
 .tool-group {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   background: #0f172a;
   padding: 4px 6px;
   border-radius: 10px;
   gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
   border: 1px solid #334155;
 }
 
@@ -352,4 +353,61 @@ button:disabled {
 .token-btn-primary {
   background: #3b82f6;
   color: #ffffff;
+}
+
+@media (max-width: 960px) {
+  #toolbar {
+    min-height: 0;
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .tool-group {
+    padding: 3px 5px;
+    gap: 4px;
+  }
+
+  .tool-group button {
+    height: 34px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  #select-source {
+    height: 34px;
+    max-width: 135px;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+
+  #btn-fav-source {
+    padding: 0 7px;
+  }
+
+  #btn-filter-source {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  #btn-api-token {
+    padding: 0 6px;
+  }
+
+  #status-pill {
+    padding: 3px 6px;
+  }
+
+  .meta-badge {
+    font-size: 11px;
+    padding: 0 4px;
+  }
+
+  .share-pill {
+    font-size: 11px;
+    padding: 3px 8px;
+  }
+
+  .dirty-badge {
+    padding: 3px 6px;
+  }
 }
