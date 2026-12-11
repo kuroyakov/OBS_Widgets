@@ -617,3 +617,23 @@ test('number_seq detects hyphenated digit sequences (order/member IDs, truncated
   assert.equal(cand.label, '番号');
   assert.deepEqual(cand.types, ['number_seq']);
 });
+
+test('number_seq does not swallow adjacent English words, prices, or primary strong patterns across spaces', () => {
+  // 英単語と隣接したケース（o/O/l/S 等の誤読対象文字を含む単語に隣接）
+  assert.deepEqual(pii.detectStrongPatterns('No 1234-5678'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('Order No 250-1234567-8901234'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('Tel 1234-5678'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('1234-5678 Order'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('1234-5678 Status'), ['number_seq']);
+
+  // 価格数値と隣接したケース
+  assert.deepEqual(pii.detectStrongPatterns('¥1280 1234-5678'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('1234-5678 500円'), ['number_seq']);
+
+  // 既存強パターンと隣接したケース（両方検出されること）
+  assert.deepEqual(pii.detectStrongPatterns('〒150-0001 1234-5678'), ['postal', 'number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('090-1234-5678 1234-5678'), ['phone', 'number_seq']);
+
+  // 区切り記号を含まない長い数字列でも早期リターンで高速かつ未検出になること
+  assert.deepEqual(pii.detectStrongPatterns('1 '.repeat(2000) + '9'), []);
+});

@@ -257,58 +257,73 @@
   /**
    * 郵便番号・電話番号以外の「数字＋ハイフン羅列」（注文番号・会員番号・桁落ち郵便番号等、目安 6 桁以上）を検出する。
    * 既存の強パターン（郵便・電話・メール・URL）と重なる範囲は優先種別を残し二重登録しない。
+   * 空白跨ぎで隣接する英単語・価格・既存強パターンを吸収しないよう、通常形式と単桁空白形式を分離して走査する。
    */
   function findNumberSeqMatches(norm, existingMatches) {
     const matches = [];
-    const d = '[0-9Oo〇lI|SsB]';
-    const seqRe = new RegExp(
-      `(${d}(?:\\s*${d})*(?:\\s*[-~〜～一_・·=]\\s*${d}(?:\\s*${d})*)+)`,
-      'g'
-    );
-    let m;
-    while ((m = seqRe.exec(norm)) !== null) {
-      const raw = m[0];
-      const start = m.index;
-      const end = start + raw.length;
+    // 区切り記号を含まない入力は早期リターンし、不要なバックトラッキングを回避する
+    if (!/[-~〜～一_・·=]/.test(norm)) {
+      return matches;
+    }
+
+    function tryAddCandidate(raw, start, end) {
       const prevCh = start > 0 ? norm[start - 1] : '';
       const nextCh = end < norm.length ? norm[end] : '';
 
-      // 既に郵便番号・電話・メール・URL として検出済みのスパンと重なる場合は二重登録しない
-      if (existingMatches.some((prev) => start < prev.end && end > prev.start)) {
-        continue;
+      // 既に郵便番号・電話・メール・URL または先行する number_seq と重なる場合は二重登録しない
+      if (
+        existingMatches.some((prev) => start < prev.end && end > prev.start) ||
+        matches.some((prev) => start < prev.end && end > prev.start)
+      ) {
+        return;
       }
 
       if (isAsciiDigit(prevCh) || isAsciiLetter(prevCh) || prevCh === '¥' || prevCh === '$' || prevCh === ',') {
-        continue;
+        return;
       }
       if (isAsciiDigit(nextCh) || isAsciiLetter(nextCh) || nextCh === ',' || nextCh === '円') {
-        continue;
+        return;
       }
 
       if (isIsoDateString(raw)) {
-        continue;
+        return;
       }
 
       const groups = raw.split(/\s*[-~〜～一_・·=]\s*/).map((g) => g.replace(/\s+/g, ''));
-      if (groups.length < 2) continue;
+      if (groups.length < 2) return;
 
       // 型番プレフィックス（ISO-1000 / USB-2024 等）を除外するため、2 文字以上の各グループに実数字を 1 桁以上要求
-      let hasAllAlphaGroup = false;
       for (let g = 0; g < groups.length; g++) {
         if (groups[g].length >= 2 && countAsciiDigits(groups[g]) === 0) {
-          hasAllAlphaGroup = true;
-          break;
+          return;
         }
       }
-      if (hasAllAlphaGroup) continue;
 
       const joinedDigits = groups.join('');
-      if (joinedDigits.length < 6) continue;
+      if (joinedDigits.length < 6) return;
       const realDigits = countAsciiDigits(joinedDigits);
-      if (realDigits < Math.max(4, joinedDigits.length - 2)) continue;
+      if (realDigits < Math.max(4, joinedDigits.length - 2)) return;
 
       matches.push({ type: 'number_seq', start, end });
     }
+
+    // 1. グループ内に空白を含まない標準形式（隣接する英単語・価格数値・既存強パターンを空白跨ぎで吸収しない）
+    const d = '[0-9Oo〇lI|SsB]';
+    const compactSeqRe = new RegExp(
+      `${d}+(?:\\s*[-~〜～一_・·=]\\s*${d}+)+`,
+      'g'
+    );
+    let m;
+    while ((m = compactSeqRe.exec(norm)) !== null) {
+      tryAddCandidate(m[0], m.index, m.index + m[0].length);
+    }
+
+    // 2. OCR で 1 桁ずつ空白が挟まった形式（例: "1 2 3 - 4 5 6"）を実数字限定で補完
+    const spacedDigitSeqRe = /[0-9](?: [0-9])*(?:\s*[-~〜～一_・·=]\s*[0-9](?: [0-9])*)+/g;
+    while ((m = spacedDigitSeqRe.exec(norm)) !== null) {
+      tryAddCandidate(m[0], m.index, m.index + m[0].length);
+    }
+
     return matches;
   }
 
