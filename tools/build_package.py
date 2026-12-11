@@ -169,6 +169,39 @@ PACKAGES = {
         "runtime": "Python 3（同梱の `python3 server.py` 起動）＋ OBS Studio 28+（obs-websocket 有効）＋ Chrome 拡張 `jimakuChan-auto-lang` が必要",
         "readme": "VoiceCommand/README.md",
     },
+    # ChatCanvas セット: 統合サーバーと ChatCanvas 共有画像ストア (server/chatcanvas.py) を同梱する。
+    # handler.py がトップレベルで必須 import する基本モジュール群に限定し、
+    # 不在の任意モジュール関連 API は handler.py 側の ImportError 検出で自動無効化する。
+    # OBS 接続はブラウザ側 obs-websocket-js (+ HTTPS 時の /obs-ws 生ソケットトンネル) で行うため
+    # server/obs_ws.py は不要 (webcanvas 前例と同型)。
+    "chatcanvas": {
+        "dirs": ["ChatCanvas"],
+        "shared": [
+            "api-token.js",
+            "env-config.js",
+            "env-config.example.local.js",
+            "obs-client.js",
+            "page-ready.js",
+        ],
+        "exclude": ["ChatCanvas/test/"],
+        "extra": [
+            "server.py",
+            "server/__init__.py",
+            "server/chatcanvas.py",
+            "server/config.py",
+            "server/event_log.py",
+            "server/extensions.py",
+            "server/feed_log.py",
+            "server/handler.py",
+            "server/twitch_api.py",
+            "server/voicevox.py",
+            "server/youtube_chat.py",
+        ],
+        "title": "ChatCanvas（雑談配信向け・確認付き画面共有）",
+        "summary": "OBS ソースの静止画を編集ページで確認し、見せたい部分だけを残す反転マスクやモザイク／ブラー／単色塗りつぶしを不可逆に焼き込んでから配信オーバーレイへ表示する確認付き画面共有ウィジェットです。",
+        "runtime": "Python 3（同梱の `python3 server.py` 起動）＋ OBS Studio 28+（obs-websocket 有効）が必要（iPad 等は任意、同一 PC ブラウザのみで完結）",
+        "readme": "ChatCanvas/README.md",
+    },
 }
 
 

@@ -134,6 +134,12 @@ CONSOLE_ERROR_ALLOWLIST = {
             "twitch_config.example.json の未認可状態では /api/twitch/eventsub/subscribe が 401 を返す想定挙動",
         ),
     ],
+    "chatcanvas": [
+        (
+            re.compile(r"Failed to load resource: net::ERR_FAILED"),
+            "外部 CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
+        ),
+    ],
 }
 
 # ローカル file:// / localhost リソースの読み込み失敗許容リスト
@@ -308,6 +314,20 @@ PACKAGE_SPECS = {
             {
                 "path": "VoiceCommand/settings.html",
                 "selectors": ["#conn-badge", "#cfg-enabled", "#cfg-wake-words"],
+            },
+        ],
+    },
+    "chatcanvas": {
+        "server": True,
+        "mock_obs_ws": False,
+        "pages": [
+            {
+                "path": "ChatCanvas/overlay.html",
+                "selectors": ["#stage", "#shared-image"],
+            },
+            {
+                "path": "ChatCanvas/pad.html",
+                "selectors": ["#toolbar", "#select-source", "#preview-canvas", "#btn-share"],
             },
         ],
     },
