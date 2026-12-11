@@ -441,3 +441,56 @@ test('3-pass merge preserves both header and right-panel strong candidates acros
   assert.ok(Math.abs(strongs[0].rect.x - 420 / 3840) < 1e-6);
   assert.ok(Math.abs(strongs[1].rect.x - 1420 / 1920) < 1e-6);
 });
+
+test('expandPostalLineRect terminates without floating-point infinite loop on 1920x1080 words x0:19..35 and x0:39..139', () => {
+  const data = makeV7Blocks([
+    {
+      text: '〒 150-0001',
+      confidence: 90,
+      bbox: { x0: 19, y0: 20, x1: 139, y1: 44 },
+      words: [
+        { text: '〒', confidence: 90, bbox: { x0: 19, y0: 20, x1: 35, y1: 44 } },
+        { text: '150-0001', confidence: 90, bbox: { x0: 39, y0: 20, x1: 139, y1: 44 } }
+      ]
+    }
+  ]);
+
+  const result = pii.detectPiiCandidates(data, 1920, 1080, { paddingNorm: 0 });
+  assert.equal(result.strongCount, 1);
+  const strong = result.candidates.find(c => c.kind === 'strong');
+  assert.ok(strong);
+  assert.ok(Math.abs(strong.rect.x - 19 / 1920) < 1e-6);
+  assert.ok(Math.abs((strong.rect.x + strong.rect.width) - 139 / 1920) < 1e-6);
+});
+
+test('same-segment postal and phone patterns do not drop phone region when separated beyond postal maxWidth', () => {
+  // 同一セグメント内に郵便番号 (x: 100..220) と電話番号 (x: 620..800) が混在し、
+  // postalMaxWidthNorm=0.20 により郵便番号拡張が電話番号まで届かないケースでも電話番号候補が欠落しないこと
+  const data = makeV7Blocks([
+    {
+      text: '〒150-0001 東京都渋谷区道玄坂一丁目二番三号マンション一〇一号室 TEL 03-1234-5678',
+      confidence: 90,
+      bbox: { x0: 100, y0: 200, x1: 800, y1: 225 },
+      words: [
+        { text: '〒150-0001', confidence: 90, bbox: { x0: 100, y0: 200, x1: 220, y1: 225 } },
+        { text: '東京都渋谷区道玄坂一丁目二番三号マンション一〇一号室', confidence: 90, bbox: { x0: 230, y0: 200, x1: 560, y1: 225 } },
+        { text: 'TEL', confidence: 90, bbox: { x0: 570, y0: 200, x1: 610, y1: 225 } },
+        { text: '03-1234-5678', confidence: 90, bbox: { x0: 620, y0: 200, x1: 800, y1: 225 } }
+      ]
+    }
+  ]);
+
+  const result = pii.detectPiiCandidates(data, 1920, 1080, {
+    paddingNorm: 0,
+    postalMaxWidthNorm: 0.20
+  });
+  assert.equal(result.strongCount, 2);
+  const postalCand = result.candidates.find(c => c.kind === 'strong' && c.types.includes('postal'));
+  const phoneCand = result.candidates.find(c => c.kind === 'strong' && c.types.includes('phone'));
+  assert.ok(postalCand);
+  assert.ok(phoneCand);
+  assert.deepEqual(postalCand.types, ['postal']);
+  assert.deepEqual(phoneCand.types, ['phone']);
+  assert.ok(Math.abs(phoneCand.rect.x - 620 / 1920) < 1e-6);
+  assert.ok(Math.abs((phoneCand.rect.x + phoneCand.rect.width) - 800 / 1920) < 1e-6);
+});

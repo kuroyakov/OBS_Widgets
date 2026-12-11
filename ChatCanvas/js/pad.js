@@ -1121,7 +1121,7 @@
       if (!invertedRes || isStale()) return;
       passResults.push(invertedRes);
 
-      // Pass 3: 上部ヘッダー帯（上位 15%）の反転 2 倍拡大（EC サイト等の小文字白抜きヘッダー対策）
+      // Pass 3: 上部ヘッダー帯（上位 20%）の反転 2 倍拡大（EC サイト等の小文字白抜きヘッダー対策）
       const headerScale = 2;
       const headerCanvas = createUpscaledHeaderCanvas(invertedCanvas, headerScale);
       tempCanvases.push(headerCanvas);

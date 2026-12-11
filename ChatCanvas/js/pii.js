@@ -515,21 +515,21 @@
     }
 
     // 1a. 同一セグメント内の直近単語（例: 同一行内の「お届け先 山田太郎」＋「〒150-0001」）を取り込む
+    // 浮動小数点誤差による再処理・無限ループを防ぐため、取り込み済み単語をインデックス Set で管理する
     if (Array.isArray(target.words) && target.words.length > 1) {
+      const includedWordIndices = new Set();
+      if (opts.anchorWordIndices && typeof opts.anchorWordIndices.forEach === 'function') {
+        opts.anchorWordIndices.forEach((idx) => includedWordIndices.add(idx));
+      }
       let changed = true;
       while (changed) {
         changed = false;
         for (let w = 0; w < target.words.length; w++) {
+          if (includedWordIndices.has(w)) continue;
           const wr = target.words[w].rect;
-          const alreadyInside = (
-            wr.x >= clusterRect.x &&
-            wr.x + wr.width <= clusterRect.x + clusterRect.width &&
-            wr.y >= clusterRect.y &&
-            wr.y + wr.height <= clusterRect.y + clusterRect.height
-          );
-          if (alreadyInside) continue;
           if (horizontalGap(wr, clusterRect) <= sameRowGapMax && canMergeIntoCluster(wr)) {
             clusterRect = unionRects(clusterRect, wr);
+            includedWordIndices.add(w);
             changed = true;
           }
         }
@@ -651,41 +651,58 @@
       const matches = findStrongPatternMatches(lines[i].normalizedText);
       if (matches.length === 0) continue;
 
-      const types = [];
-      for (let p = 0; p < PATTERN_ORDER.length; p++) {
-        if (matches.some((m) => m.type === PATTERN_ORDER[p])) {
-          types.push(PATTERN_ORDER[p]);
-        }
-      }
-
-      const matchedRect = computeMatchedWordsRect(lines[i], matches);
-      let rect = matchedRect;
-      let expanded = false;
-      if (types.includes('postal')) {
-        const postalMatches = matches.filter((m) => m.type === 'postal');
+      const postalMatches = matches.filter((m) => m.type === 'postal');
+      if (postalMatches.length > 0) {
         const postalAnchor = computeMatchedWordsRect(lines[i], postalMatches);
+        const anchorWordIndices = new Set();
+        if (Array.isArray(lines[i].words)) {
+          for (let w = 0; w < lines[i].words.length; w++) {
+            const word = lines[i].words[w];
+            if (postalMatches.some((m) => word.charStart < m.end && word.charEnd > m.start)) {
+              anchorWordIndices.add(w);
+            }
+          }
+        }
         const exp = expandPostalLineRect(i, lines, maxNeighborLines, {
           maxWidthNorm: postalMaxWidthNorm,
-          anchorRect: postalAnchor
+          anchorRect: postalAnchor,
+          anchorWordIndices
         });
+        const postalRect = exp ? exp.rect : postalAnchor;
+        const expanded = exp ? exp.expanded : false;
         if (exp) {
-          rect = exp.rect;
-          expanded = exp.expanded;
           exp.includedIndices.forEach((idx) => consumedLineIndices.add(idx));
         }
-      } else {
+        strongRaw.push({
+          types: ['postal'],
+          rect: padRect(postalRect, pad, pad),
+          expanded
+        });
+      }
+
+      // 郵便番号以外の強パターン（電話・メール・URL）は独立した強候補として追加
+      // （郵便番号クラスタと重なる場合は後段統合で 1 件化され、重ならない場合は欠落せず残る）
+      for (let p = 0; p < PATTERN_ORDER.length; p++) {
+        const type = PATTERN_ORDER[p];
+        if (type === 'postal') continue;
+        const typeMatches = matches.filter((m) => m.type === type);
+        if (typeMatches.length === 0) continue;
+        const otherRect = computeMatchedWordsRect(lines[i], typeMatches);
+        strongRaw.push({
+          types: [type],
+          rect: padRect(otherRect, pad, pad),
+          expanded: false
+        });
+      }
+
+      if (postalMatches.length === 0) {
+        const allMatchedRect = computeMatchedWordsRect(lines[i], matches);
         const segArea = lines[i].rect.width * lines[i].rect.height;
-        const matchArea = matchedRect.width * matchedRect.height;
+        const matchArea = allMatchedRect.width * allMatchedRect.height;
         if (segArea <= 0 || matchArea / segArea >= 0.7) {
           consumedLineIndices.add(i);
         }
       }
-
-      strongRaw.push({
-        types,
-        rect: padRect(rect, pad, pad),
-        expanded
-      });
     }
 
     // 重複する強候補（例: 郵便番号クラスタが隣接行の電話等を包含した場合）を統合
