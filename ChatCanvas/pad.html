@@ -31,7 +31,7 @@
       <button id="btn-undo" type="button" class="btn-icon" title="直前の操作を元に戻す" aria-label="直前の操作を元に戻す" disabled>↩️</button>
       <button id="btn-redo" type="button" class="btn-icon" title="元に戻した操作をやり直す" aria-label="元に戻した操作をやり直す" disabled>↪️</button>
       <button id="btn-clear-blur" type="button" class="btn-icon" title="下書きの表示領域をすべて解除" aria-label="下書きの表示領域をすべて解除" disabled>🧹</button>
-      <span id="blur-count" class="meta-badge" title="見せる矩形数（0 個時は全面ボカシ）">見せる: 0</span>
+      <span id="blur-count" class="meta-badge" title="見せる矩形数（1 個以上選択するまで共有できません）">見せる: 0</span>
     </div>
 
     <!-- 3. 共有・共有解除（配信への反映はここだけ） -->
@@ -53,7 +53,7 @@
       <p class="guide-title">確認付き画面共有（ChatCanvas）</p>
       <p class="guide-desc">
         1. 上のメニューから OBS ソースを選び「📸 キャプチャ」を押します（この時点では配信に出ません）。<br>
-        2. 既定の「見せる」モードでは全面ボカシから見せたい部分をドラッグで選択します。「隠す」モードに切り替えると、隠したい部分をドラッグでボカシできます。<br>
+        2. 既定の「見せる」モードでは、プレビューを見ながら見せたい部分をドラッグで選択します（1 個以上選択すると外側がボカシになり共有可能になります）。「隠す」モードに切り替えると、隠したい部分をドラッグでボカシできます。<br>
         3. 確認できたら「📺 共有」を押すと、ボカシ焼き込み済みの画像だけが overlay に表示されます。
       </p>
     </div>

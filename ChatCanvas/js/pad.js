@@ -91,6 +91,10 @@
     return blurHistories[blurMode];
   }
 
+  function isRevealEmpty() {
+    return blurMode === Blur.BLUR_MODES.REVEAL && blurHistories[Blur.BLUR_MODES.REVEAL].count() === 0;
+  }
+
   // 公開中状態（サーバーの /api/chatcanvas/state と同期）
   let liveState = { active: false, seq: 0, width: 0, height: 0, updated_at: 0 };
   let shareStateEpoch = 0;
@@ -323,6 +327,7 @@
     const activeHistory = getActiveHistory();
     const rectCount = activeHistory.count();
     const isReveal = blurMode === Blur.BLUR_MODES.REVEAL;
+    const revealEmpty = isRevealEmpty();
     const isUnblurredHide = hasDraft && !isReveal && blurHistories[Blur.BLUR_MODES.HIDE].count() === 0;
     const isBusy = isShareBusy || isFetchingScreenshot;
 
@@ -358,7 +363,9 @@
     if (blurCountEl) {
       if (isReveal) {
         blurCountEl.textContent = `見せる: ${rectCount}`;
-        blurCountEl.title = '見せる矩形数（0 個時は全面ボカシ）';
+        blurCountEl.title = rectCount === 0
+          ? '見せる矩形数（1 個以上選択するまで共有できません）'
+          : '見せる矩形数';
       } else {
         blurCountEl.textContent = `隠す: ${rectCount}`;
         blurCountEl.title = isUnblurredHide ? '隠す矩形が 0 個のため無加工になります' : '隠す矩形数';
@@ -374,12 +381,16 @@
       draftDirtyBadge.hidden = !(hasDraft && draftDirty);
     }
     if (btnShare) {
-      btnShare.disabled = !hasDraft || isBusy;
+      btnShare.disabled = !hasDraft || revealEmpty || isBusy;
       btnShare.classList.toggle('warn-unblurred', isUnblurredHide);
       btnShare.textContent = isUnblurredHide ? '⚠️ 無加工' : '📺 共有';
-      btnShare.title = isUnblurredHide
-        ? 'ボカシが 0 個のため無加工のまま配信に共有されます'
-        : 'ボカシ焼き込み済みの画像を配信（overlay）に反映';
+      if (isUnblurredHide) {
+        btnShare.title = 'ボカシが 0 個のため無加工のまま配信に共有されます';
+      } else if (revealEmpty) {
+        btnShare.title = '見せる領域を 1 個以上選択すると共有できます';
+      } else {
+        btnShare.title = 'ボカシ焼き込み済みの画像を配信（overlay）に反映';
+      }
     }
     if (btnUnshare) {
       btnUnshare.disabled = !(liveState && liveState.active) || isShareBusy;
@@ -436,15 +447,26 @@
     if (emptyGuide) emptyGuide.hidden = true;
     layoutStage();
 
-    ensureComposedCache();
-    if (previewCanvas.width !== composedCacheCanvas.width) {
-      previewCanvas.width = composedCacheCanvas.width;
+    if (isRevealEmpty()) {
+      // 見せるモード × 矩形 0 個: 見せる領域を選べるようプレビューは無加工表示とし、共有ボタンを無効化する
+      // （composedCacheCanvas には無加工画像を書き込まず、共有経路は常に composeFinalCanvas() を直接呼ぶ）
+      const imgW = draftBaseImage.naturalWidth || draftBaseImage.width || 1920;
+      const imgH = draftBaseImage.naturalHeight || draftBaseImage.height || 1080;
+      if (previewCanvas.width !== imgW) previewCanvas.width = imgW;
+      if (previewCanvas.height !== imgH) previewCanvas.height = imgH;
+      previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+      previewCtx.drawImage(draftBaseImage, 0, 0, imgW, imgH);
+    } else {
+      ensureComposedCache();
+      if (previewCanvas.width !== composedCacheCanvas.width) {
+        previewCanvas.width = composedCacheCanvas.width;
+      }
+      if (previewCanvas.height !== composedCacheCanvas.height) {
+        previewCanvas.height = composedCacheCanvas.height;
+      }
+      previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+      previewCtx.drawImage(composedCacheCanvas, 0, 0);
     }
-    if (previewCanvas.height !== composedCacheCanvas.height) {
-      previewCanvas.height = composedCacheCanvas.height;
-    }
-    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
-    previewCtx.drawImage(composedCacheCanvas, 0, 0);
 
     // ドラッグ中の矩形ガイド枠を重ね描き（モード別に色分け）
     if (dragStartNorm && dragCurrentNorm) {
@@ -689,7 +711,7 @@
   }
 
   async function shareComposedImage() {
-    if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
+    if (!draftBaseImage || isRevealEmpty() || isShareBusy || isFetchingScreenshot) return;
     isShareBusy = true;
     const sharedRevision = draftRevision;
     if (cancelActiveDrag()) {
