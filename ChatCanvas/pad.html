@@ -22,12 +22,17 @@
       <button id="btn-api-token" type="button" title="API トークン設定">🔑</button>
     </div>
 
-    <!-- 2. ボカシ編集（ドラッグで矩形指定） -->
+    <!-- 2. ボカシ・塗りつぶし編集（ドラッグで矩形指定） -->
     <div class="tool-group">
       <div id="mode-segment" class="mode-segment" role="group" aria-label="ボカシモード">
-        <button id="btn-mode-hide" type="button" class="btn-mode" data-mode="hide" aria-pressed="false" title="隠すモード: 選択した矩形内をボカシます">隠す</button>
-        <button id="btn-mode-reveal" type="button" class="btn-mode active-reveal" data-mode="reveal" aria-pressed="true" title="見せるモード: 選択した矩形内のみ表示し、それ以外を全面ボカシします">見せる</button>
+        <button id="btn-mode-hide" type="button" class="btn-mode" data-mode="hide" aria-pressed="false" title="隠すモード: 選択した矩形内を選択方式（モザイク / ブラー / 単色）で隠します">隠す</button>
+        <button id="btn-mode-reveal" type="button" class="btn-mode active-reveal" data-mode="reveal" aria-pressed="true" title="見せるモード: 選択した矩形内のみ表示し、それ以外を選択方式（モザイク / ブラー / 単色）で全面マスクします">見せる</button>
       </div>
+      <select id="select-blur-style" aria-label="ボカシ方式" title="ボカシ方式: モザイク / ブラー / 単色塗りつぶし">
+        <option value="mosaic" selected>モザイク</option>
+        <option value="blur">ブラー</option>
+        <option value="solid">単色</option>
+      </select>
       <button id="btn-undo" type="button" class="btn-icon" title="直前の操作を元に戻す" aria-label="直前の操作を元に戻す" disabled>↩️</button>
       <button id="btn-redo" type="button" class="btn-icon" title="元に戻した操作をやり直す" aria-label="元に戻した操作をやり直す" disabled>↪️</button>
       <button id="btn-clear-blur" type="button" class="btn-icon" title="下書きの表示領域をすべて解除" aria-label="下書きの表示領域をすべて解除" disabled>🧹</button>
@@ -37,8 +42,8 @@
     <!-- 3. 共有・共有解除（配信への反映はここだけ） -->
     <div class="tool-group share-group">
       <span id="share-status-pill" class="share-pill">未共有</span>
-      <span id="draft-dirty-badge" class="dirty-badge" title="共有後にボカシまたはキャプチャが変更されています" hidden>未反映あり</span>
-      <button id="btn-share" type="button" class="btn-share" title="ボカシ焼き込み済みの画像を配信（overlay）に反映" disabled>📺 共有</button>
+      <span id="draft-dirty-badge" class="dirty-badge" title="共有後にマスク設定またはキャプチャが変更されています" hidden>未反映あり</span>
+      <button id="btn-share" type="button" class="btn-share" title="マスク焼き込み済みの画像を配信（overlay）に反映" disabled>📺 共有</button>
       <button id="btn-unshare" type="button" class="btn-unshare" title="配信（overlay）を空白に戻す（下書きは残ります）" disabled>🚫 共有解除</button>
     </div>
   </header>
@@ -53,8 +58,8 @@
       <p class="guide-title">確認付き画面共有（ChatCanvas）</p>
       <p class="guide-desc">
         1. 上のメニューから OBS ソースを選び「📸 キャプチャ」を押します（この時点では配信に出ません）。<br>
-        2. 既定の「見せる」モードでは、プレビューを見ながら見せたい部分をドラッグで選択します（1 個以上選択すると外側がボカシになり共有可能になります）。「隠す」モードに切り替えると、隠したい部分をドラッグでボカシできます。<br>
-        3. 確認できたら「📺 共有」を押すと、ボカシ焼き込み済みの画像だけが overlay に表示されます。
+        2. 既定の「見せる」モードでは、プレビューを見ながら見せたい部分をドラッグで選択します（1 個以上選択すると外側が選択方式（モザイク / ブラー / 単色）でマスクされ共有可能になります）。「隠す」モードに切り替えると、隠したい部分をドラッグでマスクできます。<br>
+        3. 確認できたら「📺 共有」を押すと、マスク焼き込み済みの画像だけが overlay に表示されます。
       </p>
     </div>
   </main>
