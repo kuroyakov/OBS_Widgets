@@ -315,7 +315,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "ChatCanvas/pad.html, CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
+          "value": "ChatCanvas/js/pii.js, ChatCanvas/pad.html, CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
         }
       ]
     },

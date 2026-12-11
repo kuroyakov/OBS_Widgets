@@ -1,0 +1,652 @@
+/**
+ * ChatCanvas/js/pii.js
+ * 編集ブラウザ内での個人情報チェック補助（OCR 結果の正規化・パターン検出・
+ * 郵便番号周辺クラスタ拡張・候補ヒットテスト・見せる領域重複判定）。
+ * ブラウザ (window.ChatCanvasPii) と Node.js (CommonJS) の双方で利用可能な純粋ロジック。
+ *
+ * 不変条件:
+ * - 解析・判定はすべてブラウザ内メモリで完結し、OCR テキストを外部送信・永続保存しない。
+ * - 候補矩形はプレビュー重ね描き専用であり、composeFinalCanvas() の出力へは一切焼き込まない。
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.ChatCanvasPii = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const TESSERACT_VERSION = '7.0.0';
+  const TESSERACT_CDN_URL = `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.min.js`;
+  const TESSERACT_LANG = 'jpn+eng';
+
+  const POSTAL_MAX_NEIGHBOR_LINES = 2;
+  const CANDIDATE_PADDING_NORM = 0.004;
+  const COVERAGE_RATIO_THRESHOLD = 0.85;
+
+  const PATTERN_LABELS = Object.freeze({
+    postal: '郵便番号',
+    phone: '電話',
+    email: 'メール',
+    url: 'URL'
+  });
+
+  const PATTERN_ORDER = ['postal', 'phone', 'email', 'url'];
+
+  function clamp01(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+    if (value < 0) return 0;
+    if (value > 1) return 1;
+    return value;
+  }
+
+  /**
+   * OCR テキストを NFKC 正規化し、ハイフン類・空白を統一する。
+   */
+  function normalizeOcrText(text) {
+    if (typeof text !== 'string') return '';
+    return text
+      .normalize('NFKC')
+      .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u30FC\uFF0D\uFE63\uFF70]/g, '-')
+      .replace(/[\r\n\t\u00A0\u3000]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function isAsciiDigit(ch) {
+    return ch >= '0' && ch <= '9';
+  }
+
+  function hasPostalPattern(norm) {
+    // ハイフンあり: 123-4567 / 〒 123 - 4567（前後に数字やハイフンが続く電話番号等は除外）
+    const hyphenRe = /(?:〒\s*)?(\d{3})\s*-\s*(\d{4})/g;
+    let m;
+    while ((m = hyphenRe.exec(norm)) !== null) {
+      const fullMatch = m[0];
+      const start = m.index;
+      const end = start + fullMatch.length;
+      const hasMark = fullMatch.startsWith('〒');
+      const prevCh = start > 0 ? norm[start - 1] : '';
+      const nextCh = end < norm.length ? norm[end] : '';
+      if (!hasMark && (isAsciiDigit(prevCh) || prevCh === '-')) {
+        continue;
+      }
+      if (isAsciiDigit(nextCh) || nextCh === '-') {
+        continue;
+      }
+      return true;
+    }
+
+    // 〒 付き 7 桁連続: 〒1234567
+    const mark7Re = /〒\s*\d{7}/g;
+    while ((m = mark7Re.exec(norm)) !== null) {
+      const end = m.index + m[0].length;
+      const nextCh = end < norm.length ? norm[end] : '';
+      if (!isAsciiDigit(nextCh)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasPhonePattern(norm) {
+    // 1. 区切り記号付き（ハイフン・括弧・スペース）の国内/国際番号
+    const sepRe = /(?:\+81[\s-]*|0)(?:\(\d{1,4}\)|\d{1,4})[\s()-]+\d{1,4}[\s-]+\d{3,4}/g;
+    let m;
+    while ((m = sepRe.exec(norm)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const prevCh = start > 0 ? norm[start - 1] : '';
+      const nextCh = end < norm.length ? norm[end] : '';
+      if (isAsciiDigit(prevCh) || isAsciiDigit(nextCh)) continue;
+
+      const raw = m[0];
+      const digits = raw.replace(/\D/g, '');
+      if (raw.startsWith('+81')) {
+        if (digits.length >= 11 && digits.length <= 12) return true;
+      } else {
+        if (digits.length >= 10 && digits.length <= 11) return true;
+      }
+    }
+
+    // 2. 市外局番括弧形式: (03)1234-5678 / 03(1234)5678
+    const parenRe = /(?:\(0\d{1,4}\)\s*\d{1,4}\s*-\s*\d{3,4}|0\d{1,4}\s*\(\d{1,4}\)\s*\d{3,4})/g;
+    while ((m = parenRe.exec(norm)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const prevCh = start > 0 ? norm[start - 1] : '';
+      const nextCh = end < norm.length ? norm[end] : '';
+      if (isAsciiDigit(prevCh) || isAsciiDigit(nextCh)) continue;
+      const digits = m[0].replace(/\D/g, '');
+      if (digits.length >= 10 && digits.length <= 11) return true;
+    }
+
+    // 3. ハイフンなしの明確な携帯・フリーダイヤル・IP 番号 (070/080/090/050 11桁, 0120 10桁)
+    const compactRe = /(?:0[5789]0\d{8}|0120\d{6})/g;
+    while ((m = compactRe.exec(norm)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const prevCh = start > 0 ? norm[start - 1] : '';
+      const nextCh = end < norm.length ? norm[end] : '';
+      if (isAsciiDigit(prevCh) || isAsciiDigit(nextCh)) continue;
+      return true;
+    }
+
+    return false;
+  }
+
+  function hasEmailPattern(norm) {
+    const emailRe = /[A-Za-z0-9._%+-]+\s*@\s*[A-Za-z0-9-]+(?:\s*\.\s*[A-Za-z0-9-]+)*\s*\.\s*[A-Za-z]{2,}/;
+    return emailRe.test(norm);
+  }
+
+  function hasUrlPattern(norm) {
+    if (/https?\s*:\s*\/\/\s*[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*/i.test(norm)) {
+      return true;
+    }
+    if (/(?:^|[\s(「『【\[])www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/i.test(norm)) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * テキストから強パターン（郵便番号・電話・メール・URL）を検出して種別配列を返す。
+   */
+  function detectStrongPatterns(text) {
+    const norm = normalizeOcrText(text);
+    if (!norm) return [];
+    const types = [];
+    if (hasPostalPattern(norm)) types.push('postal');
+    if (hasPhonePattern(norm)) types.push('phone');
+    if (hasEmailPattern(norm)) types.push('email');
+    if (hasUrlPattern(norm)) types.push('url');
+    return types;
+  }
+
+  function formatPatternLabel(types) {
+    const unique = [];
+    for (let i = 0; i < PATTERN_ORDER.length; i++) {
+      const key = PATTERN_ORDER[i];
+      if (types.includes(key) && PATTERN_LABELS[key]) {
+        unique.push(PATTERN_LABELS[key]);
+      }
+    }
+    return unique.length > 0 ? unique.join('・') : '候補';
+  }
+
+  function bboxToNormRect(bbox, imageWidth, imageHeight) {
+    if (!bbox || typeof bbox !== 'object') return null;
+    const iw = Number(imageWidth);
+    const ih = Number(imageHeight);
+    if (!Number.isFinite(iw) || !Number.isFinite(ih) || iw <= 0 || ih <= 0) return null;
+
+    let x0;
+    let y0;
+    let x1;
+    let y1;
+    if (
+      typeof bbox.x0 === 'number' &&
+      typeof bbox.y0 === 'number' &&
+      typeof bbox.x1 === 'number' &&
+      typeof bbox.y1 === 'number'
+    ) {
+      x0 = bbox.x0;
+      y0 = bbox.y0;
+      x1 = bbox.x1;
+      y1 = bbox.y1;
+    } else if (
+      typeof bbox.left === 'number' &&
+      typeof bbox.top === 'number' &&
+      typeof bbox.width === 'number' &&
+      typeof bbox.height === 'number'
+    ) {
+      x0 = bbox.left;
+      y0 = bbox.top;
+      x1 = bbox.left + bbox.width;
+      y1 = bbox.top + bbox.height;
+    } else {
+      return null;
+    }
+
+    if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) {
+      return null;
+    }
+    if (x1 <= x0 || y1 <= y0) return null;
+
+    const nx0 = clamp01(x0 / iw);
+    const ny0 = clamp01(y0 / ih);
+    const nx1 = clamp01(x1 / iw);
+    const ny1 = clamp01(y1 / ih);
+    if (nx1 <= nx0 || ny1 <= ny0) return null;
+    return { x: nx0, y: ny0, width: nx1 - nx0, height: ny1 - ny0 };
+  }
+
+  /**
+   * Tesseract.js v7 の blocks -> paragraphs -> lines（および後方互換 data.lines）から
+   * 正規化座標付きの行配列を抽出する。
+   */
+  function extractOcrLines(ocrData, imageWidth, imageHeight) {
+    if (!ocrData || typeof ocrData !== 'object') return [];
+    const rawLines = [];
+
+    if (Array.isArray(ocrData.blocks) && ocrData.blocks.length > 0) {
+      for (let b = 0; b < ocrData.blocks.length; b++) {
+        const block = ocrData.blocks[b];
+        const paragraphs = block && Array.isArray(block.paragraphs) ? block.paragraphs : [];
+        for (let p = 0; p < paragraphs.length; p++) {
+          const para = paragraphs[p];
+          const lines = para && Array.isArray(para.lines) ? para.lines : [];
+          for (let l = 0; l < lines.length; l++) {
+            rawLines.push(lines[l]);
+          }
+        }
+      }
+    } else if (Array.isArray(ocrData.lines)) {
+      for (let i = 0; i < ocrData.lines.length; i++) {
+        rawLines.push(ocrData.lines[i]);
+      }
+    }
+
+    const result = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const line = rawLines[i];
+      if (!line || typeof line !== 'object') continue;
+      const normalizedText = normalizeOcrText(line.text || '');
+      if (!normalizedText) continue;
+      const rect = bboxToNormRect(line.bbox, imageWidth, imageHeight);
+      if (!rect) continue;
+      result.push({
+        index: result.length,
+        normalizedText,
+        rect,
+        confidence: typeof line.confidence === 'number' && Number.isFinite(line.confidence)
+          ? line.confidence
+          : 0
+      });
+    }
+    return result;
+  }
+
+  function unionRects(a, b) {
+    const x1 = Math.min(a.x, b.x);
+    const y1 = Math.min(a.y, b.y);
+    const x2 = Math.max(a.x + a.width, b.x + b.width);
+    const y2 = Math.max(a.y + a.height, b.y + b.height);
+    return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+  }
+
+  function padRect(rect, padX, padY) {
+    const x1 = clamp01(rect.x - padX);
+    const y1 = clamp01(rect.y - padY);
+    const x2 = clamp01(rect.x + rect.width + padX);
+    const y2 = clamp01(rect.y + rect.height + padY);
+    return { x: x1, y: y1, width: Math.max(0, x2 - x1), height: Math.max(0, y2 - y1) };
+  }
+
+  function rectsIntersect(a, b) {
+    if (!a || !b) return false;
+    return (
+      a.x < b.x + b.width &&
+      a.x + a.width > b.x &&
+      a.y < b.y + b.height &&
+      a.y + a.height > b.y
+    );
+  }
+
+  function computeIntersectionArea(a, b) {
+    if (!a || !b) return 0;
+    const x1 = Math.max(a.x, b.x);
+    const y1 = Math.max(a.y, b.y);
+    const x2 = Math.min(a.x + a.width, b.x + b.width);
+    const y2 = Math.min(a.y + a.height, b.y + b.height);
+    if (x2 <= x1 || y2 <= y1) return 0;
+    return (x2 - x1) * (y2 - y1);
+  }
+
+  /**
+   * 郵便番号検出行の矩形を、同一行および上下最大 maxNeighborLines 行（既定 2 行）の
+   * 近接テキスト行まで拡張し、氏名・住所クラスタを 1 タップで覆える矩形を生成する。
+   */
+  function expandPostalLineRect(targetIndex, lines, maxNeighborLines) {
+    const limit = typeof maxNeighborLines === 'number' && Number.isFinite(maxNeighborLines) && maxNeighborLines >= 0
+      ? Math.floor(maxNeighborLines)
+      : POSTAL_MAX_NEIGHBOR_LINES;
+    const target = lines[targetIndex];
+    if (!target) return null;
+
+    let clusterRect = { ...target.rect };
+    const includedIndices = new Set([targetIndex]);
+
+    const refH = Math.max(target.rect.height, 0.012);
+    const horizMargin = Math.max(refH * 6, target.rect.width * 0.5, 0.06);
+    const maxVerticalGap = Math.max(refH * 2.2, 0.035);
+    const targetCenterY = target.rect.y + target.rect.height / 2;
+
+    function isHorizontallyNear(candRect, baseRect) {
+      return (
+        candRect.x <= baseRect.x + baseRect.width + horizMargin &&
+        candRect.x + candRect.width >= baseRect.x - horizMargin
+      );
+    }
+
+    // 1. 同一行上に分割検出された隣接テキストを取り込む
+    for (let i = 0; i < lines.length; i++) {
+      if (i === targetIndex) continue;
+      const r = lines[i].rect;
+      const overlapY = Math.min(target.rect.y + target.rect.height, r.y + r.height) - Math.max(target.rect.y, r.y);
+      const minH = Math.min(target.rect.height, r.height);
+      if (minH > 0 && overlapY >= minH * 0.5 && isHorizontallyNear(r, clusterRect)) {
+        clusterRect = unionRects(clusterRect, r);
+        includedIndices.add(i);
+      }
+    }
+
+    // 2. 上方向: 近い行から最大 limit 行まで
+    const above = [];
+    const below = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (includedIndices.has(i)) continue;
+      const r = lines[i].rect;
+      const cy = r.y + r.height / 2;
+      if (cy < targetCenterY) {
+        above.push({ idx: i, rect: r, bottom: r.y + r.height });
+      } else {
+        below.push({ idx: i, rect: r, top: r.y });
+      }
+    }
+
+    above.sort((a, b) => b.bottom - a.bottom);
+    let curTop = clusterRect.y;
+    let addedAbove = 0;
+    for (let i = 0; i < above.length && addedAbove < limit; i++) {
+      const item = above[i];
+      if (!isHorizontallyNear(item.rect, clusterRect)) continue;
+      const gap = curTop - item.bottom;
+      if (gap < -refH * 0.6) continue;
+      if (gap > maxVerticalGap) break;
+      clusterRect = unionRects(clusterRect, item.rect);
+      curTop = Math.min(curTop, item.rect.y);
+      includedIndices.add(item.idx);
+      addedAbove += 1;
+    }
+
+    // 3. 下方向: 近い行から最大 limit 行まで
+    below.sort((a, b) => a.top - b.top);
+    let curBottom = clusterRect.y + clusterRect.height;
+    let addedBelow = 0;
+    for (let i = 0; i < below.length && addedBelow < limit; i++) {
+      const item = below[i];
+      if (!isHorizontallyNear(item.rect, clusterRect)) continue;
+      const gap = item.top - curBottom;
+      if (gap < -refH * 0.6) continue;
+      if (gap > maxVerticalGap) break;
+      clusterRect = unionRects(clusterRect, item.rect);
+      curBottom = Math.max(curBottom, item.rect.y + item.rect.height);
+      includedIndices.add(item.idx);
+      addedBelow += 1;
+    }
+
+    return {
+      rect: clusterRect,
+      includedIndices,
+      expanded: includedIndices.size > 1
+    };
+  }
+
+  /**
+   * OCR 結果から個人情報候補（強候補 + 弱候補）を構築する。
+   * 返却オブジェクトには OCR テキスト本文を含めず、座標・種別・ラベルのみを保持する。
+   */
+  function detectPiiCandidates(ocrData, imageWidth, imageHeight, options) {
+    const opts = options || {};
+    const maxNeighborLines = typeof opts.postalMaxNeighborLines === 'number'
+      ? opts.postalMaxNeighborLines
+      : POSTAL_MAX_NEIGHBOR_LINES;
+    const pad = typeof opts.paddingNorm === 'number' && opts.paddingNorm >= 0
+      ? opts.paddingNorm
+      : CANDIDATE_PADDING_NORM;
+
+    const lines = extractOcrLines(ocrData, imageWidth, imageHeight);
+    const strongRaw = [];
+    const consumedLineIndices = new Set();
+
+    for (let i = 0; i < lines.length; i++) {
+      const types = detectStrongPatterns(lines[i].normalizedText);
+      if (types.length === 0) continue;
+
+      let rect = lines[i].rect;
+      let expanded = false;
+      if (types.includes('postal')) {
+        const exp = expandPostalLineRect(i, lines, maxNeighborLines);
+        if (exp) {
+          rect = exp.rect;
+          expanded = exp.expanded;
+          exp.includedIndices.forEach((idx) => consumedLineIndices.add(idx));
+        }
+      } else {
+        consumedLineIndices.add(i);
+      }
+
+      strongRaw.push({
+        types,
+        rect: padRect(rect, pad, pad),
+        expanded
+      });
+    }
+
+    // 重複する強候補（例: 郵便番号クラスタが隣接行の電話等を包含した場合）を統合
+    const strongMerged = [];
+    for (let i = 0; i < strongRaw.length; i++) {
+      const cur = strongRaw[i];
+      let merged = false;
+      for (let j = 0; j < strongMerged.length; j++) {
+        const prev = strongMerged[j];
+        if (!rectsIntersect(cur.rect, prev.rect)) continue;
+        const inter = computeIntersectionArea(cur.rect, prev.rect);
+        const minArea = Math.min(
+          cur.rect.width * cur.rect.height,
+          prev.rect.width * prev.rect.height
+        );
+        if (minArea > 0 && inter / minArea >= 0.5) {
+          prev.rect = unionRects(prev.rect, cur.rect);
+          prev.expanded = prev.expanded || cur.expanded;
+          for (let t = 0; t < cur.types.length; t++) {
+            if (!prev.types.includes(cur.types[t])) {
+              prev.types.push(cur.types[t]);
+            }
+          }
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        strongMerged.push({
+          types: cur.types.slice(),
+          rect: { ...cur.rect },
+          expanded: cur.expanded
+        });
+      }
+    }
+
+    const candidates = [];
+    for (let i = 0; i < strongMerged.length; i++) {
+      const item = strongMerged[i];
+      candidates.push({
+        id: `strong-${i + 1}`,
+        kind: 'strong',
+        types: item.types,
+        label: formatPatternLabel(item.types),
+        rect: item.rect,
+        expanded: item.expanded
+      });
+    }
+
+    let weakCount = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (consumedLineIndices.has(i)) continue;
+      // 1 文字のみの記号ノイズ等は弱候補から除外
+      const compact = lines[i].normalizedText.replace(/\s+/g, '');
+      if (compact.length < 2) continue;
+
+      const padded = padRect(lines[i].rect, pad * 0.5, pad * 0.5);
+      let coveredByStrong = false;
+      const area = padded.width * padded.height;
+      for (let s = 0; s < strongMerged.length; s++) {
+        if (area > 0 && computeIntersectionArea(padded, strongMerged[s].rect) / area >= 0.7) {
+          coveredByStrong = true;
+          break;
+        }
+      }
+      if (coveredByStrong) continue;
+
+      weakCount += 1;
+      candidates.push({
+        id: `weak-${weakCount}`,
+        kind: 'weak',
+        types: ['text'],
+        label: '文字',
+        rect: padded,
+        expanded: false
+      });
+    }
+
+    return {
+      candidates,
+      strongCount: strongMerged.length,
+      weakCount,
+      lineCount: lines.length
+    };
+  }
+
+  function pointInRect(x, y, rect) {
+    return (
+      x >= rect.x &&
+      x <= rect.x + rect.width &&
+      y >= rect.y &&
+      y <= rect.y + rect.height
+    );
+  }
+
+  /**
+   * 候補矩形が既存の「隠す」矩形群によって十分覆われているかを判定する。
+   * Undo / Redo / 全解除および手動ドラッグマスクと自動整合する。
+   */
+  function isCandidateCoveredByRects(candidate, rects, threshold) {
+    if (!candidate || !candidate.rect || !Array.isArray(rects) || rects.length === 0) {
+      return false;
+    }
+    const ratioThreshold = typeof threshold === 'number' && Number.isFinite(threshold)
+      ? threshold
+      : COVERAGE_RATIO_THRESHOLD;
+    const cRect = candidate.rect;
+    const cArea = cRect.width * cRect.height;
+    if (cArea <= 0) return false;
+
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      if (!r) continue;
+      const inter = computeIntersectionArea(cRect, r);
+      if (inter / cArea >= ratioThreshold) {
+        return true;
+      }
+    }
+
+    // 複数矩形の連結で覆われた場合も 5 点サンプル（中心 + 内側 4 隅）で判定
+    const insetX = cRect.width * 0.12;
+    const insetY = cRect.height * 0.12;
+    const points = [
+      { x: cRect.x + cRect.width / 2, y: cRect.y + cRect.height / 2 },
+      { x: cRect.x + insetX, y: cRect.y + insetY },
+      { x: cRect.x + cRect.width - insetX, y: cRect.y + insetY },
+      { x: cRect.x + insetX, y: cRect.y + cRect.height - insetY },
+      { x: cRect.x + cRect.width - insetX, y: cRect.y + cRect.height - insetY }
+    ];
+    for (let p = 0; p < points.length; p++) {
+      let covered = false;
+      for (let i = 0; i < rects.length; i++) {
+        if (rects[i] && pointInRect(points[p].x, points[p].y, rects[i])) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) return false;
+    }
+    return true;
+  }
+
+  /**
+   * タップ座標 (正規化 0..1) に該当する候補を返す。
+   * 強候補を優先し、同優先度内では面積の小さい候補を優先する。
+   */
+  function hitTestCandidate(normX, normY, candidates, options) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+    if (typeof normX !== 'number' || typeof normY !== 'number' || !Number.isFinite(normX) || !Number.isFinite(normY)) {
+      return null;
+    }
+    const opts = options || {};
+    const includeWeak = Boolean(opts.includeWeak);
+    const hits = [];
+
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c || !c.rect) continue;
+      if (c.kind === 'weak' && !includeWeak) continue;
+      if (pointInRect(normX, normY, c.rect)) {
+        hits.push(c);
+      }
+    }
+    if (hits.length === 0) return null;
+
+    hits.sort((a, b) => {
+      if (a.kind !== b.kind) {
+        return a.kind === 'strong' ? -1 : 1;
+      }
+      const areaA = a.rect.width * a.rect.height;
+      const areaB = b.rect.width * b.rect.height;
+      return areaA - areaB;
+    });
+    return hits[0];
+  }
+
+  /**
+   * 「見せる」矩形のいずれかと交差する強候補一覧を返す。
+   */
+  function findStrongCandidatesInRevealRects(candidates, revealRects) {
+    if (!Array.isArray(candidates) || !Array.isArray(revealRects) || revealRects.length === 0) {
+      return [];
+    }
+    const hits = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c || c.kind !== 'strong' || !c.rect) continue;
+      for (let j = 0; j < revealRects.length; j++) {
+        if (rectsIntersect(c.rect, revealRects[j])) {
+          hits.push(c);
+          break;
+        }
+      }
+    }
+    return hits;
+  }
+
+  return {
+    TESSERACT_VERSION,
+    TESSERACT_CDN_URL,
+    TESSERACT_LANG,
+    POSTAL_MAX_NEIGHBOR_LINES,
+    PATTERN_LABELS,
+    normalizeOcrText,
+    detectStrongPatterns,
+    extractOcrLines,
+    expandPostalLineRect,
+    detectPiiCandidates,
+    rectsIntersect,
+    isCandidateCoveredByRects,
+    hitTestCandidate,
+    findStrongCandidatesInRevealRects
+  };
+});

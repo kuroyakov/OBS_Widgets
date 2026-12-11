@@ -27,6 +27,7 @@ python3 tools/sbom_audit.py --generate-sbom
 | コンポーネント | バージョン | 取得元 / 参照 | 整合性保護 | 利用ウィジェット | 脆弱性・事案時の対応 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **obs-websocket-js** | `5.0.8` | `https://cdn.jsdelivr.net/npm/obs-websocket-js@5.0.8/dist/obs-ws.global.js` | SRI (`sha384-lY77rD++w3IGkFCrXckuC7IRv29rr92Bx9Ofo6vqsf4y3mFyPzWbHmNkCo5I3hbe`) | `ChatCanvas/pad.html`, `CommentViewer/index.html`, `Ticker/info.html`, `WebCanvas/overlay.html`, `WebCanvas/pad.html`, `KeyboardVisualizer/keyboard.html`, `KeyboardVisualizer/viewer.html` | CDN 改ざん時は SRI により実行が拒否される。ライブラリ脆弱性時はバージョン更新＋SRI 再計算。 |
+| **tesseract.js** | `7.0.0` | `https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js`（初回チェックボタン押下時に遅延ロード、`jpn+eng`、Apache-2.0） | 遅延ロード（Worker 内部で WASM・言語データを追加取得するため SRI 非適用） | `ChatCanvas/js/pii.js`, `ChatCanvas/js/pad.js` | 解析は編集ブラウザ内で完結し画像やテキストは外部送信しない。脆弱性・CDN 障害時はバージョン更新またはチェック機能未使用（目視確認）で回避可能。 |
 | **OneSDK (OneComme)** | わんコメ本体準拠 | `../../preset/__origin/js/onesdk.js`（ローカル相対参照・未同梱） | ローカル配置 | `EndRoll/index.html` | わんコメ本体のアップデートに追従。 |
 | **Google Fonts** | — | `fonts.googleapis.com` / `fonts.gstatic.com` | — | `Clock/Date.html`, `Ticker/info.html`, `EndRoll/index.html` | フォント配信障害時はシステムフォントへフォールバック。 |
 
@@ -58,7 +59,7 @@ python3 tools/sbom_audit.py --generate-sbom
 | `api.mymemory.translated.net` | MyMemory 翻訳 API（フォールバック） | **チャット本文**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js` | 第三者公開翻訳 DB に送信される点に留意。不要時は翻訳機能オフを案内。 |
 | `sayonari.github.io` | 音声認識字幕ちゃん (v2) ホスト | Chrome 拡張のコンテンツスクリプト注入先 | `jimakuChan-auto-lang/manifest.json`, `content.js`, `page_bridge.js` | 字幕ちゃん側の DOM 変更やドメイン事案時は拡張機能を無効化するよう案内。 |
 | `www.sayonari.com` | 音声認識字幕ちゃん (v1) ホスト | Chrome 拡張のコンテンツスクリプト注入先 | `jimakuChan-auto-lang/manifest.json`, `content.js`, `page_bridge.js` | 同上。 |
-| `cdn.jsdelivr.net` | `obs-websocket-js` の配信元 | スクリプト取得のみ（SRI 付き） | 各ウィジェット HTML（上記参照） | CDN 事案時は SRI により自動ブロック。必要に応じローカル同梱へ切替。 |
+| `cdn.jsdelivr.net` | `obs-websocket-js` および `tesseract.js`（WASM・言語データ含む）の配信元 | スクリプト・WASM・言語データ取得のみ（キャプチャ画像・OCR テキストは送信しない） | 各ウィジェット HTML、`ChatCanvas/js/pii.js` | `obs-websocket-js` は SRI により改ざん時自動ブロック。`tesseract.js` 障害時は個人情報チェック補助を使わず目視確認で運用。 |
 | `fonts.googleapis.com` / `fonts.gstatic.com` | Google Fonts 配信 | スタイル/フォント取得のみ | `Clock/Date.html`, `Ticker/info.html`, `EndRoll/index.html` | 配信障害時はブラウザの標準フォントへ自動フォールバック。 |
 | `images.unsplash.com` | デモ・プレビュー用サンプル画像 | 画像 URL 参照のみ | `CommentViewer/js/feed-renderer.js`, `server/youtube_chat.py`, `server/twitcasting_chat.py` | テスト/デモ表示時のみ使用（本番配信データには影響なし）。 |
 
