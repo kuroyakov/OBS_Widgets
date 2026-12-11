@@ -325,3 +325,119 @@ test('mergePiiCandidateResults combines normal, inverted, and upscaled header pa
   // 弱候補は商品説明 + 検索バーの 2 件
   assert.equal(merged.weakCount, 2);
 });
+
+test('word-based segmentation keeps postal candidate and weak candidates tight even when OCR line.bbox spans full screen', () => {
+  function makeWord(text, x0, y0, x1, y1, confidence = 90) {
+    return { text, confidence, bbox: { x0, y0, x1, y1 } };
+  }
+
+  // Tesseract が左右カラムを 1 本の横長 line.bbox (x: 120..1740, 画面幅 84%) にまとめて出力した実機再現ケース
+  const crossColumnLines = [
+    {
+      text: '商品タイトル 高音質 お届け先 山田 太郎',
+      confidence: 88,
+      bbox: { x0: 120, y0: 170, x1: 1740, y1: 195 },
+      words: [
+        makeWord('商品タイトル', 120, 170, 500, 195),
+        makeWord('高音質', 520, 170, 650, 195),
+        makeWord('お届け先', 1420, 170, 1530, 195),
+        makeWord('山田', 1540, 170, 1600, 195),
+        makeWord('太郎', 1610, 170, 1680, 195)
+      ]
+    },
+    {
+      text: '価格 12,800円 〒 150-0001',
+      confidence: 89,
+      bbox: { x0: 120, y0: 205, x1: 1740, y1: 230 },
+      words: [
+        makeWord('価格', 120, 205, 220, 230),
+        makeWord('12,800円', 230, 205, 400, 230),
+        makeWord('〒', 1420, 205, 1442, 230),
+        makeWord('150-0001', 1445, 205, 1580, 230)
+      ]
+    },
+    {
+      text: '在庫あり 東京都渋谷区 1-2-3',
+      confidence: 87,
+      bbox: { x0: 120, y0: 240, x1: 1740, y1: 265 },
+      words: [
+        makeWord('在庫あり', 120, 240, 280, 265),
+        makeWord('東京都渋谷区', 1420, 240, 1650, 265),
+        makeWord('1-2-3', 1658, 240, 1740, 265)
+      ]
+    }
+  ];
+
+  const result = pii.detectPiiCandidates(makeV7Blocks(crossColumnLines), 1920, 1080, { paddingNorm: 0 });
+  assert.equal(result.strongCount, 1);
+
+  const strong = result.candidates.find(c => c.kind === 'strong');
+  assert.ok(strong);
+  assert.equal(strong.expanded, true);
+  // 郵便番号候補は右側パネルの単語群 (x: 1420..1740, y: 170..265) のみに収まること
+  assert.ok(Math.abs(strong.rect.x - 1420 / 1920) < 1e-6);
+  assert.ok(Math.abs((strong.rect.x + strong.rect.width) - 1740 / 1920) < 1e-6);
+  assert.ok(Math.abs(strong.rect.y - 170 / 1080) < 1e-6);
+  assert.ok(Math.abs((strong.rect.y + strong.rect.height) - 265 / 1080) < 1e-6);
+  assert.ok(strong.rect.width <= pii.POSTAL_MAX_CLUSTER_WIDTH_NORM);
+
+  // 弱候補（左側カラムの 3 セグメント）も横長帯にならず左側カラム幅に収まること
+  const weaks = result.candidates.filter(c => c.kind === 'weak');
+  assert.equal(weaks.length, 3);
+  weaks.forEach((w) => {
+    assert.ok(w.rect.x + w.rect.width <= 700 / 1920);
+  });
+});
+
+test('3-pass merge preserves both header and right-panel strong candidates across passes', () => {
+  function makeWord(text, x0, y0, x1, y1) {
+    return { text, confidence: 90, bbox: { x0, y0, x1, y1 } };
+  }
+
+  // Pass 1 (通常画像): 右側購入パネルのみ検出
+  const pass1 = pii.detectPiiCandidates(
+    makeV7Blocks([
+      {
+        text: '商品画像 〒150-0001',
+        confidence: 90,
+        bbox: { x0: 100, y0: 205, x1: 1600, y1: 230 },
+        words: [
+          makeWord('商品画像', 100, 205, 300, 230),
+          makeWord('〒150-0001', 1420, 205, 1600, 230)
+        ]
+      }
+    ]),
+    1920,
+    1080,
+    { paddingNorm: 0 }
+  );
+
+  // Pass 2 (反転画像): 強パターン未検出
+  const pass2 = pii.detectPiiCandidates(makeV7Blocks([]), 1920, 1080, { paddingNorm: 0 });
+
+  // Pass 3 (ヘッダー 2 倍拡大): 左上ヘッダーのみ検出（座標系 3840x2160）
+  const pass3 = pii.detectPiiCandidates(
+    makeV7Blocks([
+      {
+        text: 'ロゴ 〒100-0001 検索',
+        confidence: 90,
+        bbox: { x0: 40, y0: 60, x1: 3000, y1: 96 },
+        words: [
+          makeWord('ロゴ', 40, 60, 160, 96),
+          makeWord('〒100-0001', 420, 60, 680, 96),
+          makeWord('検索', 1400, 60, 1560, 96)
+        ]
+      }
+    ]),
+    3840,
+    2160,
+    { paddingNorm: 0 }
+  );
+
+  const merged = pii.mergePiiCandidateResults([pass1, pass2, pass3]);
+  assert.equal(merged.strongCount, 2);
+  const strongs = merged.candidates.filter(c => c.kind === 'strong').sort((a, b) => a.rect.x - b.rect.x);
+  // 左上ヘッダー (x ≈ 210/1920) と 右側パネル (x ≈ 1420/1920) の両方が残ること
+  assert.ok(Math.abs(strongs[0].rect.x - 420 / 3840) < 1e-6);
+  assert.ok(Math.abs(strongs[1].rect.x - 1420 / 1920) < 1e-6);
+});

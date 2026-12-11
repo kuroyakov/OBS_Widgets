@@ -1040,7 +1040,7 @@
   function createUpscaledHeaderCanvas(invertedCanvas, scale) {
     const w = invertedCanvas.width;
     const h = invertedCanvas.height;
-    const headerH = Math.max(1, Math.min(h, Math.round(h * 0.15)));
+    const headerH = Math.max(1, Math.min(h, Math.round(h * 0.20)));
     const upW = Math.max(1, Math.round(w * scale));
     const upH = Math.max(1, Math.round(headerH * scale));
     const headerCanvas = document.createElement('canvas');
