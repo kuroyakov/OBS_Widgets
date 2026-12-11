@@ -787,6 +787,15 @@ def _validate_twitcasting_user_id_safe(value):
     return raw
 
 
+def _safe_int_config(value, default=0):
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _oauth_redirect_uri(host_header, server_port):
     """OAuth の戻り先 URL を、フローを開始したリクエストのホストから組み立てる (Issue #136)。
 
@@ -1606,7 +1615,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "twitcasting_configured": bool(config.get("twitcasting_access_token") and config.get("twitcasting_user_id")),
                 "twitcasting_has_client_credentials": bool(config.get("twitcasting_client_id") and config.get("twitcasting_client_secret")),
                 "twitcasting_user_id": config.get("twitcasting_user_id", ""),
-                "twitcasting_token_expires_at": int(config.get("twitcasting_token_expires_at") or 0),
+                "twitcasting_token_expires_at": _safe_int_config(config.get("twitcasting_token_expires_at"), 0),
                 "broadcaster_id": config.get("broadcaster_id", ""),
                 "client_id": config.get("client_id", ""),
                 "obs_password": self._visible_obs_password(config),

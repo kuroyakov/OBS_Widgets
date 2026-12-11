@@ -227,10 +227,14 @@ class TwitCastingChatManager:
             and str(cfg.get("twitcasting_client_secret") or "").strip()
         )
         configured = bool(access_token and user_id)
-        try:
-            token_expires_at = int(cfg.get("twitcasting_token_expires_at") or 0)
-        except (TypeError, ValueError):
+        raw_expires = cfg.get("twitcasting_token_expires_at")
+        if isinstance(raw_expires, bool) or raw_expires is None:
             token_expires_at = 0
+        else:
+            try:
+                token_expires_at = int(raw_expires)
+            except (TypeError, ValueError):
+                token_expires_at = 0
 
         now = time.time()
         token_expiring_soon = bool(
@@ -281,10 +285,16 @@ class TwitCastingChatManager:
             self.error_msg = ""
             self.events.clear()
 
-    def _mark_seen(self, item_id):
+    def _mark_seen(self, item_id, expected_gen=None):
+        """item_id を既読登録する。既に既読なら True、未読なら False を返す。
+
+        expected_gen 指定時に世代が不一致なら副作用を起こさず None を返す。
+        """
         if not item_id:
             return False
         with self.lock:
+            if expected_gen is not None and expected_gen != self.generation:
+                return None
             if item_id in self.seen_ids:
                 return True
             self.seen_ids.add(item_id)
@@ -294,14 +304,17 @@ class TwitCastingChatManager:
                 self.seen_ids.discard(oldest)
             return False
 
-    def _append_event(self, payload):
+    def _append_event(self, payload, expected_gen=None):
         with self.lock:
+            if expected_gen is not None and expected_gen != self.generation:
+                return False
             self.seq += 1
             ev = dict(payload)
             ev["seq"] = self.seq
             self.events.append(ev)
             if len(self.events) > 100:
                 self.events = self.events[-100:]
+            return True
 
     def _record_movie_boundary(self, event, movie_id, prev_movie_id="", title=""):
         rec = {
@@ -319,11 +332,15 @@ class TwitCastingChatManager:
         except Exception:
             pass
 
-    def _ingest_comments(self, comments, movie_id="", first_fetch=False):
+    def _ingest_comments(self, comments, movie_id="", first_fetch=False, expected_gen=None):
         """TwitCasting API v2 の comments 配列（降順）を昇順化してイベントキューへ追加する。"""
         added_count = 0
         max_id = ""
         for comment in reversed(comments or []):
+            if expected_gen is not None:
+                with self.lock:
+                    if expected_gen != self.generation:
+                        return added_count, max_id
             if not isinstance(comment, dict):
                 continue
             comment_id = str(comment.get("id") or "").strip()
@@ -331,7 +348,10 @@ class TwitCastingChatManager:
                 continue
             if not max_id or _comment_id_sort_key(comment_id) > _comment_id_sort_key(max_id):
                 max_id = comment_id
-            if self._mark_seen(comment_id) or first_fetch:
+            seen_result = self._mark_seen(comment_id, expected_gen=expected_gen)
+            if seen_result is None:
+                return added_count, max_id
+            if seen_result or first_fetch:
                 continue
             raw_text = str(comment.get("message") or "").strip()
             if not raw_text:
@@ -342,7 +362,7 @@ class TwitCastingChatManager:
             screen_id = str(from_user.get("screen_id") or "").strip()
             avatar_url = _sanitize_image_url(from_user.get("image") or "")
 
-            self._append_event({
+            appended = self._append_event({
                 "event_type": "chat",
                 "platform": "twitcasting",
                 "messageId": f"tc-{comment_id}",
@@ -355,7 +375,9 @@ class TwitCastingChatManager:
                 "badges": [],
                 "fragments": [{"type": "text", "text": raw_text}],
                 "rawText": raw_text,
-            })
+            }, expected_gen=expected_gen)
+            if not appended:
+                return added_count, max_id
             added_count += 1
         return added_count, max_id
 
@@ -417,7 +439,7 @@ class TwitCastingChatManager:
             headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
             return exc.code, _parse_json_bytes(exc.read()), headers
 
-    def _apply_rate_limit_headers(self, headers, force_backoff=False):
+    def _apply_rate_limit_headers(self, headers, force_backoff=False, expected_gen=None):
         now = time.time()
         remaining = None
         reset_ts = None
@@ -438,6 +460,8 @@ class TwitCastingChatManager:
             else:
                 target = now + 60.0
             with self.lock:
+                if expected_gen is not None and expected_gen != self.generation:
+                    return
                 self.rate_limit_reset_ts = max(self.rate_limit_reset_ts, target)
 
     def _handle_api_error(self, status_code, data, headers, gen):
@@ -454,7 +478,7 @@ class TwitCastingChatManager:
             return
 
         if status_code == 403 and err_code == 2000:
-            self._apply_rate_limit_headers(headers, force_backoff=True)
+            self._apply_rate_limit_headers(headers, force_backoff=True, expected_gen=gen)
             with self.lock:
                 if gen != self.generation:
                     return
@@ -475,7 +499,7 @@ class TwitCastingChatManager:
 
         # 5xx やその他の一時エラーは再試行を継続（auth_error にしない）
         if status_code >= 500 or status_code == 429:
-            self._apply_rate_limit_headers(headers, force_backoff=(status_code == 429))
+            self._apply_rate_limit_headers(headers, force_backoff=(status_code == 429), expected_gen=gen)
             with self.lock:
                 if gen != self.generation:
                     return
@@ -491,11 +515,9 @@ class TwitCastingChatManager:
 
     def _transition_to_offline(self, gen):
         prev_movie_id = ""
-        was_live = False
         with self.lock:
             if gen != self.generation:
                 return
-            was_live = self.status == "live"
             prev_movie_id = self.movie_id
             self.movie_id = ""
             self.stream_title = ""
@@ -503,7 +525,8 @@ class TwitCastingChatManager:
             self.is_first_fetch = True
             self.status = "offline"
             self.error_msg = ""
-        if was_live and prev_movie_id:
+        # error / auth_error 経由であっても未クローズの prev_movie_id があれば end 境界を記録する
+        if prev_movie_id:
             self._record_movie_boundary("end", prev_movie_id)
 
     def _check_current_live(self, user_id, access_token, gen):
@@ -518,7 +541,7 @@ class TwitCastingChatManager:
                 self.error_msg = f"ツイキャス接続エラー: {exc}"
             return False
 
-        self._apply_rate_limit_headers(headers)
+        self._apply_rate_limit_headers(headers, expected_gen=gen)
 
         if status_code == 404:
             self._transition_to_offline(gen)
@@ -530,12 +553,30 @@ class TwitCastingChatManager:
 
         movie = data.get("movie") if isinstance(data.get("movie"), dict) else {}
         is_live = bool(movie.get("is_live"))
+        is_protected = bool(movie.get("is_protected"))
         new_movie_id = str(movie.get("id") or "").strip()
         new_title = str(movie.get("title") or "").strip()
         movie_created = movie.get("created")
 
         if not is_live or not new_movie_id:
             self._transition_to_offline(gen)
+            return False
+
+        if is_protected:
+            prev_movie_id = ""
+            with self.lock:
+                if gen != self.generation:
+                    return False
+                prev_movie_id = self.movie_id
+                self.movie_id = ""
+                self.stream_title = ""
+                self.last_comment_id = ""
+                self.is_first_fetch = True
+                self.status = "error"
+                self.error_msg = "合言葉配信・保護配信のコメント取得には対応していません (is_protected)"
+                self.error_backoff_until_ts = time.time() + ERROR_BACKOFF_SEC
+            if prev_movie_id:
+                self._record_movie_boundary("end", prev_movie_id)
             return False
 
         now = time.time()
@@ -553,7 +594,7 @@ class TwitCastingChatManager:
             prev_status = self.status
             prev_movie_id = self.movie_id
 
-            if prev_status != "live":
+            if not prev_movie_id:
                 self.movie_id = new_movie_id
                 self.stream_title = new_title
                 self.last_comment_id = ""
@@ -564,7 +605,7 @@ class TwitCastingChatManager:
                 boundary_to_record = ("start", new_movie_id, "", new_title)
                 should_immediate_poll = True
             elif new_movie_id != prev_movie_id:
-                # 配信枠切替（30分枠更新等）: last_comment_id リセット、seen_ids は維持
+                # 配信枠切替（30分枠更新・error 経由での別枠遷移等）: last_comment_id リセット、seen_ids は維持
                 self.movie_id = new_movie_id
                 self.stream_title = new_title
                 self.last_comment_id = ""
@@ -574,8 +615,11 @@ class TwitCastingChatManager:
                 boundary_to_record = ("switch", new_movie_id, prev_movie_id, new_title)
                 should_immediate_poll = True
             else:
+                # 同一 movie_id への継続／error からの復帰: start を重複記録しない
+                self.status = "live"
                 self.stream_title = new_title
                 self.error_msg = ""
+                should_immediate_poll = prev_status != "live"
 
         if boundary_to_record is not None:
             self._record_movie_boundary(*boundary_to_record)
@@ -603,7 +647,7 @@ class TwitCastingChatManager:
                 self.error_msg = f"ツイキャスコメント取得エラー: {exc}"
             return False
 
-        self._apply_rate_limit_headers(headers)
+        self._apply_rate_limit_headers(headers, expected_gen=gen)
 
         if status_code == 404:
             self._transition_to_offline(gen)
@@ -618,7 +662,12 @@ class TwitCastingChatManager:
                 return False
 
         comments = data.get("comments") if isinstance(data.get("comments"), list) else []
-        _, max_id = self._ingest_comments(comments, movie_id=movie_id, first_fetch=first_fetch)
+        _, max_id = self._ingest_comments(
+            comments,
+            movie_id=movie_id,
+            first_fetch=first_fetch,
+            expected_gen=gen,
+        )
 
         with self.lock:
             if gen != self.generation or self.movie_id != movie_id:

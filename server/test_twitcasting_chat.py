@@ -382,12 +382,126 @@ class TestTwitCastingManagerUnit(_IsolatedEnvMixin, unittest.TestCase):
         def slow_api(path, token):
             # 応答返却前に別スレッドから force_reconnect() が走ったケースを再現 (T1)
             self.mgr.force_reconnect()
-            return (200, {"movie": {"id": "stale_999", "title": "stale", "is_live": True, "created": time.time()}}, {})
+            return (
+                200,
+                {"movie": {"id": "stale_999", "title": "stale", "is_live": True, "created": time.time()}},
+                {"x-ratelimit-remaining": "1", "x-ratelimit-reset": str(int(time.time() + 60))},
+            )
 
         with mock.patch.object(self.mgr, "_api_get", side_effect=slow_api):
             self.mgr._check_current_live("caster1", "tok", gen)
         self.assertEqual(self.mgr.movie_id, "")
         self.assertEqual(self.mgr.status, "idle")
+        self.assertEqual(self.mgr.rate_limit_reset_ts, 0.0)
+
+        # _ingest_comments / _append_event / _apply_rate_limit_headers も旧世代では副作用なし
+        added, _ = self.mgr._ingest_comments(
+            [{"id": "stale_c1", "message": "stale", "from_user": {"id": "u1", "name": "A"}}],
+            movie_id="stale_999",
+            first_fetch=False,
+            expected_gen=gen,
+        )
+        self.assertEqual(added, 0)
+        self.assertEqual(self.mgr.events, [])
+        self.assertNotIn("stale_c1", self.mgr.seen_ids)
+        self.assertEqual(self.mgr.seq, 0)
+        self.assertFalse(self.mgr._append_event({"event_type": "chat"}, expected_gen=gen))
+        self.mgr._apply_rate_limit_headers(
+            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(time.time() + 60))},
+            force_backoff=True,
+            expected_gen=gen,
+        )
+        self.assertEqual(self.mgr.rate_limit_reset_ts, 0.0)
+
+    def test_error_recovery_same_movie_no_duplicate_start_and_end_recorded_on_offline(self):
+        self._write_config({
+            "twitcasting_access_token": "tok",
+            "twitcasting_user_id": "caster1",
+            "feed_log": {"record_off_stream_comments": True},
+        })
+        now = 4_000_000.0
+        self.mgr.last_client_poll_ts = now
+        self.mgr.status = "offline"
+
+        # 1. offline -> live (movie 2001)
+        with mock.patch.object(
+            self.mgr,
+            "_api_get",
+            side_effect=[
+                (200, {"movie": {"id": "2001", "title": "枠A", "is_live": True, "created": now - 5}}, {}),
+                (200, {"comments": [{"id": "501", "message": "hi", "from_user": {"id": "u1", "name": "A"}}]}, {}),
+            ],
+        ), mock.patch("server.twitcasting_chat.time.time", return_value=now):
+            self.mgr._worker_step(now=now)
+        self.assertEqual(self.mgr.status, "live")
+        self.assertEqual(self.mgr.movie_id, "2001")
+        self.assertEqual(self.mgr.last_comment_id, "501")
+
+        # 2. error 状態へ遷移（movie_id は保持されたまま）
+        with mock.patch("server.twitcasting_chat.time.time", return_value=now):
+            self.mgr._handle_api_error(403, {"error": {"code": 2001, "message": "Disabled"}}, {}, self.mgr.generation)
+        self.assertEqual(self.mgr.status, "error")
+        self.assertEqual(self.mgr.movie_id, "2001")
+
+        # 3. 同一 movie_id 2001 へ復帰 -> start を重複記録しない・last_comment_id を維持
+        t1 = now + 70.0
+        self.mgr.last_client_poll_ts = t1
+        with mock.patch.object(
+            self.mgr,
+            "_api_get",
+            side_effect=[
+                (200, {"movie": {"id": "2001", "title": "枠A継続", "is_live": True, "created": now - 5}}, {}),
+                (200, {"comments": []}, {}),
+            ],
+        ), mock.patch("server.twitcasting_chat.time.time", return_value=t1):
+            self.mgr._worker_step(now=t1)
+        self.assertEqual(self.mgr.status, "live")
+        self.assertEqual(self.mgr.last_comment_id, "501")
+        entries_mid = _read_feed_entries(self.log_dir)
+        self.assertEqual([(e["event"], e["movie_id"]) for e in entries_mid], [("start", "2001")])
+
+        # 4. 再度 error 状態を経由して 404 (offline) -> end 境界が記録されること
+        with mock.patch("server.twitcasting_chat.time.time", return_value=t1):
+            self.mgr._handle_api_error(403, {"error": {"code": 2001, "message": "Disabled"}}, {}, self.mgr.generation)
+        self.assertEqual(self.mgr.status, "error")
+        t2 = t1 + 70.0
+        self.mgr.last_client_poll_ts = t2
+        with mock.patch.object(self.mgr, "_api_get", return_value=(404, {"error": {"code": 404}}, {})):
+            self.mgr._worker_step(now=t2)
+        self.assertEqual(self.mgr.status, "offline")
+        self.assertEqual(self.mgr.movie_id, "")
+        entries_end = _read_feed_entries(self.log_dir)
+        self.assertEqual(
+            [(e["event"], e["movie_id"]) for e in entries_end],
+            [("start", "2001"), ("end", "2001")],
+        )
+
+    def test_is_protected_stream_is_treated_as_error_without_live_or_start(self):
+        self._write_config({
+            "twitcasting_access_token": "tok",
+            "twitcasting_user_id": "caster1",
+            "feed_log": {"record_off_stream_comments": True},
+        })
+        now = 5_000_000.0
+        self.mgr.last_client_poll_ts = now
+        self.mgr.status = "offline"
+
+        # 保護配信は live に遷移せず start も記録せず error 扱い
+        with mock.patch.object(
+            self.mgr,
+            "_api_get",
+            return_value=(
+                200,
+                {"movie": {"id": "3001", "title": "合言葉枠", "is_live": True, "is_protected": True, "created": now}},
+                {},
+            ),
+        ), mock.patch("server.twitcasting_chat.time.time", return_value=now):
+            self.mgr._worker_step(now=now)
+
+        self.assertEqual(self.mgr.status, "error")
+        self.assertEqual(self.mgr.movie_id, "")
+        self.assertIn("is_protected", self.mgr.error_msg)
+        self.assertEqual(_read_feed_entries(self.log_dir), [])
 
     def test_inject_test_comment_event_deduplicates(self):
         info = self.mgr.inject_test_comment_event("tc-jp-chat")
@@ -466,7 +580,22 @@ class TestTwitCastingHttpEndpoints(_IsolatedEnvMixin, unittest.TestCase):
         state = qs["state"][0]
         self.assertTrue(state)
 
-        # 4. callback result=denied -> 400 かつ state 未消費・トークン未保存
+        # 4. callback の Origin: null / 非 localhost 拒否 -> 403 かつ副作用なし（state 未消費・交換未呼出・トークン未保存）
+        with mock.patch.object(server_handler, "_tc_exchange_code", side_effect=AssertionError("must not exchange")):
+            status, _, _ = self._req(
+                "GET",
+                f"/api/twitcasting/callback?code=good_code&state={state}",
+                headers={"Origin": "null"},
+            )
+            self.assertEqual(status, 403)
+            with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+                status, _, _ = self._req("GET", f"/api/twitcasting/callback?code=good_code&state={state}")
+                self.assertEqual(status, 403)
+        self.assertEqual(server_config.load_twitch_config()["twitcasting_access_token"], "")
+        with server_handler._twitcasting_oauth_state_lock:
+            self.assertIn(state, server_handler._pending_twitcasting_oauth_states)
+
+        # 5. callback result=denied -> 400 かつ state 未消費・トークン未保存
         status, _, _ = self._req("GET", f"/api/twitcasting/callback?result=denied&state={state}")
         self.assertEqual(status, 400)
         self.assertEqual(server_config.load_twitch_config()["twitcasting_access_token"], "")
@@ -525,6 +654,15 @@ class TestTwitCastingHttpEndpoints(_IsolatedEnvMixin, unittest.TestCase):
         self.assertNotIn("twitcasting_access_token", data)
         self.assertNotIn("super_secret_tc", body)
         self.assertNotIn("super_token_tc", body)
+
+    def test_api_config_handles_non_numeric_twitcasting_token_expires_at(self):
+        for bad_val in ("invalid", "not-a-number", {}, [], True, None):
+            with self.subTest(bad_val=bad_val):
+                self._write_config({"twitcasting_token_expires_at": bad_val})
+                status, body, _ = self._req("GET", "/api/config")
+                self.assertEqual(status, 200)
+                data = json.loads(body)
+                self.assertEqual(data["twitcasting_token_expires_at"], 0)
 
     def test_reconnect_test_and_save_config_rejection_no_side_effects(self):
         self._write_config({"twitcasting_user_id": "orig_user"})
