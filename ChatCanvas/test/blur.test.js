@@ -256,6 +256,42 @@ test('rectToPixelBox supports outward (default) and inward rounding and returns 
   assert.throws(() => blur.rectToPixelBox(rect, 100, 100, 'nearest'), /Invalid rounding mode/);
 });
 
+test('rectToPixelBox clamps negative and out-of-bounds coordinates before rounding without shifting right/bottom edge', () => {
+  // 負座標からはみ出す矩形は x+width を先に計算してから [0, 1] クランプし、右・下へずらさない
+  assert.deepEqual(
+    blur.rectToPixelBox({ x: -0.2, y: 0, width: 0.5, height: 0.5 }, 100, 100, 'inward'),
+    { sx: 0, sy: 0, sw: 30, sh: 50 }
+  );
+  assert.deepEqual(
+    blur.rectToPixelBox({ x: -0.25, y: -0.125, width: 0.5, height: 0.375 }, 100, 100, 'outward'),
+    { sx: 0, sy: 0, sw: 25, sh: 25 }
+  );
+
+  // 完全画面外（左・上・右・下）および width/height <= 0・非有限値は null
+  assert.equal(blur.rectToPixelBox({ x: -0.5, y: 0, width: 0.3, height: 0.5 }, 100, 100, 'inward'), null);
+  assert.equal(blur.rectToPixelBox({ x: -0.5, y: 0, width: 0.3, height: 0.5 }, 100, 100, 'outward'), null);
+  assert.equal(blur.rectToPixelBox({ x: 0, y: -0.5, width: 0.5, height: 0.5 }, 100, 100, 'inward'), null);
+  assert.equal(blur.rectToPixelBox({ x: 1.1, y: 0, width: 0.3, height: 0.5 }, 100, 100, 'inward'), null);
+  assert.equal(blur.rectToPixelBox({ x: 0, y: 1.0, width: 0.5, height: 0.2 }, 100, 100, 'outward'), null);
+  assert.equal(blur.rectToPixelBox({ x: 0.2, y: 0.2, width: 0, height: 0.5 }, 100, 100, 'inward'), null);
+  assert.equal(blur.rectToPixelBox({ x: 0.2, y: 0.2, width: -0.1, height: 0.5 }, 100, 100, 'inward'), null);
+  assert.equal(blur.rectToPixelBox({ x: Infinity, y: 0, width: 0.5, height: 0.5 }, 100, 100, 'inward'), null);
+
+  // composeImageData(reveal) でも完全画面外矩形で元画像が露出しないこと
+  const width = 40;
+  const height = 40;
+  const src = createCheckerboardRgba(width, height);
+  const fullBlurred = blur.composeImageData(src, width, height, [], { mode: blur.BLUR_MODES.REVEAL, blockSize: 20 });
+  const offscreenReveal = blur.composeImageData(
+    src,
+    width,
+    height,
+    [{ x: -0.5, y: 0, width: 0.3, height: 0.5 }],
+    { mode: blur.BLUR_MODES.REVEAL, blockSize: 20 }
+  );
+  assert.deepEqual(offscreenReveal, fullBlurred);
+});
+
 test('composeFinalCanvas rejects invalid mode without mutating targetCanvas and defaults omitted mode to hide', () => {
   const calls = [];
   const createCanvas = createRecordingCanvasFactory(calls);
@@ -418,10 +454,18 @@ test('composeFinalCanvas in reveal mode clips to inward box when output dimensio
     }
   );
 
-  const rectCall = calls.find(c => c.target === '100x100' && c.op === 'rect');
-  assert.ok(rectCall, 'scaled reveal mode should clip using ctx.rect');
-  assert.deepEqual(rectCall.args, [11, 21, 29, 24]);
-  assert.ok(calls.some(c => c.target === '100x100' && c.op === 'clip'));
+  const targetCalls = calls.filter(c => c.target === '100x100');
+  const beginIdx = targetCalls.findIndex(c => c.op === 'beginPath');
+  assert.ok(beginIdx > 0, 'scaled reveal mode should call save before beginPath');
+
+  const clipSequence = targetCalls.slice(beginIdx - 1, beginIdx + 5);
+  assert.deepEqual(
+    clipSequence.map(c => c.op),
+    ['save', 'beginPath', 'rect', 'clip', 'drawImage', 'restore']
+  );
+  assert.deepEqual(clipSequence[2].args, [11, 21, 29, 24]);
+  assert.equal(clipSequence[4].source, baseImage);
+  assert.deepEqual(clipSequence[4].args, [0, 0, 100, 100]);
 });
 
 test('composeFinalCanvas in reveal mode with 0 rects pixelates full canvas with zero baseImage overwrite calls', () => {

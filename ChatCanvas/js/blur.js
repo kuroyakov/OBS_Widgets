@@ -97,11 +97,26 @@
     if (!Number.isFinite(cw) || !Number.isFinite(ch) || cw <= 0 || ch <= 0) {
       return null;
     }
-    const rx = clamp01(rect.x);
-    const ry = clamp01(rect.y);
-    const rw = clamp01(rect.width);
-    const rh = clamp01(rect.height);
-    if (Number.isNaN(rx) || Number.isNaN(ry) || Number.isNaN(rw) || Number.isNaN(rh)) {
+    const rawX = rect.x;
+    const rawY = rect.y;
+    const rawW = rect.width;
+    const rawH = rect.height;
+    if (
+      typeof rawX !== 'number' || !Number.isFinite(rawX) ||
+      typeof rawY !== 'number' || !Number.isFinite(rawY) ||
+      typeof rawW !== 'number' || !Number.isFinite(rawW) ||
+      typeof rawH !== 'number' || !Number.isFinite(rawH)
+    ) {
+      return null;
+    }
+    if (rawW <= 0 || rawH <= 0) {
+      return null;
+    }
+    const x1 = clamp01(rawX);
+    const y1 = clamp01(rawY);
+    const x2 = clamp01(rawX + rawW);
+    const y2 = clamp01(rawY + rawH);
+    if (x2 <= x1 || y2 <= y1) {
       return null;
     }
     let sx;
@@ -109,15 +124,15 @@
     let ex;
     let ey;
     if (mode === 'inward') {
-      sx = Math.max(0, Math.min(cw, Math.ceil(rx * cw)));
-      sy = Math.max(0, Math.min(ch, Math.ceil(ry * ch)));
-      ex = Math.max(sx, Math.min(cw, Math.floor((rx + rw) * cw)));
-      ey = Math.max(sy, Math.min(ch, Math.floor((ry + rh) * ch)));
+      sx = Math.max(0, Math.min(cw, Math.ceil(x1 * cw)));
+      sy = Math.max(0, Math.min(ch, Math.ceil(y1 * ch)));
+      ex = Math.max(sx, Math.min(cw, Math.floor(x2 * cw)));
+      ey = Math.max(sy, Math.min(ch, Math.floor(y2 * ch)));
     } else {
-      sx = Math.max(0, Math.min(cw, Math.floor(rx * cw)));
-      sy = Math.max(0, Math.min(ch, Math.floor(ry * ch)));
-      ex = Math.max(sx, Math.min(cw, Math.ceil((rx + rw) * cw)));
-      ey = Math.max(sy, Math.min(ch, Math.ceil((ry + rh) * ch)));
+      sx = Math.max(0, Math.min(cw, Math.floor(x1 * cw)));
+      sy = Math.max(0, Math.min(ch, Math.floor(y1 * ch)));
+      ex = Math.max(sx, Math.min(cw, Math.ceil(x2 * cw)));
+      ey = Math.max(sy, Math.min(ch, Math.ceil(y2 * ch)));
     }
     const sw = ex - sx;
     const sh = ey - sy;

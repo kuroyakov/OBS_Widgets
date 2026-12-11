@@ -508,6 +508,7 @@
   });
 
   function cancelActiveDrag() {
+    const hadDrag = activePointerId !== null || dragStartNorm !== null || dragCurrentNorm !== null;
     if (activePointerId !== null) {
       try {
         if (previewCanvas.hasPointerCapture(activePointerId)) {
@@ -518,16 +519,18 @@
     activePointerId = null;
     dragStartNorm = null;
     dragCurrentNorm = null;
+    return hadDrag;
   }
 
   function finishPointerDrag(e, commit) {
     if (activePointerId === null || e.pointerId !== activePointerId) return;
     e.preventDefault();
+    const shouldCommit = commit && !isShareBusy && !isFetchingScreenshot;
     const start = dragStartNorm;
-    const end = commit ? clientToNormalized(e.clientX, e.clientY) : null;
+    const end = shouldCommit ? clientToNormalized(e.clientX, e.clientY) : null;
     cancelActiveDrag();
 
-    if (commit && start && end) {
+    if (shouldCommit && start && end) {
       const rect = Blur.normalizeRect(start.x, start.y, end.x, end.y);
       if (rect) {
         getActiveHistory().push(rect);
@@ -611,7 +614,11 @@
     if (isFetchingScreenshot || isShareBusy) return;
     isFetchingScreenshot = true;
     const mySeq = ++captureSeq;
-    updateActionButtons();
+    if (cancelActiveDrag()) {
+      renderPreview();
+    } else {
+      updateActionButtons();
+    }
 
     try {
       const res = await obs.call('GetSourceScreenshot', {
@@ -685,7 +692,11 @@
     if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
     isShareBusy = true;
     const sharedRevision = draftRevision;
-    updateActionButtons();
+    if (cancelActiveDrag()) {
+      renderPreview();
+    } else {
+      updateActionButtons();
+    }
 
     try {
       // 最優先不変条件: キャッシュを経由せず必ず composeFinalCanvas() の出力のみを送信する
