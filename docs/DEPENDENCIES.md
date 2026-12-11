@@ -53,13 +53,14 @@ python3 tools/sbom_audit.py --generate-sbom
 | `accounts.google.com` | Google OAuth 2.0 認可エンドポイント（YouTube 枠作成用） | **Client ID / OAuth 認可コード** | `server/youtube_live_api.py` | 事案時は `youtube_api_state.json` を削除し Google アカウント側の連携解除と再認可を案内。 |
 | `oauth2.googleapis.com` | Google OAuth 2.0 トークン発行・更新 | **Client ID / Secret / OAuth トークン** | `server/youtube_live_api.py` | 同上。 |
 | `www.googleapis.com` | YouTube Data API v3（チャンネル確認・既存ストリーム一覧・枠作成/紐づけ・動画カテゴリ取得/更新） | **OAuth Bearer Token** | `server/youtube_live_api.py` | API 障害・クォータ超過時は YouTube Studio からの手動作成・手動カテゴリ変更へ暫定退避を案内。 |
+| `apiv2.twitcasting.tv` | ツイキャス公式 API v2（OAuth 2.0 認可・トークン交換・配信検出・コメント取得） | **Client ID / Secret / OAuth Bearer Token** | `server/twitcasting_chat.py`, `server/handler.py` | 事案時はトークン失効・ツイキャス側アプリ連携解除と再認可を案内。 |
 | `translate.googleapis.com` | 非公式 Google 翻訳エンドポイント | **チャット本文・発話テキスト**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js`, `jimakuChan-auto-lang/manifest.json`, `jimakuChan-auto-lang/page_bridge.js` | 機密情報を含むテキストを流さないよう注意喚起。障害時は翻訳機能をオフにする。 |
 | `api.mymemory.translated.net` | MyMemory 翻訳 API（フォールバック） | **チャット本文**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js` | 第三者公開翻訳 DB に送信される点に留意。不要時は翻訳機能オフを案内。 |
 | `sayonari.github.io` | 音声認識字幕ちゃん (v2) ホスト | Chrome 拡張のコンテンツスクリプト注入先 | `jimakuChan-auto-lang/manifest.json`, `content.js`, `page_bridge.js` | 字幕ちゃん側の DOM 変更やドメイン事案時は拡張機能を無効化するよう案内。 |
 | `www.sayonari.com` | 音声認識字幕ちゃん (v1) ホスト | Chrome 拡張のコンテンツスクリプト注入先 | `jimakuChan-auto-lang/manifest.json`, `content.js`, `page_bridge.js` | 同上。 |
 | `cdn.jsdelivr.net` | `obs-websocket-js` の配信元 | スクリプト取得のみ（SRI 付き） | 各ウィジェット HTML（上記参照） | CDN 事案時は SRI により自動ブロック。必要に応じローカル同梱へ切替。 |
 | `fonts.googleapis.com` / `fonts.gstatic.com` | Google Fonts 配信 | スタイル/フォント取得のみ | `Clock/Date.html`, `Ticker/info.html`, `EndRoll/index.html` | 配信障害時はブラウザの標準フォントへ自動フォールバック。 |
-| `images.unsplash.com` | デモ・プレビュー用サンプル画像 | 画像 URL 参照のみ | `CommentViewer/js/feed-renderer.js`, `server/youtube_chat.py` | テスト/デモ表示時のみ使用（本番配信データには影響なし）。 |
+| `images.unsplash.com` | デモ・プレビュー用サンプル画像 | 画像 URL 参照のみ | `CommentViewer/js/feed-renderer.js`, `server/youtube_chat.py`, `server/twitcasting_chat.py` | テスト/デモ表示時のみ使用（本番配信データには影響なし）。 |
 
 ---
 
@@ -71,7 +72,7 @@ Python 本体に脆弱性（CVE）が公表された際、以下のモジュー�
 | :--- | :--- | :--- |
 | `http` (`http.server`, `http.client`) | HTTP リクエストスマグリング、ヘッダインジェクション、DoS | `server.py`, `server/handler.py` |
 | `ssl` | 証明書検証バイパス、TLS ダウングレード、メモリリーク | `server.py`, `server/config.py`, `server/handler.py` |
-| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitch_api.py`, `server/voicevox.py`, `server/youtube_chat.py`, `server/youtube_live_api.py`, `tools/e2e_smoke.py` |
+| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitcasting_chat.py`, `server/twitch_api.py`, `server/voicevox.py`, `server/youtube_chat.py`, `server/youtube_live_api.py`, `tools/e2e_smoke.py` |
 | `socket` | ネットワーク境界、バインド制御、タイムアウト | `server.py`, `server/handler.py`, `server/obs_ws.py`, `tools/e2e_smoke.py` |
 | `ipaddress` | プライベート IP / SSRF 判定ロジック | `server/handler.py`, `server/voicevox.py` |
 | `subprocess` | コマンドインジェクション、PATH 解決 | `server.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/sbom_audit.py` |

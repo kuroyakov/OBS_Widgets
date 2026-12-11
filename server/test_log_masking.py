@@ -30,6 +30,14 @@ class LogMaskingTests(unittest.TestCase):
         self.assertNotIn("yt_secret", out)
         self.assertNotIn("yt_state", out)
 
+    def test_twitcasting_callback_query_is_redacted(self):
+        out = self._capture_log_message(
+            "GET /api/twitcasting/callback?code=tc_secret&state=tc_state HTTP/1.1"
+        )
+        self.assertIn("/api/twitcasting/callback?<redacted>", out)
+        self.assertNotIn("tc_secret", out)
+        self.assertNotIn("tc_state", out)
+
     def test_non_callback_paths_preserve_query(self):
         out = self._capture_log_message(
             "GET /api/status?channel=kuroyakov&verbose=1 HTTP/1.1",

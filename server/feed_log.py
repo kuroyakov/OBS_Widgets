@@ -42,7 +42,8 @@ from .twitch_api import twitch_request
 
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 
-_VALID_KINDS = {"comment", "alert", "stream", "deletion"}
+_VALID_KINDS = {"comment", "alert", "stream", "deletion", "movie"}
+_VALID_MOVIE_EVENTS = {"start", "end", "switch"}
 
 # 復元対象とする開始マーカーの新しさの上限 (Issue #179)
 _RESTORE_MAX_AGE = timedelta(hours=24)
@@ -244,6 +245,39 @@ def record_events(records):
                     else:
                         continue
                     _append_line(_with_ts(rec))
+                    recorded += 1
+                    continue
+
+                if kind == "movie":
+                    event = rec.get("event")
+                    if event not in _VALID_MOVIE_EVENTS:
+                        continue
+                    # 配信枠境界マーカー (Issue #131): メインの _session_open は開閉せず、
+                    # セッション中または配信外コメント記録有効時のみ記録する。
+                    if not _session_open:
+                        if not is_off_stream_comments_enabled():
+                            continue
+                        rec_id = rec.get("id")
+                        if rec_id:
+                            rec_id_str = str(rec_id)
+                            if rec_id_str in _off_stream_seen_ids:
+                                continue
+                            _off_stream_seen_ids[rec_id_str] = None
+                            while len(_off_stream_seen_ids) > _OFF_STREAM_SEEN_MAX:
+                                _off_stream_seen_ids.popitem(last=False)
+                        entry = _with_ts(rec)
+                        entry["off_stream"] = True
+                        _append_line(entry)
+                        recorded += 1
+                        continue
+                    rec_id = rec.get("id")
+                    if rec_id:
+                        if str(rec_id) in _seen_ids:
+                            continue
+                        _seen_ids.add(str(rec_id))
+                    entry = _with_ts(rec)
+                    entry.pop("off_stream", None)
+                    _append_line(entry)
                     recorded += 1
                     continue
 

@@ -88,6 +88,9 @@ _PROTECTED_NON_EMPTY_KEYS = (
     "broadcaster_id",
     "channel_name",
     "api_token",
+    "twitcasting_client_id",
+    "twitcasting_client_secret",
+    "twitcasting_access_token",
 )
 
 # OS 別の既知 CA バンドル候補 (Issue #58: certifi 不在の素の Python 向けフォールバック)
@@ -335,6 +338,11 @@ def _load_twitch_config_uncached():
             "channel_name": "",
             "youtube_handle": "",
             "youtube_video_id": "",
+            "twitcasting_client_id": "",
+            "twitcasting_client_secret": "",
+            "twitcasting_access_token": "",
+            "twitcasting_token_expires_at": 0,
+            "twitcasting_user_id": "",
             "pngtuber_source_name": "",
             "viewer_settings": DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
         }
@@ -376,6 +384,7 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "x_share_prefix",
     "youtube_handle",
     "youtube_video_id",
+    "twitcasting_user_id",
     "pngtuber_source_name",
     "viewer_settings",
 })

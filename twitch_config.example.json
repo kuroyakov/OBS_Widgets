@@ -8,6 +8,11 @@
   "channel_name": "YOUR_CHANNEL_NAME",
   "youtube_handle": "",
   "youtube_video_id": "",
+  "twitcasting_client_id": "",
+  "twitcasting_client_secret": "",
+  "twitcasting_access_token": "",
+  "twitcasting_token_expires_at": 0,
+  "twitcasting_user_id": "",
   "viewer_settings": {
     "tts_enabled": true,
     "voicevox_url": "http://127.0.0.1:50021",

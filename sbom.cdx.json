@@ -212,7 +212,7 @@
         },
         {
           "name": "obs_widgets:stdlib:json",
-          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_ws.py, server/pngtuber_audio.py, server/subtitle_mute_link.py, server/translator.py, server/twitch_api.py, server/voice_command.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py"
+          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_ws.py, server/pngtuber_audio.py, server/subtitle_mute_link.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/voice_command.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py"
         },
         {
           "name": "obs_widgets:stdlib:secrets",
@@ -240,7 +240,7 @@
         },
         {
           "name": "obs_widgets:stdlib:urllib",
-          "value": "server/extensions.py, server/handler.py, server/pngtuber_audio.py, server/translator.py, server/twitch_api.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/e2e_smoke.py"
+          "value": "server/extensions.py, server/handler.py, server/pngtuber_audio.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/e2e_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:zipfile",
@@ -290,6 +290,19 @@
         {
           "name": "obs_widgets:used_in",
           "value": "server/twitch_api.py"
+        }
+      ]
+    },
+    {
+      "bom-ref": "service:apiv2.twitcasting.tv",
+      "name": "apiv2.twitcasting.tv",
+      "endpoints": [
+        "https://apiv2.twitcasting.tv"
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:used_in",
+          "value": "server/twitcasting_chat.py"
         }
       ]
     },
@@ -367,7 +380,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "CommentViewer/js/feed-renderer.js, server/youtube_chat.py"
+          "value": "CommentViewer/js/feed-renderer.js, server/twitcasting_chat.py, server/youtube_chat.py"
         }
       ]
     },

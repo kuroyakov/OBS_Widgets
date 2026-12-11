@@ -84,6 +84,25 @@ class TestCommentViewerUsersUnit(unittest.TestCase):
         self.assertFalse(ledger.delete_user("youtube", "UC_1", users_file=self.users_file))
         self.assertEqual(ledger.list_users(users_file=self.users_file), [])
 
+    def test_twitcasting_platform_visit_upsert_and_delete(self):
+        entry, dedup = ledger.record_visit(
+            "TwitCasting", "c:SampleUser_TC", "サンプルTC", "tc-1001", users_file=self.users_file
+        )
+        self.assertFalse(dedup)
+        self.assertEqual(entry["platform"], "twitcasting")
+        self.assertEqual(entry["user_id"], "c:SampleUser_TC")
+        self.assertEqual(entry["display_name"], "サンプルTC")
+        self.assertEqual(entry["comment_count"], 1)
+
+        updated = ledger.upsert_user(
+            "twitcasting", "c:SampleUser_TC", call_name="てぃーしーさん", memo="キャス常連", users_file=self.users_file
+        )
+        self.assertEqual(updated["call_name"], "てぃーしーさん")
+        self.assertEqual(updated["memo"], "キャス常連")
+
+        self.assertTrue(ledger.delete_user("twitcasting", "c:SampleUser_TC", users_file=self.users_file))
+        self.assertEqual(ledger.list_users(users_file=self.users_file), [])
+
 
 class TestYouTubeAuthorChannelId(unittest.TestCase):
     def test_parse_actions_extracts_author_channel_id(self):
