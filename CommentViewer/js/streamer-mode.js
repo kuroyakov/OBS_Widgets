@@ -45,6 +45,7 @@
 
     // サーバー到達性
     ytServerOk: true,
+    tcServerOk: true,
     awayServerOk: true,
 
     // タイマー参照
@@ -147,6 +148,7 @@
       { key: 'irc', label: 'IRC' },
       { key: 'eventsub', label: 'ES' },
       { key: 'yt', label: 'YT' },
+      { key: 'tc', label: 'TC' },
       { key: 'server', label: 'SRV' }
     ];
     dom.dots = {};
@@ -422,7 +424,7 @@
   }
 
   function updateServerBanner() {
-    const serverOk = state.ytServerOk && state.awayServerOk;
+    const serverOk = state.ytServerOk && state.tcServerOk && state.awayServerOk;
     if (dom.serverBanner) {
       dom.serverBanner.hidden = serverOk;
     }
@@ -1086,6 +1088,21 @@
         setDot('yt', 'warn');
       } else {
         setDot('yt', '');
+      }
+      updateServerBanner();
+    },
+
+    onTwitCastingStatus(info) {
+      if (!info) return;
+      state.tcServerOk = Boolean(info.serverOk);
+      if (!info.serverOk || info.status === 'auth_error' || info.status === 'error') {
+        setDot('tc', 'err');
+      } else if (info.status === 'live') {
+        setDot('tc', 'ok');
+      } else if (info.status === 'offline' || info.status === 'idle') {
+        setDot('tc', 'warn');
+      } else {
+        setDot('tc', '');
       }
       updateServerBanner();
     },

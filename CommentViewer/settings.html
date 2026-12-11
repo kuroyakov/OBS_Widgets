@@ -238,6 +238,7 @@
     }
     .badge-twitch { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; }
     .badge-youtube { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .badge-twitcasting { background: rgba(14, 165, 233, 0.2); color: #7dd3fc; }
     .muted { color: var(--muted); font-size: 11px; }
     .table-wrap { overflow-x: auto; }
   </style>
@@ -260,6 +261,7 @@
           <div class="status-pill"><span>🟣 Twitch Chat</span><span id="dot-irc" class="dot" title="Twitch IRC"></span></div>
           <div class="status-pill"><span>🟣 EventSub</span><span id="dot-eventsub" class="dot" title="Twitch EventSub"></span></div>
           <div class="status-pill"><span>🔴 YouTube Live</span><span id="dot-youtube" class="dot warn" title="YouTube Live"></span></div>
+          <div class="status-pill"><span>🔵 ツイキャス</span><span id="dot-twitcasting" class="dot" title="ツイキャス (TwitCasting)"></span></div>
           <div class="status-pill"><span>🔊 VOICEVOX</span><span id="dot-voicevox" class="dot" title="VOICEVOX Engine"></span></div>
           <div class="status-pill"><span>🌐 翻訳</span><span id="dot-translate" class="dot" title="翻訳"></span></div>
         </div>
@@ -331,6 +333,27 @@
         <div class="row">
           <input type="text" id="inp-yt-handle" placeholder="@your_channel または 動画URL/ID">
           <button type="button" id="btn-yt-save" class="btn">保存</button>
+        </div>
+      </div>
+
+      <div class="section" id="twitcasting-section">
+        <div class="section-title">🔵 ツイキャス（TwitCasting）接続設定</div>
+        <div class="row" style="justify-content:space-between;">
+          <span id="lbl-tc-status" class="muted">確認中...</span>
+          <div class="row" style="gap:6px;">
+            <button type="button" id="btn-tc-auth" class="btn btn-primary" style="display:none;">🔑 ツイキャス認可 / 再認可</button>
+            <button type="button" id="btn-tc-reconnect" class="btn">🔄 再検出</button>
+          </div>
+        </div>
+        <div id="tc-token-warning" class="yt-live-warning">
+          <div id="lbl-tc-token-warning"></div>
+        </div>
+        <div id="tc-setup-guide" class="yt-live-guide" style="display:none;">
+          <code>twitch_config.json</code> に <code>twitcasting_client_id</code> / <code>twitcasting_client_secret</code> を記入してサーバーを再起動し、「🔑 ツイキャス認可 / 再認可」を実行してください（手順: <code>CommentViewer/README.md</code>）。
+        </div>
+        <div class="row">
+          <input type="text" id="inp-tc-user-id" placeholder="ツイキャス screen_id または user_id（認可時に自動補完）">
+          <button type="button" id="btn-tc-save" class="btn">保存</button>
         </div>
       </div>
 
@@ -459,6 +482,8 @@
           <button type="button" class="btn" data-test="yt-jp-chat">🔴 YT日本語</button>
           <button type="button" class="btn" data-test="yt-en-chat">🔴 YT英語</button>
           <button type="button" class="btn" data-test="yt-superchat">💴 YTスパチャ</button>
+          <button type="button" class="btn" data-test="tc-jp-chat">🔵 TC日本語</button>
+          <button type="button" class="btn" data-test="tc-en-chat">🔵 TC英語</button>
         </div>
         <div class="row">
           <button type="button" class="btn" data-test="sf6-demo" style="flex:1;">⚡ サンプル一括テスト</button>
@@ -495,8 +520,9 @@
           <select id="add-platform">
             <option value="twitch">Twitch</option>
             <option value="youtube">YouTube</option>
+            <option value="twitcasting">TwitCasting</option>
           </select>
-          <input type="text" id="add-user-id" placeholder="ユーザーID (Twitchログイン名 / YTチャンネルID)" required>
+          <input type="text" id="add-user-id" placeholder="ユーザーID (Twitchログイン名 / YTチャンネルID / TCユーザーID)" required>
           <input type="text" id="add-display-name" placeholder="表示名 (任意)">
         </div>
         <div class="row">

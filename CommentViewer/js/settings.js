@@ -12,6 +12,7 @@ const API_BASE = (window.OBSWidgetsEnv && typeof window.OBSWidgetsEnv.API_BASE =
 const dotIrc = document.getElementById('dot-irc');
 const dotEventSub = document.getElementById('dot-eventsub');
 const dotYouTube = document.getElementById('dot-youtube');
+const dotTwitCasting = document.getElementById('dot-twitcasting');
 const dotVoicevox = document.getElementById('dot-voicevox');
 const dotTranslate = document.getElementById('dot-translate');
 const scopeWarningBox = document.getElementById('scope-warning-box');
@@ -42,6 +43,16 @@ const lblYtStatus = document.getElementById('lbl-yt-status');
 const inpYtHandle = document.getElementById('inp-yt-handle');
 const btnYtReconnect = document.getElementById('btn-yt-reconnect');
 const btnYtSave = document.getElementById('btn-yt-save');
+
+const twitCastingSection = document.getElementById('twitcasting-section');
+const lblTcStatus = document.getElementById('lbl-tc-status');
+const btnTcAuth = document.getElementById('btn-tc-auth');
+const btnTcReconnect = document.getElementById('btn-tc-reconnect');
+const tcTokenWarning = document.getElementById('tc-token-warning');
+const lblTcTokenWarning = document.getElementById('lbl-tc-token-warning');
+const tcSetupGuide = document.getElementById('tc-setup-guide');
+const inpTcUserId = document.getElementById('inp-tc-user-id');
+const btnTcSave = document.getElementById('btn-tc-save');
 
 const ytLiveApiSection = document.getElementById('yt-live-api-section');
 const lblYtLiveApiStatus = document.getElementById('lbl-yt-live-api-status');
@@ -113,6 +124,7 @@ let allUsers = [];
 let controlChannel = null;
 let authChannel = null;
 let ytAuthChannel = null;
+let tcAuthChannel = null;
 try {
   controlChannel = new BroadcastChannel('obs_widgets_comment_viewer_v1');
   controlChannel.onmessage = (ev) => {
@@ -144,6 +156,15 @@ try {
       clearYouTubeLiveError();
       clearYouTubeLiveWarning();
       loadYouTubeLiveStatus();
+    }
+  };
+  tcAuthChannel = new BroadcastChannel('obs_widgets_twitcasting_auth_v1');
+  tcAuthChannel.onmessage = (ev) => {
+    if (ev.data && ev.data.type === 'auth_updated') {
+      setLog('🔑 ツイキャス認可が更新されました。状態を再取得します...');
+      if (inpTcUserId) delete inpTcUserId.dataset.edited;
+      loadTwitchConfig();
+      pollTwitCastingStatus();
     }
   };
 } catch (e) {}
@@ -229,6 +250,9 @@ async function loadTwitchConfig() {
     }
     if (inpYtHandle && document.activeElement !== inpYtHandle && !inpYtHandle.dataset.edited) {
       inpYtHandle.value = cfg.youtube_video_id || cfg.youtube_handle || '@your_channel';
+    }
+    if (inpTcUserId && document.activeElement !== inpTcUserId && !inpTcUserId.dataset.edited) {
+      inpTcUserId.value = cfg.twitcasting_user_id || '';
     }
   } catch (e) {
     setLog(`⚠️ 設定読み込みエラー: ${e.message}`);
@@ -654,6 +678,75 @@ async function pollYouTubeStatus() {
   }
 }
 
+async function pollTwitCastingStatus() {
+  if (!twitCastingSection && !dotTwitCasting) return;
+  try {
+    const res = await fetch(`${API_BASE}/api/twitcasting/poll?since=-1`, { cache: 'no-store' });
+    if (res.status === 404) {
+      setDot(dotTwitCasting, '', 'このサーバー構成では無効です');
+      if (lblTcStatus) lblTcStatus.textContent = 'このサーバー構成では無効です';
+      if (btnTcAuth) btnTcAuth.style.display = 'none';
+      if (tcTokenWarning) tcTokenWarning.classList.remove('visible');
+      if (tcSetupGuide) tcSetupGuide.style.display = 'none';
+      return;
+    }
+    if (!res.ok) return;
+    const data = await res.json();
+    const status = data.status || 'unconfigured';
+    const hasClientCreds = Boolean(data.has_client_credentials);
+    const userId = data.twitcasting_user_id || '';
+
+    if (inpTcUserId && document.activeElement !== inpTcUserId && !inpTcUserId.dataset.edited && userId) {
+      inpTcUserId.value = userId;
+    }
+    if (btnTcAuth) {
+      btnTcAuth.style.display = hasClientCreds ? 'inline-block' : 'none';
+    }
+    if (tcSetupGuide) {
+      tcSetupGuide.style.display = hasClientCreds ? 'none' : 'block';
+    }
+
+    if (status === 'live') {
+      setDot(dotTwitCasting, 'ok', `ツイキャス配信中 (${data.movie_id || ''})`);
+      if (lblTcStatus) lblTcStatus.textContent = `配信中 (${data.movie_id || 'LIVE'})`;
+    } else if (status === 'offline' || status === 'idle') {
+      setDot(dotTwitCasting, 'warn', 'ツイキャス配信待機中');
+      if (lblTcStatus) lblTcStatus.textContent = `配信待機中 (${userId || 'offline'})`;
+    } else if (status === 'auth_error') {
+      setDot(dotTwitCasting, 'err', data.error || '認証失効（再認可が必要）');
+      if (lblTcStatus) lblTcStatus.textContent = '⚠️ トークン失効（再認可が必要です）';
+    } else if (status === 'error') {
+      setDot(dotTwitCasting, 'err', data.error || 'エラー');
+      if (lblTcStatus) lblTcStatus.textContent = data.error || 'エラー';
+    } else if (status === 'disabled') {
+      setDot(dotTwitCasting, '', '無効 (viewer_settings.twitcasting_enabled=false)');
+      if (lblTcStatus) lblTcStatus.textContent = '無効';
+    } else {
+      setDot(dotTwitCasting, '', '未設定');
+      if (lblTcStatus) {
+        lblTcStatus.textContent = hasClientCreds
+          ? '未認可（「🔑 ツイキャス認可 / 再認可」を実行してください）'
+          : '未設定（twitch_config.json に Client ID / Secret を記入）';
+      }
+    }
+
+    if (tcTokenWarning && lblTcTokenWarning) {
+      if (status === 'auth_error') {
+        lblTcTokenWarning.textContent = data.error || '⚠️ ツイキャスのアクセストークンが失効しました。「🔑 ツイキャス認可 / 再認可」から再認可してください。';
+        tcTokenWarning.classList.add('visible');
+      } else if (data.token_expiring_soon && data.token_expires_at) {
+        const expDate = new Date(Number(data.token_expires_at) * 1000).toLocaleDateString('ja-JP');
+        lblTcTokenWarning.textContent = `⚠️ ツイキャスのアクセストークン有効期限（${expDate}）が14日以内です。「🔑 ツイキャス認可 / 再認可」から更新してください。`;
+        tcTokenWarning.classList.add('visible');
+      } else {
+        tcTokenWarning.classList.remove('visible');
+      }
+    }
+  } catch (e) {
+    setDot(dotTwitCasting, 'err', 'ツイキャス ステータス取得失敗');
+  }
+}
+
 async function reloadSpeakers() {
   try {
     const res = await fetch(`${API_BASE}/api/voicevox/speakers`, { cache: 'no-store' });
@@ -732,6 +825,56 @@ if (btnYtReconnect) {
       pollYouTubeStatus();
     } catch (e) {
       setLog(`⚠️ YouTube 再検出エラー: ${e.message}`);
+    }
+  });
+}
+
+if (inpTcUserId) {
+  inpTcUserId.addEventListener('input', () => { inpTcUserId.dataset.edited = '1'; });
+}
+if (btnTcAuth) {
+  btnTcAuth.addEventListener('click', () => {
+    window.open(`${API_BASE}/api/twitcasting/auth`, '_blank', 'width=560,height=720');
+  });
+}
+if (btnTcSave) {
+  btnTcSave.addEventListener('click', async () => {
+    const val = (inpTcUserId ? inpTcUserId.value : '').trim();
+    try {
+      const res = await authFetch(`${API_BASE}/api/twitcasting/reconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ twitcasting_user_id: val })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setLog(`⚠️ ツイキャス設定の保存に失敗しました: ${data.error || `HTTP ${res.status}`}`);
+        return;
+      }
+      if (inpTcUserId) delete inpTcUserId.dataset.edited;
+      setLog(`🔵 ツイキャス対象ユーザーIDを保存・再接続しました: ${val || '(空)'}`);
+      pollTwitCastingStatus();
+    } catch (e) {
+      setLog(`⚠️ ツイキャス設定保存エラー: ${e.message}`);
+    }
+  });
+}
+if (btnTcReconnect) {
+  btnTcReconnect.addEventListener('click', async () => {
+    try {
+      const res = await authFetch(`${API_BASE}/api/twitcasting/reconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      if (!res.ok) {
+        setLog(`⚠️ ツイキャス再検出に失敗しました (HTTP ${res.status})`);
+        return;
+      }
+      setLog('🔄 ツイキャスの再検出を実行しました');
+      pollTwitCastingStatus();
+    } catch (e) {
+      setLog(`⚠️ ツイキャス再検出エラー: ${e.message}`);
     }
   });
 }
@@ -829,7 +972,8 @@ function renderUsersTable() {
 
     const tdPf = document.createElement('td');
     const badge = document.createElement('span');
-    badge.className = `badge badge-${u.platform === 'youtube' ? 'youtube' : 'twitch'}`;
+    const pfClass = u.platform === 'youtube' ? 'youtube' : (u.platform === 'twitcasting' ? 'twitcasting' : 'twitch');
+    badge.className = `badge badge-${pfClass}`;
     badge.textContent = u.platform;
     const idDiv = document.createElement('div');
     idDiv.className = 'muted';
@@ -1409,9 +1553,11 @@ loadTwitchConfig();
 loadTwitchStatus();
 pollViewerStatus();
 pollYouTubeStatus();
+pollTwitCastingStatus();
 loadYouTubeLiveStatus();
 pollSubtitleLang();
 loadUsers();
 setInterval(pollViewerStatus, 5000);
 setInterval(pollYouTubeStatus, 10000);
+setInterval(pollTwitCastingStatus, 10000);
 setInterval(pollSubtitleLang, 10000);

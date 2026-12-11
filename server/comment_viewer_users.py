@@ -1,6 +1,6 @@
 """CommentViewer ユーザー台帳（CRM 第1弾）永続化モジュール。
 
-プラットフォーム + 安定 ID（Twitch: 小文字ログイン名, YouTube: authorChannelId）をキーに、
+プラットフォーム + 安定 ID（Twitch: 小文字ログイン名, YouTube: authorChannelId, TwitCasting: from_user.id）をキーに、
 呼び方 (call_name)・メモ (memo)・初回/最終コメント日時・コメント回数を JSON ファイルへ保存する。
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import time
 from .config import BASE_DIR
 
 USERS_FILE = os.path.join(BASE_DIR, "comment_viewer_users.json")
-VALID_PLATFORMS = ("twitch", "youtube")
+VALID_PLATFORMS = ("twitch", "youtube", "twitcasting")
 _MAX_SEEN_MESSAGE_IDS = 500
 _MAX_CALL_NAME_LEN = 200
 _MAX_DISPLAY_NAME_LEN = 200

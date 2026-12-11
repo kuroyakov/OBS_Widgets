@@ -220,6 +220,32 @@ except ImportError as e:
     _yt_list_channel_streams = None
     _yt_select_stream = None
     _YOUTUBE_LIVE_API_ENABLED = False
+try:
+    from .twitcasting_chat import (
+        TWITCASTING_MANAGER as _TWITCASTING_MANAGER,
+        TwitCastingApiError as _TwitCastingApiError,
+        build_twitcasting_authorization_url as _tc_build_authorization_url,
+        build_twitcasting_redirect_uri as _tc_build_redirect_uri,
+        exchange_twitcasting_code as _tc_exchange_code,
+        validate_twitcasting_user_id as _validate_twitcasting_user_id,
+        verify_twitcasting_credentials as _tc_verify_credentials,
+    )
+    _TWITCASTING_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "twitcasting_chat.py")):
+        print(
+            f"[handler] 警告: server/twitcasting_chat.py は存在しますが import に失敗しました"
+            f" (ツイキャス機能は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _TWITCASTING_MANAGER = None
+    _TwitCastingApiError = None
+    _tc_build_authorization_url = None
+    _tc_build_redirect_uri = None
+    _tc_exchange_code = None
+    _validate_twitcasting_user_id = None
+    _tc_verify_credentials = None
+    _TWITCASTING_ENABLED = False
 from .event_log import log_event
 from .feed_log import is_off_stream_comments_enabled as feed_log_off_stream_comments_enabled
 from .feed_log import record_events as feed_log_record_events
@@ -706,6 +732,70 @@ def _consume_youtube_oauth_state(provided):
         return now <= expires
 
 
+# --- TwitCasting OAuth の独立 state 管理 (Issue #131) ---
+# Twitch / YouTube の state ストアとは分離し、プロバイダ間の state 混同を防ぐ。
+_twitcasting_oauth_state_lock = threading.Lock()
+_pending_twitcasting_oauth_states = {}  # state -> expires_timestamp
+
+
+def _purge_expired_twitcasting_oauth_states(now):
+    expired = [k for k, exp in _pending_twitcasting_oauth_states.items() if now > exp]
+    for k in expired:
+        del _pending_twitcasting_oauth_states[k]
+
+
+def _issue_twitcasting_oauth_state():
+    value = secrets.token_urlsafe(32)
+    now = time.time()
+    with _twitcasting_oauth_state_lock:
+        _purge_expired_twitcasting_oauth_states(now)
+        while len(_pending_twitcasting_oauth_states) >= _OAUTH_STATE_MAX_ENTRIES:
+            oldest_key = min(_pending_twitcasting_oauth_states, key=_pending_twitcasting_oauth_states.get)
+            del _pending_twitcasting_oauth_states[oldest_key]
+        _pending_twitcasting_oauth_states[value] = now + _OAUTH_STATE_TTL
+    return value
+
+
+def _consume_twitcasting_oauth_state(provided):
+    """TwitCasting 用 state を照合し、該当エントリを破棄する（一度だけ有効）。"""
+    if not provided or not isinstance(provided, str):
+        return False
+    now = time.time()
+    with _twitcasting_oauth_state_lock:
+        _purge_expired_twitcasting_oauth_states(now)
+        matched_key = None
+        for key in _pending_twitcasting_oauth_states:
+            if hmac.compare_digest(provided, key):
+                matched_key = key
+                break
+        if matched_key is None:
+            return False
+        expires = _pending_twitcasting_oauth_states.pop(matched_key)
+        return now <= expires
+
+
+def _validate_twitcasting_user_id_safe(value):
+    if _validate_twitcasting_user_id is not None:
+        return _validate_twitcasting_user_id(value)
+    if not isinstance(value, str):
+        raise ValueError("twitcasting_user_id は文字列で指定してください")
+    raw = value.strip()
+    if not raw:
+        return ""
+    if len(raw) > 128 or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw) or any(bad in raw for bad in ("/", "\\", "?", "#", "..")):
+        raise ValueError("twitcasting_user_id が不正です")
+    return raw
+
+
+def _safe_int_config(value, default=0):
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _oauth_redirect_uri(host_header, server_port):
     """OAuth の戻り先 URL を、フローを開始したリクエストのホストから組み立てる (Issue #136)。
 
@@ -961,6 +1051,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 if (
                     "GET /api/subtitle/lang" in req_line
                     or "GET /api/youtube/poll" in req_line
+                    or "GET /api/twitcasting/poll" in req_line
                     or "GET /api/launcher/status" in req_line
                     or "GET /api/config" in req_line
                     or "GET /api/pngtuber/level" in req_line
@@ -1521,6 +1612,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "channel_name": config.get("channel_name", ""),
                 "youtube_handle": config.get("youtube_handle", "@your_channel"),
                 "youtube_video_id": config.get("youtube_video_id", ""),
+                "twitcasting_configured": bool(config.get("twitcasting_access_token") and config.get("twitcasting_user_id")),
+                "twitcasting_has_client_credentials": bool(config.get("twitcasting_client_id") and config.get("twitcasting_client_secret")),
+                "twitcasting_user_id": config.get("twitcasting_user_id", ""),
+                "twitcasting_token_expires_at": _safe_int_config(config.get("twitcasting_token_expires_at"), 0),
                 "broadcaster_id": config.get("broadcaster_id", ""),
                 "client_id": config.get("client_id", ""),
                 "obs_password": self._visible_obs_password(config),
@@ -2063,6 +2158,159 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self._send_youtube_live_api_error(exc)
             return
 
+        # 6-D. ツイキャス（TwitCasting）コメントポーリング＆ OAuth 2.0 認可 (Issue #131)
+        if parsed.path == "/api/twitcasting/poll":
+            if not _TWITCASTING_ENABLED or _TWITCASTING_MANAGER is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                since_seq = int(query.get("since", ["0"])[0])
+            except Exception:
+                since_seq = 0
+            res = _TWITCASTING_MANAGER.touch_client_poll(since_seq)
+            self.send_json(res)
+            return
+
+        if parsed.path == "/api/twitcasting/auth":
+            if not _TWITCASTING_ENABLED or _tc_build_authorization_url is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if self._is_null_origin() or not self._client_is_local():
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ ローカルブラウザ専用です</h3>
+                <p style="color:#cbd5e1;">ツイキャスの認可はサーバーを動かしている PC 上のブラウザ（<code>http://localhost:8080/CommentViewer/settings.html</code>）から実行してください。</p>
+                </body></html>
+                """, 403)
+                return
+            config = load_twitch_config()
+            client_id = str(config.get("twitcasting_client_id") or "").strip()
+            client_secret = str(config.get("twitcasting_client_secret") or "").strip()
+            if not client_id or not client_secret:
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ ツイキャスの Client ID / Client Secret が未設定です</h3>
+                <p style="color:#cbd5e1;"><code>twitch_config.json</code> に <code>twitcasting_client_id</code> と <code>twitcasting_client_secret</code> を記入してからやり直してください。</p>
+                </body></html>
+                """, 400)
+                return
+            state = _issue_twitcasting_oauth_state()
+            auth_url = _tc_build_authorization_url(client_id, state)
+            self.send_response(302)
+            self.send_header("Location", auth_url)
+            self.end_headers()
+            return
+
+        if parsed.path == "/api/twitcasting/callback":
+            if not _TWITCASTING_ENABLED or _tc_exchange_code is None or _tc_build_redirect_uri is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if self._is_null_origin() or not self._client_is_local():
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ アクセスが拒否されました</h3>
+                <p style="color:#cbd5e1;">ツイキャスの認可コールバックは localhost からのみ受け付けます。</p>
+                </body></html>
+                """, 403)
+                return
+            result_param = (query.get("result", [""])[0] or "").strip().lower()
+            if result_param == "denied":
+                # キャンセル時は state を消費せず 400 を返す
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ ツイキャス認可がキャンセルされました</h3>
+                <p style="color:#cbd5e1;">トークンは保存されていません。必要に応じて管理ページから再度認可を行ってください。</p>
+                </body></html>
+                """, 400)
+                return
+            state_param = query.get("state", [""])[0]
+            code = (query.get("code", [""])[0] or "").strip()
+            if not _consume_twitcasting_oauth_state(state_param):
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ 認可の検証に失敗しました</h3>
+                <p style="color:#cbd5e1;">認可フローの state が一致しないか有効期限切れです。CommentViewer 管理ページからやり直してください。</p>
+                </body></html>
+                """, 400)
+                return
+            if not code:
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ 認可コードがありません</h3>
+                <p style="color:#cbd5e1;">ツイキャスからの応答に code パラメータが含まれていません。やり直してください。</p>
+                </body></html>
+                """, 400)
+                return
+            config = load_twitch_config()
+            client_id = str(config.get("twitcasting_client_id") or "").strip()
+            client_secret = str(config.get("twitcasting_client_secret") or "").strip()
+            if not client_id or not client_secret:
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ ツイキャスの Client ID / Client Secret が未設定です</h3>
+                <p style="color:#cbd5e1;"><code>twitch_config.json</code> の設定を確認してください。</p>
+                </body></html>
+                """, 400)
+                return
+            server_port = getattr(self.server, "server_port", None) or PORT
+            redirect_uri = _tc_build_redirect_uri(server_port)
+            try:
+                token_data = _tc_exchange_code(code, client_id, client_secret, redirect_uri)
+            except Exception as exc:
+                safe_msg = html.escape(getattr(exc, "message", str(exc)))
+                http_code = getattr(exc, "status_code", 500)
+                if not isinstance(http_code, int) or http_code < 400 or http_code >= 600:
+                    http_code = 500
+                self.send_html(f"""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ ツイキャス認可を完了できませんでした</h3>
+                <p style="color:#cbd5e1;">{safe_msg}</p>
+                </body></html>
+                """, http_code)
+                return
+
+            access_token = token_data["access_token"]
+            expires_at = int(time.time()) + int(token_data["expires_in"])
+            save_payload = {
+                "twitcasting_access_token": access_token,
+                "twitcasting_token_expires_at": expires_at,
+            }
+            verified_screen_id = ""
+            verified_name = ""
+            if _tc_verify_credentials is not None:
+                try:
+                    verify_data = _tc_verify_credentials(access_token)
+                    user_obj = verify_data.get("user") if isinstance(verify_data.get("user"), dict) else {}
+                    verified_screen_id = str(user_obj.get("screen_id") or "").strip()
+                    verified_name = str(user_obj.get("name") or "").strip()
+                except Exception:
+                    pass
+            if verified_screen_id and not str(config.get("twitcasting_user_id") or "").strip():
+                try:
+                    save_payload["twitcasting_user_id"] = _validate_twitcasting_user_id_safe(verified_screen_id)
+                except ValueError:
+                    pass
+            save_twitch_config(save_payload)
+            if _TWITCASTING_MANAGER is not None:
+                _TWITCASTING_MANAGER.force_reconnect()
+
+            display_account = html.escape(verified_name or verified_screen_id or config.get("twitcasting_user_id") or "認可済み")
+            self.send_html(f"""
+            <html><body style="background:#111216;color:#10b981;font-family:sans-serif;padding:32px;text-align:center;">
+            <h2>✅ ツイキャス認可＆トークン保存が完了しました！</h2>
+            <p style="color:#cbd5e1;">アカウント: <strong>{display_account}</strong></p>
+            <p style="color:#94a3b8;">このタブを閉じて CommentViewer 管理ページに戻ってください。</p>
+            <script>
+              try {{
+                const bc = new BroadcastChannel('obs_widgets_twitcasting_auth_v1');
+                bc.postMessage({{ type: 'auth_updated', timestamp: Date.now() }});
+              }} catch (e) {{}}
+              setTimeout(() => window.close(), 1500);
+            </script>
+            </body></html>
+            """)
+            return
+
         # 7. ミニドック用：周辺アプリ（VOICEVOX・veadotube mini・字幕ちゃん・YouTube）稼働ステータス一括取得
         if parsed.path == "/api/launcher/status":
             if get_all_launcher_status is None:
@@ -2580,6 +2828,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/youtube/test",
             "/api/youtube/live/stream",
             "/api/youtube/live/broadcast",
+            "/api/twitcasting/reconnect",
+            "/api/twitcasting/test",
             "/api/subtitle/lang",
             "/api/avatar-layouts",
             "/api/cubase-bridge/event",
@@ -2631,6 +2881,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/youtube/test",
             "/api/youtube/live/stream",
             "/api/youtube/live/broadcast",
+            "/api/twitcasting/reconnect",
+            "/api/twitcasting/test",
             "/api/launcher/action",
             "/api/voicevox/tts",
             "/api/voicevox/synthesis",
@@ -2980,6 +3232,15 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 400)
                     return
+            if "twitcasting_user_id" in req_data:
+                try:
+                    if req_data["twitcasting_user_id"] is None:
+                        req_data["twitcasting_user_id"] = ""
+                    else:
+                        req_data["twitcasting_user_id"] = _validate_twitcasting_user_id_safe(req_data["twitcasting_user_id"])
+                except ValueError as exc:
+                    self.send_json({"error": str(exc)}, 400)
+                    return
             vs_in = req_data.get("viewer_settings")
             if isinstance(vs_in, dict) and "voicevox_url" in vs_in:
                 vv_raw = vs_in["voicevox_url"]
@@ -3229,6 +3490,40 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/youtube/test":
             kind = str(req_data.get("kind") or "").strip()
             res_info = YOUTUBE_MANAGER.inject_test_innertube_event(kind)
+            self.send_json({"status": "ok", "kind": kind, **res_info})
+            return
+
+        # 6-B1. ツイキャス設定保存・即時再接続＆テスト発火 (Issue #131)
+        if parsed.path == "/api/twitcasting/reconnect":
+            if not _TWITCASTING_ENABLED or _TWITCASTING_MANAGER is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            save_payload = {}
+            if "twitcasting_user_id" in req_data:
+                raw_uid = req_data["twitcasting_user_id"]
+                if raw_uid is None:
+                    save_payload["twitcasting_user_id"] = ""
+                else:
+                    try:
+                        save_payload["twitcasting_user_id"] = _validate_twitcasting_user_id_safe(raw_uid)
+                    except ValueError as exc:
+                        self.send_json({"error": str(exc)}, 400)
+                        return
+            if save_payload:
+                save_twitch_config(save_payload, allow_empty_keys=("twitcasting_user_id",))
+            _TWITCASTING_MANAGER.force_reconnect()
+            self.send_json({"status": "reconnecting", **save_payload})
+            return
+
+        if parsed.path == "/api/twitcasting/test":
+            if not _TWITCASTING_ENABLED or _TWITCASTING_MANAGER is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            kind = str(req_data.get("kind") or "").strip()
+            if kind not in ("tc-jp-chat", "tc-en-chat"):
+                self.send_json({"error": f"unsupported test kind: {kind!r}"}, 400)
+                return
+            res_info = _TWITCASTING_MANAGER.inject_test_comment_event(kind)
             self.send_json({"status": "ok", "kind": kind, **res_info})
             return
 

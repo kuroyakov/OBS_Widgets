@@ -91,15 +91,21 @@ function appendSystemEvent({ kind = 'system', badgeLabel = 'SYSTEM', title = '',
   return card;
 }
 
-// プラットフォーム識別アイコンバッジ生成 (Twitch: 紫グリッチロゴ / YouTube: 赤再生ロゴ)
+// プラットフォーム識別アイコンバッジ生成 (Twitch: 紫グリッチロゴ / YouTube: 赤再生ロゴ / TwitCasting: 水色配信ロゴ)
 function createPlatformIconBadge(platform) {
   const badge = document.createElement('span');
-  const isYt = String(platform || 'twitch').toLowerCase() === 'youtube';
-  badge.className = `platform-badge ${isYt ? 'platform-youtube' : 'platform-twitch'}`;
-  badge.title = isYt ? 'YouTube Live' : 'Twitch';
-  if (isYt) {
+  const plat = String(platform || 'twitch').toLowerCase();
+  if (plat === 'youtube') {
+    badge.className = 'platform-badge platform-youtube';
+    badge.title = 'YouTube Live';
     badge.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.5 12 3.5 12 3.5s-7.5 0-9.4.6A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.6 9.4.6 9.4.6s7.5 0 9.4-.6a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>';
+  } else if (plat === 'twitcasting') {
+    badge.className = 'platform-badge platform-twitcasting';
+    badge.title = 'ツイキャス (TwitCasting)';
+    badge.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.48 2 2 6.03 2 11c0 2.75 1.38 5.21 3.55 6.86L4.5 22l4.42-1.85C9.89 20.43 10.93 20.6 12 20.6c5.52 0 10-4.03 10-9.6S17.52 2 12 2zm3.2 11.4c-.68 1.25-1.92 2.02-3.42 2.02-2.25 0-3.93-1.69-3.93-3.92s1.68-3.92 3.93-3.92c1.49 0 2.74.77 3.42 2.02l-1.7.92c-.34-.65-.97-1.08-1.72-1.08-1.14 0-1.95.88-1.95 2.06s.81 2.06 1.95 2.06c.75 0 1.38-.43 1.72-1.08l1.7.92z"/></svg>';
   } else {
+    badge.className = 'platform-badge platform-twitch';
+    badge.title = 'Twitch';
     badge.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.6 6.4h1.9v5.6h-1.9V6.4zm5.1 0h1.9v5.6h-1.9V6.4zM4.7 1L1 4.7v14.9h5.6V23l3.7-3.4h2.8L22 10.3V1H4.7zm15.4 8.5l-3.2 3.3h-3.8l-3.2 3.2v-3.2H5.7V2.9h14.4v6.6z"/></svg>';
   }
   return badge;
@@ -248,9 +254,9 @@ function createUserAvatarElement(userName, userColor, avatarUrl, userLogin, plat
     renderImage(avatarUrl);
   } else {
     avatarEl.textContent = getAvatarInitial(userName);
-    // Twitch の場合、ユーザーID/ログイン名から公式アバターアイコンを非同期取得して自動差し替え
+    // Twitch の場合のみ、ユーザーID/ログイン名から公式アバターアイコンを非同期取得して自動差し替え
     const login = userLogin || userName;
-    if (login && platform !== 'youtube') {
+    if (login && platform === 'twitch') {
       getTwitchUserAvatarUrl(login).then(url => {
         if (url) renderImage(url);
       }).catch(() => {});
@@ -308,13 +314,16 @@ function appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapanes
 // ユーザー台帳キャッシュ（呼び方解決用・読み上げ専用、画面表示名には使わない）
 const userLedgerMap = new Map();
 
-function resolveLedgerUserId(platform, userLogin, authorChannelId) {
+function resolveLedgerUserId(platform, userLogin, authorChannelId, userId) {
   const plat = String(platform || '').trim().toLowerCase();
   if (plat === 'twitch') {
     return String(userLogin || '').trim().toLowerCase();
   }
   if (plat === 'youtube') {
     return String(authorChannelId || '').trim();
+  }
+  if (plat === 'twitcasting') {
+    return String(userId || userLogin || '').trim();
   }
   return '';
 }
@@ -407,6 +416,8 @@ function handleIncomingChat(chatPayload) {
 async function processIncomingChatInternal({
   platform = 'twitch',
   messageId,
+  movieId = '',
+  userId = '',
   userLogin,
   authorChannelId,
   userName,
@@ -418,7 +429,7 @@ async function processIncomingChatInternal({
 }) {
   if (messageId && markProcessed(messageId)) return;
 
-  const ledgerUserId = resolveLedgerUserId(platform, userLogin, authorChannelId);
+  const ledgerUserId = resolveLedgerUserId(platform, userLogin, authorChannelId, userId);
   reportUserVisitAsync(platform, ledgerUserId, userName, messageId);
 
   // Twitch でアバター未取得ならキャッシュ済みURLのみ即適用（未キャッシュ時は createUserAvatarElement で非同期取得）
@@ -446,16 +457,21 @@ async function processIncomingChatInternal({
 
   const finalJapaneseText = japaneseResult.text;
 
-  // 履歴への記録 (UC-09): 表示が確定したコメントを原文のまま送る
+  // 履歴への記録 (UC-09 / Issue #131): 表示が確定したコメントを原文のまま送る
   if (window.FeedLog) {
-    FeedLog.record({
+    const feedRec = {
       kind: 'comment',
       id: messageId || undefined,
       source: platform,
+      platform: platform,
       user: userName || '',
       userLogin: userLogin || '',
       text: extractedText
-    });
+    };
+    if (movieId) {
+      feedRec.movie_id = String(movieId);
+    }
+    FeedLog.record(feedRec);
   }
 
   // 3A. 日本語変換後のテキストを使ってビュワーのカードDOMを生成・表示
@@ -972,6 +988,58 @@ async function runTestTrigger(kind) {
           titleText: 'サンプルメンバーYT さん (新規メンバーシップ加入)',
           messageText: 'YouTubeメンバーシップ入りました！スタンプ使うの楽しみです！',
           ttsText: 'YouTubeで、サンプルメンバーYTさんがメンバーシップに加入しました！YouTubeメンバーシップ入りました！スタンプ使うの楽しみです！'
+        });
+      }
+    }
+    return;
+  }
+
+  // 1-B. ツイキャス系イベント: server.py 側のコメントパーサー (_ingest_comments) に3重重複コメントを注入し、
+  //      実際の /api/twitcasting/poll ポーリング経由で CommentViewer に拾わせる（サーバー未起動時のみローカルフォールバック）
+  if (kind.startsWith('tc-')) {
+    try {
+      const res = await authFetch(`${API_BASE}/api/twitcasting/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind })
+      });
+      if (res.ok) {
+        const info = await res.json();
+        setLog(`🔵 TCテスト発火 (${kind}): 生コメント${info.simulated_raw_count}件注入 → 重複${info.duplicates_blocked}件ブロック`);
+        if (typeof pollTwitCastingChat === 'function') {
+          await pollTwitCastingChat();
+        }
+        return;
+      }
+    } catch (e) {}
+
+    const dupId = `test-${kind}-${Date.now()}`;
+    for (let i = 0; i < 3; i++) {
+      if (kind === 'tc-jp-chat') {
+        handleIncomingChat({
+          platform: 'twitcasting',
+          messageId: dupId,
+          movieId: 'test_movie_tc',
+          userId: 'tc_test_user_jp',
+          userLogin: 'sample_listener_tc',
+          userName: 'サンプルリスナーTC',
+          userColor: '#38bdf8',
+          avatarUrl: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=80&q=80',
+          badges: [],
+          fragments: [{ type: 'text', text: 'ツイキャスから観てます！音も映像もバッチリです！' }]
+        });
+      } else if (kind === 'tc-en-chat') {
+        handleIncomingChat({
+          platform: 'twitcasting',
+          messageId: dupId,
+          movieId: 'test_movie_tc',
+          userId: 'tc_test_user_en',
+          userLogin: 'alex_from_tc',
+          userName: 'Alex_From_TC',
+          userColor: '#38bdf8',
+          avatarUrl: 'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?auto=format&fit=crop&w=80&q=80',
+          badges: [],
+          fragments: [{ type: 'text', text: 'Watching from TwitCasting! Great stream today!' }]
         });
       }
     }

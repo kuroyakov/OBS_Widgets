@@ -97,7 +97,7 @@ html, body {
 .badge-vip         { background: #ec4899; color: #fff; }
 .badge-sub         { background: #8b5cf6; color: #fff; }
 
-/* 配信プラットフォーム識別アイコンバッジ (Twitch / YouTube) */
+/* 配信プラットフォーム識別アイコンバッジ (Twitch / YouTube / TwitCasting) */
 .platform-badge {
   display: inline-flex;
   align-items: center;
@@ -121,6 +121,10 @@ html, body {
 }
 .platform-youtube {
   background: #ff0000;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+}
+.platform-twitcasting {
+  background: #0ea5e9;
   border: 1px solid rgba(255, 255, 255, 0.28);
 }
 
