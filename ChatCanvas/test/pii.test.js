@@ -39,10 +39,10 @@ test('detectStrongPatterns detects postal codes and avoids phone/date false posi
   // 電話番号を郵便番号と誤認しないこと
   assert.deepEqual(pii.detectStrongPatterns('090-1234-5678'), ['phone']);
   assert.deepEqual(pii.detectStrongPatterns('0120-123-456'), ['phone']);
-  // 日付や桁数違いは未検出
+  // 日付は未検出、郵便番号桁数違いの数字ハイフン羅列は郵便番号ではなく number_seq として検出
   assert.deepEqual(pii.detectStrongPatterns('2026-12-11'), []);
-  assert.deepEqual(pii.detectStrongPatterns('0123-4567'), []);
-  assert.deepEqual(pii.detectStrongPatterns('123-45678'), []);
+  assert.deepEqual(pii.detectStrongPatterns('0123-4567'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('123-45678'), ['number_seq']);
 });
 
 test('detectStrongPatterns detects phone, email, and URL with OCR noise tolerance', () => {
@@ -581,4 +581,39 @@ test('Pass 3 header postal code with OCR misread survives 3-pass merge alongside
   assert.equal(pass3.strongCount, 1);
   const merged = pii.mergePiiCandidateResults([pass1, pass2, pass3]);
   assert.equal(merged.strongCount, 2);
+});
+
+test('number_seq detects hyphenated digit sequences (order/member IDs, truncated postal) without duplicating postal/phone', () => {
+  // 注文番号・会員番号・桁落ち郵便番号・OCR 誤読・空白/漢数字ハイフン混入
+  assert.deepEqual(pii.detectStrongPatterns('注文番号 250-1234567-8901234'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('会員ID: 1234-5678'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('150-000'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('15O-000'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('1 2 3 - 4 5 6'), ['number_seq']);
+  assert.deepEqual(pii.detectStrongPatterns('1234一5678'), ['number_seq']);
+
+  // 既存種別（郵便番号・電話番号）に一致する場合は優先され二重登録されないこと
+  assert.deepEqual(pii.detectStrongPatterns('〒150-0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('090-1234-5678'), ['phone']);
+
+  // 6 桁未満・日付・価格帯・型番は誤検出しないこと
+  assert.deepEqual(pii.detectStrongPatterns('12-34'), []);
+  assert.deepEqual(pii.detectStrongPatterns('123-45'), []);
+  assert.deepEqual(pii.detectStrongPatterns('2026-12-11'), []);
+  assert.deepEqual(pii.detectStrongPatterns('500~1000円'), []);
+  assert.deepEqual(pii.detectStrongPatterns('¥500-1000'), []);
+  assert.deepEqual(pii.detectStrongPatterns('ISO-1000'), []);
+  assert.deepEqual(pii.detectStrongPatterns('AB1234-5678'), []);
+
+  // 候補ラベルが「番号」になること
+  const res = pii.detectPiiCandidates(
+    makeV7Blocks([makeLine('注文番号 250-1234567-8901234', 100, 100, 500, 130)]),
+    1920,
+    1080,
+    { paddingNorm: 0 }
+  );
+  assert.equal(res.strongCount, 1);
+  const cand = res.candidates.find(c => c.kind === 'strong');
+  assert.equal(cand.label, '番号');
+  assert.deepEqual(cand.types, ['number_seq']);
 });

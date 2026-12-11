@@ -38,10 +38,11 @@
     postal: '郵便番号',
     phone: '電話',
     email: 'メール',
-    url: 'URL'
+    url: 'URL',
+    number_seq: '番号'
   });
 
-  const PATTERN_ORDER = ['postal', 'phone', 'email', 'url'];
+  const PATTERN_ORDER = ['postal', 'phone', 'email', 'url', 'number_seq'];
 
   function clamp01(value) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
@@ -248,18 +249,83 @@
     return matches;
   }
 
+  function isIsoDateString(raw) {
+    const compact = raw.replace(/\s+/g, '');
+    return /^(?:19|20)\d{2}[-](?:0?[1-9]|1[0-2])[-](?:0?[1-9]|[12]\d|3[01])$/.test(compact);
+  }
+
+  /**
+   * 郵便番号・電話番号以外の「数字＋ハイフン羅列」（注文番号・会員番号・桁落ち郵便番号等、目安 6 桁以上）を検出する。
+   * 既存の強パターン（郵便・電話・メール・URL）と重なる範囲は優先種別を残し二重登録しない。
+   */
+  function findNumberSeqMatches(norm, existingMatches) {
+    const matches = [];
+    const d = '[0-9Oo〇lI|SsB]';
+    const seqRe = new RegExp(
+      `(${d}(?:\\s*${d})*(?:\\s*[-~〜～一_・·=]\\s*${d}(?:\\s*${d})*)+)`,
+      'g'
+    );
+    let m;
+    while ((m = seqRe.exec(norm)) !== null) {
+      const raw = m[0];
+      const start = m.index;
+      const end = start + raw.length;
+      const prevCh = start > 0 ? norm[start - 1] : '';
+      const nextCh = end < norm.length ? norm[end] : '';
+
+      // 既に郵便番号・電話・メール・URL として検出済みのスパンと重なる場合は二重登録しない
+      if (existingMatches.some((prev) => start < prev.end && end > prev.start)) {
+        continue;
+      }
+
+      if (isAsciiDigit(prevCh) || isAsciiLetter(prevCh) || prevCh === '¥' || prevCh === '$' || prevCh === ',') {
+        continue;
+      }
+      if (isAsciiDigit(nextCh) || isAsciiLetter(nextCh) || nextCh === ',' || nextCh === '円') {
+        continue;
+      }
+
+      if (isIsoDateString(raw)) {
+        continue;
+      }
+
+      const groups = raw.split(/\s*[-~〜～一_・·=]\s*/).map((g) => g.replace(/\s+/g, ''));
+      if (groups.length < 2) continue;
+
+      // 型番プレフィックス（ISO-1000 / USB-2024 等）を除外するため、2 文字以上の各グループに実数字を 1 桁以上要求
+      let hasAllAlphaGroup = false;
+      for (let g = 0; g < groups.length; g++) {
+        if (groups[g].length >= 2 && countAsciiDigits(groups[g]) === 0) {
+          hasAllAlphaGroup = true;
+          break;
+        }
+      }
+      if (hasAllAlphaGroup) continue;
+
+      const joinedDigits = groups.join('');
+      if (joinedDigits.length < 6) continue;
+      const realDigits = countAsciiDigits(joinedDigits);
+      if (realDigits < Math.max(4, joinedDigits.length - 2)) continue;
+
+      matches.push({ type: 'number_seq', start, end });
+    }
+    return matches;
+  }
+
   /**
    * テキストから強パターンの一致箇所（種別・開始/終了オフセット）をすべて抽出する。
    */
   function findStrongPatternMatches(text) {
     const norm = normalizeOcrText(text);
     if (!norm) return [];
-    return [
+    const primary = [
       ...findPostalMatches(norm),
       ...findPhoneMatches(norm),
       ...findEmailMatches(norm),
       ...findUrlMatches(norm)
     ];
+    const numberSeqs = findNumberSeqMatches(norm, primary);
+    return [...primary, ...numberSeqs];
   }
 
   /**
