@@ -21,7 +21,7 @@
 
   const TESSERACT_VERSION = '7.0.0';
   const TESSERACT_CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';
-  const TESSERACT_CDN_INTEGRITY = '';
+  const TESSERACT_CDN_INTEGRITY = 'sha384-2BQ3U3OdKOb0Uczxqr41I9UvZkzr4V9Hv8uSzMMZAlmhsFClvdZX5wi5fDCzG+tM';
   const TESSERACT_LANG = 'jpn+eng';
 
   const POSTAL_MAX_NEIGHBOR_LINES = 2;
