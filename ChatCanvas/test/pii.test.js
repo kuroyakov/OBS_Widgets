@@ -494,3 +494,91 @@ test('same-segment postal and phone patterns do not drop phone region when separ
   assert.ok(Math.abs(phoneCand.rect.x - 620 / 1920) < 1e-6);
   assert.ok(Math.abs((phoneCand.rect.x + phoneCand.rect.width) - 800 / 1920) < 1e-6);
 });
+
+test('detectStrongPatterns catches postal OCR variants (dashes, spaces, lookalikes, mark misreads)', () => {
+  // ハイフン類の表記ゆれ（波ダッシュ・チルダ・漢数字一・アンダースコア・中黒）
+  assert.deepEqual(pii.detectStrongPatterns('150〜0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('150～0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('150~0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('150一0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('150_0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('150・0001'), ['postal']);
+
+  // 数字間の空白混入
+  assert.deepEqual(pii.detectStrongPatterns('1 5 0 - 0 0 0 1'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('15 0-00 01'), ['postal']);
+
+  // 文脈限定の OCR 誤読文字（O/o/〇→0, l/I→1, S→5, B→8）
+  assert.deepEqual(pii.detectStrongPatterns('15O-0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('l50-0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('1S0-0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('150-B001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('〒15O-000l'), ['postal']);
+
+  // 〒 の有無・誤読（干/于/テ）およびハイフン欠落
+  assert.deepEqual(pii.detectStrongPatterns('〒 150 0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('〒 15O 000l'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('干150-0001'), ['postal']);
+  assert.deepEqual(pii.detectStrongPatterns('テ 150-0001'), ['postal']);
+});
+
+test('detectStrongPatterns avoids false positives on prices, model numbers, and SKUs', () => {
+  // 価格・価格帯
+  assert.deepEqual(pii.detectStrongPatterns('¥1,280'), []);
+  assert.deepEqual(pii.detectStrongPatterns('12,800円'), []);
+  assert.deepEqual(pii.detectStrongPatterns('500~1000円'), []);
+  assert.deepEqual(pii.detectStrongPatterns('¥500-1000'), []);
+
+  // 型番・SKU・英字連結コード
+  assert.deepEqual(pii.detectStrongPatterns('ISO-1000'), []);
+  assert.deepEqual(pii.detectStrongPatterns('USB-2024'), []);
+  assert.deepEqual(pii.detectStrongPatterns('PRO-1234'), []);
+  assert.deepEqual(pii.detectStrongPatterns('WH-1000XM5'), []);
+  assert.deepEqual(pii.detectStrongPatterns('AB150-0001'), []);
+  assert.deepEqual(pii.detectStrongPatterns('150-0001X'), []);
+  assert.deepEqual(pii.detectStrongPatterns('JAN: 4901234567890'), []);
+});
+
+test('Pass 3 header postal code with OCR misread survives 3-pass merge alongside Pass 1 right panel', () => {
+  const pass1 = pii.detectPiiCandidates(
+    makeV7Blocks([
+      {
+        text: 'お届け先 〒150-0001',
+        confidence: 92,
+        bbox: { x0: 1420, y0: 205, x1: 1650, y1: 230 },
+        words: [
+          { text: 'お届け先', confidence: 92, bbox: { x0: 1420, y0: 205, x1: 1510, y1: 230 } },
+          { text: '〒150-0001', confidence: 92, bbox: { x0: 1520, y0: 205, x1: 1650, y1: 230 } }
+        ]
+      }
+    ]),
+    1920,
+    1080,
+    { paddingNorm: 0 }
+  );
+  const pass2 = pii.detectPiiCandidates(makeV7Blocks([]), 1920, 1080, { paddingNorm: 0 });
+  // Pass 3（2 倍拡大ヘッダー）で小文字白抜き郵便番号が「〒 15O 〜 000l」と誤読されたケース
+  const pass3 = pii.detectPiiCandidates(
+    makeV7Blocks([
+      {
+        text: 'お届け先 〒 15O 〜 000l',
+        confidence: 70,
+        bbox: { x0: 260, y0: 60, x1: 620, y1: 92 },
+        words: [
+          { text: 'お届け先', confidence: 75, bbox: { x0: 260, y0: 60, x1: 380, y1: 92 } },
+          { text: '〒', confidence: 68, bbox: { x0: 390, y0: 60, x1: 420, y1: 92 } },
+          { text: '15O', confidence: 65, bbox: { x0: 425, y0: 60, x1: 490, y1: 92 } },
+          { text: '〜', confidence: 60, bbox: { x0: 495, y0: 60, x1: 520, y1: 92 } },
+          { text: '000l', confidence: 66, bbox: { x0: 525, y0: 60, x1: 620, y1: 92 } }
+        ]
+      }
+    ]),
+    3840,
+    2160,
+    { paddingNorm: 0 }
+  );
+
+  assert.equal(pass3.strongCount, 1);
+  const merged = pii.mergePiiCandidateResults([pass1, pass2, pass3]);
+  assert.equal(merged.strongCount, 2);
+});

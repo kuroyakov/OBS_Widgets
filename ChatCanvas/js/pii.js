@@ -67,37 +67,105 @@
     return ch >= '0' && ch <= '9';
   }
 
+  function isAsciiLetter(ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+  }
+
+  function countAsciiDigits(str) {
+    let count = 0;
+    for (let i = 0; i < str.length; i++) {
+      if (isAsciiDigit(str[i])) count += 1;
+    }
+    return count;
+  }
+
+  function isValidPostalLookalike(prefixRaw, suffixRaw, hasPostalMark) {
+    const prefix = prefixRaw.replace(/\s+/g, '');
+    const suffix = suffixRaw.replace(/\s+/g, '');
+    if (prefix.length !== 3 || suffix.length !== 4) return false;
+    const prefixDigits = countAsciiDigits(prefix);
+    const suffixDigits = countAsciiDigits(suffix);
+    const totalDigits = prefixDigits + suffixDigits;
+    if (hasPostalMark) {
+      return prefixDigits >= 1 && suffixDigits >= 1 && totalDigits >= 4;
+    }
+    return prefixDigits >= 1 && suffixDigits >= 2 && totalDigits >= 5;
+  }
+
   function findPostalMatches(norm) {
     const matches = [];
-    // ハイフンあり: 123-4567 / 〒 123 - 4567（前後に数字やハイフンが続く電話番号等は除外）
-    const hyphenRe = /(?:〒\s*)?(\d{3})\s*-\s*(\d{4})/g;
-    let m;
-    while ((m = hyphenRe.exec(norm)) !== null) {
-      const fullMatch = m[0];
-      const start = m.index;
-      const end = start + fullMatch.length;
-      const hasMark = fullMatch.startsWith('〒');
-      const prevCh = start > 0 ? norm[start - 1] : '';
-      const nextCh = end < norm.length ? norm[end] : '';
-      if (!hasMark && (isAsciiDigit(prevCh) || prevCh === '-')) {
-        continue;
-      }
-      if (isAsciiDigit(nextCh) || nextCh === '-') {
-        continue;
-      }
+    const seenSpans = new Set();
+
+    function addSpan(start, end) {
+      const key = `${start}:${end}`;
+      if (seenSpans.has(key)) return;
+      seenSpans.add(key);
       matches.push({ type: 'postal', start, end });
     }
 
-    // 〒 付き 7 桁連続: 〒1234567
-    const mark7Re = /〒\s*\d{7}/g;
+    // 1. 区切り記号あり: 3 桁 + ハイフン類（ダッシュ・波ダッシュ・長音・漢数字「一」・中黒等）+ 4 桁
+    // 数字間の空白および文脈限定の OCR 誤読文字（O/o/〇→0, l/I/|→1, S/s→5, B→8）を許容
+    const d = '[0-9Oo〇lI|SsB]';
+    const sepRe = new RegExp(
+      `(?:([〒干于テ])\\s*)?(${d}\\s*${d}\\s*${d})\\s*[-~〜～一_・·=]\\s*(${d}\\s*${d}\\s*${d}\\s*${d})`,
+      'g'
+    );
+    let m;
+    while ((m = sepRe.exec(norm)) !== null) {
+      const fullMatch = m[0];
+      const mark = m[1] || '';
+      const prefixRaw = m[2];
+      const suffixRaw = m[3];
+      const start = m.index;
+      const end = start + fullMatch.length;
+      const hasMark = Boolean(mark);
+      const prevCh = start > 0 ? norm[start - 1] : '';
+      const nextCh = end < norm.length ? norm[end] : '';
+
+      if (!hasMark) {
+        if (isAsciiDigit(prevCh) || isAsciiLetter(prevCh) || prevCh === '-' || prevCh === '¥' || prevCh === '$' || prevCh === ',') {
+          continue;
+        }
+      }
+      if (isAsciiDigit(nextCh) || isAsciiLetter(nextCh) || nextCh === '-' || nextCh === ',' || nextCh === '円') {
+        continue;
+      }
+      if (!isValidPostalLookalike(prefixRaw, suffixRaw, hasMark)) {
+        continue;
+      }
+      addSpan(start, end);
+    }
+
+    // 2. 〒（または誤読の 干/于/テ）付き 7 桁（ハイフン欠落・空白区切り許容: 〒1500001 / 〒 150 0001）
+    const mark7Re = new RegExp(
+      `([〒干于テ])\\s*(${d}\\s*${d}\\s*${d})\\s*(${d}\\s*${d}\\s*${d}\\s*${d})`,
+      'g'
+    );
     while ((m = mark7Re.exec(norm)) !== null) {
+      const mark = m[1];
+      const prefixRaw = m[2];
+      const suffixRaw = m[3];
       const start = m.index;
       const end = start + m[0].length;
       const nextCh = end < norm.length ? norm[end] : '';
-      if (!isAsciiDigit(nextCh)) {
-        matches.push({ type: 'postal', start, end });
+      if (isAsciiDigit(nextCh) || isAsciiLetter(nextCh) || nextCh === '-' || nextCh === ',' || nextCh === '円') {
+        continue;
+      }
+      if (!isValidPostalLookalike(prefixRaw, suffixRaw, true)) {
+        continue;
+      }
+      // 「テ」誤読＋ハイフン無しは誤検出防止のため実数字 6 桁以上を要求
+      if (mark === 'テ') {
+        const digitsOnly = countAsciiDigits(prefixRaw) + countAsciiDigits(suffixRaw);
+        if (digitsOnly < 6) continue;
+      }
+      // 既にパターン 1 で包含済みなら重複追加しない
+      const alreadyCovered = matches.some((prev) => start >= prev.start && end <= prev.end);
+      if (!alreadyCovered) {
+        addSpan(start, end);
       }
     }
+
     return matches;
   }
 
