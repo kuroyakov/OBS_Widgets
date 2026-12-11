@@ -69,7 +69,12 @@ JSDELIVR_SRC_PATTERN = re.compile(
     r'\bsrc=["\'](https://cdn\.jsdelivr\.net/npm/((?:@[^/"\']+/)?[^/@"\']+)@([^/"\']+)/[^"\']+)["\']',
     re.IGNORECASE,
 )
+JSDELIVR_JS_URL_PATTERN = re.compile(
+    r'["\'`](https://cdn\.jsdelivr\.net/npm/((?:@[^/"\'`]+/)?[^/@"\'`]+)@([^/"\'`]+)/[^"\'`]+)["\'`]',
+    re.IGNORECASE,
+)
 INTEGRITY_ATTR_PATTERN = re.compile(r'\bintegrity=["\']([^"\']+)["\']', re.IGNORECASE)
+JS_SRI_PATTERN = re.compile(r'["\'`](sha(?:256|384|512)-[A-Za-z0-9+/=]+)["\'`]')
 ONESDK_PATTERN = re.compile(r'<script[^>]+src=["\']([^"\']*onesdk\.js)["\']')
 WORKFLOW_USES_PATTERN = re.compile(
     r"uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})(?:\s*#\s*([^\s]+))?"
@@ -109,7 +114,7 @@ def _is_test_or_tooling_url_excluded(rel_path: str) -> bool:
     }:
         return True
     base = os.path.basename(rel_path)
-    return base.startswith("test_")
+    return base.startswith("test_") or base.endswith(".test.js") or "/test/" in f"/{rel_path}"
 
 
 def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
@@ -185,6 +190,30 @@ def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
 
             for m in ONESDK_PATTERN.finditer(content):
                 local_sdks[m.group(1)].add(rel)
+
+        # 2b. JS 内の動的ロード用 jsDelivr CDN 参照
+        if ext == ".js" and not _is_test_or_tooling_url_excluded(rel) and not rel.endswith(".test.js") and "/test/" not in f"/{rel}":
+            for url_match in JSDELIVR_JS_URL_PATTERN.finditer(content):
+                url, pkg_name, pkg_ver = url_match.groups()
+                if "${" in pkg_name or "${" in pkg_ver:
+                    continue
+                window = content[url_match.end():url_match.end() + 300]
+                sri_match = JS_SRI_PATTERN.search(window)
+                integrity = sri_match.group(1) if sri_match else ""
+                key = (pkg_name, pkg_ver)
+                entry = npm_cdn_libs.setdefault(
+                    key,
+                    {
+                        "name": pkg_name,
+                        "version": pkg_ver,
+                        "url": url,
+                        "integrity": set(),
+                        "files": set(),
+                    },
+                )
+                if integrity:
+                    entry["integrity"].add(integrity)
+                entry["files"].add(rel)
 
         # 3. 外部通信先ドメイン (ランタイムコード・拡張機能)
         if ext in {".py", ".js", ".html", ".css", ".json"} and not _is_test_or_tooling_url_excluded(rel):

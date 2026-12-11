@@ -36,6 +36,7 @@
       <button id="btn-undo" type="button" class="btn-icon" title="直前の操作を元に戻す" aria-label="直前の操作を元に戻す" disabled>↩️</button>
       <button id="btn-redo" type="button" class="btn-icon" title="元に戻した操作をやり直す" aria-label="元に戻した操作をやり直す" disabled>↪️</button>
       <button id="btn-clear-blur" type="button" class="btn-icon" title="下書きの表示領域をすべて解除" aria-label="下書きの表示領域をすべて解除" disabled>🧹</button>
+      <button id="btn-pii-check" type="button" class="btn-pii" title="編集ブラウザ内で個人情報の候補をチェック（初回は OCR ライブラリを読み込みます）" disabled>🔍 確認</button>
       <span id="blur-count" class="meta-badge" title="見せる矩形数（1 個以上選択するまで共有できません）">見せる: 0</span>
     </div>
 
@@ -47,6 +48,17 @@
       <button id="btn-unshare" type="button" class="btn-unshare" title="配信（overlay）を空白に戻す（下書きは残ります）" disabled>🚫 共有解除</button>
     </div>
   </header>
+
+  <div id="pii-bar" class="pii-bar" role="region" aria-label="個人情報チェック補助" hidden>
+    <div class="pii-bar-messages">
+      <span id="pii-summary" class="pii-summary"></span>
+      <span id="pii-reveal-warning" class="pii-reveal-warning" hidden></span>
+    </div>
+    <div class="pii-bar-actions">
+      <button id="btn-pii-weak" type="button" class="btn-pii-sub" aria-pressed="false" title="強パターン以外の文字領域もシアン破線で表示" hidden>文字領域も表示 (0)</button>
+      <button id="btn-pii-clear" type="button" class="btn-pii-sub" title="候補枠の表示を閉じる">枠を隠す</button>
+    </div>
+  </div>
 
   <div id="notice-bar" role="status" aria-live="polite" hidden></div>
 
@@ -85,6 +97,7 @@
   <script src="../shared/obs-client.js"></script>
   <script src="../shared/page-ready.js"></script>
   <script src="js/blur.js"></script>
+  <script src="js/pii.js"></script>
   <script src="js/pad.js"></script>
 </body>
 </html>

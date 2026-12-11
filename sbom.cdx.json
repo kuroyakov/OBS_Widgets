@@ -47,6 +47,28 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/tesseract.js@7.0.0",
+      "name": "tesseract.js",
+      "version": "7.0.0",
+      "purl": "pkg:npm/tesseract.js@7.0.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "obs_widgets:source",
+          "value": "https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js"
+        },
+        {
+          "name": "obs_widgets:integrity",
+          "value": "sha384-2BQ3U3OdKOb0Uczxqr41I9UvZkzr4V9Hv8uSzMMZAlmhsFClvdZX5wi5fDCzG+tM"
+        },
+        {
+          "name": "obs_widgets:used_in",
+          "value": "ChatCanvas/js/pii.js"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "external-local:onesdk.js",
       "name": "OneSDK (OneComme)",
       "scope": "required",
@@ -315,7 +337,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "ChatCanvas/pad.html, CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
+          "value": "ChatCanvas/js/pii.js, ChatCanvas/pad.html, CommentViewer/index.html, KeyboardVisualizer/keyboard.html, KeyboardVisualizer/viewer.html, Ticker/info.html, WebCanvas/overlay.html, WebCanvas/pad.html"
         }
       ]
     },

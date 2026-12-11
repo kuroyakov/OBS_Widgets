@@ -182,6 +182,24 @@ button:disabled {
   font-size: 15px;
 }
 
+.btn-pii {
+  background: #334155;
+  color: #f8fafc;
+  border: 1px solid #475569;
+}
+
+.btn-pii.running {
+  background: #0284c7;
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+.btn-pii.has-strong {
+  background: #991b1b;
+  border-color: #ef4444;
+  color: #fee2e2;
+}
+
 #btn-api-token {
   padding: 0 8px;
   font-size: 15px;
@@ -242,6 +260,92 @@ button:disabled {
 
 .dirty-badge[hidden] {
   display: none;
+}
+
+.pii-bar {
+  background: #1e293b;
+  color: #e2e8f0;
+  border-bottom: 1px solid #334155;
+  padding: 6px 12px;
+  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  z-index: 95;
+}
+
+.pii-bar[hidden] {
+  display: none;
+}
+
+.pii-bar.has-strong {
+  background: #2b1820;
+  border-bottom-color: #991b1b;
+}
+
+.pii-bar.has-error {
+  background: #3b171b;
+  border-bottom-color: #991b1b;
+}
+
+.pii-bar-messages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pii-summary {
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.pii-reveal-warning {
+  display: inline-flex;
+  align-items: center;
+  background: #b45309;
+  color: #fffbeb;
+  border: 1px solid #f59e0b;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-weight: bold;
+  white-space: nowrap;
+}
+
+.pii-reveal-warning[hidden] {
+  display: none;
+}
+
+.pii-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-pii-sub {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  background: #0f172a;
+  color: #cbd5e1;
+  border: 1px solid #475569;
+  border-radius: 6px;
+}
+
+.btn-pii-sub[hidden] {
+  display: none;
+}
+
+.btn-pii-sub.active {
+  background: #0284c7;
+  border-color: #38bdf8;
+  color: #ffffff;
 }
 
 #notice-bar {
@@ -429,52 +533,67 @@ button:disabled {
 
 @media (max-width: 1280px) {
   #toolbar {
-    padding: 6px 8px;
-    gap: 6px;
-  }
-
-  .tool-group {
-    padding: 4px 5px;
+    padding: 6px 6px;
     gap: 4px;
   }
 
+  .tool-group {
+    padding: 3px 4px;
+    gap: 3px;
+  }
+
   .tool-group button {
-    padding: 0 7px;
-    font-size: 12px;
+    padding: 0 6px;
+    font-size: 11.5px;
   }
 
   .mode-segment .btn-mode {
-    padding: 0 8px;
-    font-size: 12px;
+    padding: 0 7px;
+    font-size: 11.5px;
   }
 
   #select-source {
-    max-width: 115px;
+    max-width: 100px;
+    padding: 0 5px;
+    font-size: 12px;
   }
 
   #select-blur-style {
-    height: 36px;
+    height: 34px;
+    padding: 0 4px;
+    font-size: 11.5px;
+  }
+
+  .btn-icon {
     padding: 0 6px;
-    font-size: 12px;
+    font-size: 14px;
   }
 
   #btn-fav-source,
   #btn-filter-source,
   #btn-api-token {
-    padding: 0 6px;
+    padding: 0 5px;
+    font-size: 11.5px;
+  }
+
+  #status-pill {
+    font-size: 10.5px;
+    padding: 3px 6px;
   }
 
   .meta-badge {
-    padding: 0 4px;
+    font-size: 11.5px;
+    padding: 0 3px;
   }
 
   .share-pill {
-    font-size: 11px;
-    padding: 4px 6px;
+    font-size: 10.5px;
+    padding: 3px 6px;
   }
 
   .dirty-badge {
-    padding: 4px 6px;
+    font-size: 10.5px;
+    padding: 3px 5px;
   }
 }
 

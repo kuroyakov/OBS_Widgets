@@ -14,6 +14,7 @@
   if (!Blur) {
     throw new Error('ChatCanvasBlur is not loaded');
   }
+  const Pii = window.ChatCanvasPii || null;
 
   const wsHost = (location.hostname && location.hostname !== '') ? location.hostname : 'localhost';
   const OBS_CONFIG = {
@@ -46,7 +47,14 @@
   const btnUndo = document.getElementById('btn-undo');
   const btnRedo = document.getElementById('btn-redo');
   const btnClearBlur = document.getElementById('btn-clear-blur');
+  const btnPiiCheck = document.getElementById('btn-pii-check');
   const blurCountEl = document.getElementById('blur-count');
+
+  const piiBar = document.getElementById('pii-bar');
+  const piiSummary = document.getElementById('pii-summary');
+  const piiRevealWarning = document.getElementById('pii-reveal-warning');
+  const btnPiiWeak = document.getElementById('btn-pii-weak');
+  const btnPiiClear = document.getElementById('btn-pii-clear');
 
   const shareStatusPill = document.getElementById('share-status-pill');
   const draftDirtyBadge = document.getElementById('draft-dirty-badge');
@@ -104,7 +112,24 @@
   // 非同期操作の排他・世代管理
   let isFetchingScreenshot = false;
   let captureSeq = 0;
+  let draftImageSeq = 0;
   let isShareBusy = false;
+
+  // 個人情報チェック補助（編集ブラウザ内 OCR・非永続・プレビュー重ね描き専用）
+  let ocrSeq = 0;
+  let isOcrRunning = false;
+  let ocrProgressText = '';
+  let piiHasResult = false;
+  let piiErrorMessage = '';
+  let piiCandidates = [];
+  let piiStrongCount = 0;
+  let piiWeakCount = 0;
+  let showWeakCandidates = false;
+  let piiOverlayVisible = false;
+  let tesseractScriptPromise = null;
+  let tesseractWorkerPromise = null;
+  let tesseractWorkerInstance = null;
+  let ocrWorkerChain = Promise.resolve();
 
   function markDraftChanged() {
     draftRevision += 1;
@@ -368,6 +393,13 @@
       btnClearBlur.setAttribute('aria-label', clearLabel);
       btnClearBlur.disabled = !hasDraft || rectCount === 0 || isBusy;
     }
+    if (btnPiiCheck) {
+      btnPiiCheck.disabled = !Pii || !hasDraft || isOcrRunning || isBusy;
+      btnPiiCheck.classList.toggle('running', isOcrRunning);
+      btnPiiCheck.classList.toggle('has-strong', !isOcrRunning && piiOverlayVisible && piiStrongCount > 0);
+      btnPiiCheck.textContent = isOcrRunning ? '🔍 解析中' : '🔍 確認';
+    }
+    updatePiiBar();
     if (blurCountEl) {
       if (isReveal) {
         blurCountEl.textContent = `見せる: ${rectCount}`;
@@ -444,6 +476,165 @@
     composedCacheRevision = draftRevision;
   }
 
+  function updatePiiBar() {
+    if (!piiBar) return;
+    const hasDraft = Boolean(draftBaseImage);
+    const hasDisplayableState = isOcrRunning || Boolean(piiErrorMessage) || piiHasResult;
+    const shouldShow = hasDraft && piiOverlayVisible && hasDisplayableState;
+    piiBar.hidden = !shouldShow;
+    if (!shouldShow) {
+      piiBar.classList.remove('has-strong', 'has-error');
+      return;
+    }
+
+    const isReveal = blurMode === Blur.BLUR_MODES.REVEAL;
+    const revealHits = (!isOcrRunning && piiHasResult && isReveal && Pii)
+      ? Pii.findStrongCandidatesInRevealRects(piiCandidates, blurHistories[Blur.BLUR_MODES.REVEAL].getRects())
+      : [];
+
+    piiBar.classList.toggle('has-strong', !isOcrRunning && !piiErrorMessage && piiHasResult && piiStrongCount > 0);
+    piiBar.classList.toggle('has-error', !isOcrRunning && Boolean(piiErrorMessage));
+
+    if (piiSummary) {
+      if (isOcrRunning) {
+        const progressLabel = ocrProgressText ? `（${ocrProgressText}）` : '';
+        piiSummary.textContent = `🔍 編集ブラウザ内で確認中${progressLabel}...（初回は認識データの読み込みに数秒かかります）`;
+      } else if (piiErrorMessage) {
+        piiSummary.textContent = `⚠️ ${piiErrorMessage}`;
+      } else if (piiHasResult && piiStrongCount > 0) {
+        const tapHint = isReveal
+          ? '見せる領域を確認してください'
+          : '枠タップで隠す追加可';
+        piiSummary.textContent = `⚠️ 個人情報候補を ${piiStrongCount} 件検出（${tapHint}・検出漏れあり・必ず目視確認してください）`;
+      } else if (piiHasResult) {
+        piiSummary.textContent = '🔍 強パターン未検出（検出漏れあり・必ず目視確認してください）';
+      } else {
+        piiSummary.textContent = '';
+      }
+    }
+
+    if (piiRevealWarning) {
+      if (revealHits.length > 0) {
+        piiRevealWarning.textContent = `⚠️ 見せる領域内に個人情報候補が ${revealHits.length} 件含まれています`;
+        piiRevealWarning.hidden = false;
+      } else {
+        piiRevealWarning.textContent = '';
+        piiRevealWarning.hidden = true;
+      }
+    }
+
+    if (btnPiiWeak) {
+      const canToggleWeak = !isOcrRunning && piiHasResult && piiWeakCount > 0;
+      btnPiiWeak.hidden = !canToggleWeak;
+      if (canToggleWeak) {
+        btnPiiWeak.textContent = `文字領域も表示 (${piiWeakCount})`;
+        btnPiiWeak.classList.toggle('active', showWeakCandidates);
+        btnPiiWeak.setAttribute('aria-pressed', String(showWeakCandidates));
+      }
+    }
+
+    if (btnPiiClear) {
+      btnPiiClear.disabled = isOcrRunning;
+    }
+  }
+
+  function resetPiiState() {
+    ocrSeq += 1;
+    isOcrRunning = false;
+    ocrProgressText = '';
+    piiHasResult = false;
+    piiErrorMessage = '';
+    piiCandidates = [];
+    piiStrongCount = 0;
+    piiWeakCount = 0;
+    showWeakCandidates = false;
+    piiOverlayVisible = false;
+  }
+
+  function renderPiiOverlay() {
+    // 候補枠はプレビュー重ね描き専用（composeFinalCanvas の出力へは一切焼き込まない）
+    if (!Pii || !piiOverlayVisible || piiCandidates.length === 0) return;
+
+    const w = previewCanvas.width;
+    const h = previewCanvas.height;
+    const isReveal = blurMode === Blur.BLUR_MODES.REVEAL;
+    const hideRects = isReveal ? [] : blurHistories[Blur.BLUR_MODES.HIDE].getRects();
+    const revealHitIds = new Set(
+      isReveal
+        ? Pii.findStrongCandidatesInRevealRects(piiCandidates, blurHistories[Blur.BLUR_MODES.REVEAL].getRects()).map(c => c.id)
+        : []
+    );
+
+    const baseLineWidth = Math.max(2, Math.round(Math.min(w, h) / 360));
+    const fontSize = Math.max(12, Math.round(Math.min(w, h) / 55));
+
+    // 1. 弱候補（既定 OFF、トグルでシアン破線表示）
+    if (showWeakCandidates) {
+      for (let i = 0; i < piiCandidates.length; i++) {
+        const cand = piiCandidates[i];
+        if (cand.kind !== 'weak') continue;
+        const covered = !isReveal && Pii.isCandidateCoveredByRects(cand, hideRects);
+        const x = cand.rect.x * w;
+        const y = cand.rect.y * h;
+        const rw = cand.rect.width * w;
+        const rh = cand.rect.height * h;
+
+        previewCtx.save();
+        previewCtx.strokeStyle = covered ? '#94a3b8' : '#38bdf8';
+        previewCtx.fillStyle = covered ? 'rgba(148, 163, 184, 0.06)' : 'rgba(56, 189, 248, 0.08)';
+        previewCtx.lineWidth = Math.max(1.5, baseLineWidth * 0.75);
+        previewCtx.setLineDash([6, 5]);
+        previewCtx.fillRect(x, y, rw, rh);
+        previewCtx.strokeRect(x, y, rw, rh);
+        previewCtx.restore();
+      }
+    }
+
+    // 2. 強候補（赤枠 + ラベル、隠すモード採用済みはグレー破線）
+    for (let i = 0; i < piiCandidates.length; i++) {
+      const cand = piiCandidates[i];
+      if (cand.kind !== 'strong') continue;
+      const covered = !isReveal && Pii.isCandidateCoveredByRects(cand, hideRects);
+      const inRevealWarning = isReveal && revealHitIds.has(cand.id);
+      const x = cand.rect.x * w;
+      const y = cand.rect.y * h;
+      const rw = cand.rect.width * w;
+      const rh = cand.rect.height * h;
+
+      previewCtx.save();
+      if (covered) {
+        previewCtx.strokeStyle = '#94a3b8';
+        previewCtx.fillStyle = 'rgba(148, 163, 184, 0.08)';
+        previewCtx.lineWidth = baseLineWidth;
+        previewCtx.setLineDash([8, 6]);
+      } else {
+        previewCtx.strokeStyle = inRevealWarning ? '#f97316' : '#ef4444';
+        previewCtx.fillStyle = inRevealWarning ? 'rgba(249, 115, 22, 0.18)' : 'rgba(239, 68, 68, 0.14)';
+        previewCtx.lineWidth = inRevealWarning ? Math.round(baseLineWidth * 1.5) : baseLineWidth;
+        previewCtx.setLineDash([]);
+      }
+      previewCtx.fillRect(x, y, rw, rh);
+      previewCtx.strokeRect(x, y, rw, rh);
+
+      const labelText = covered ? `${cand.label}（済）` : cand.label;
+      previewCtx.setLineDash([]);
+      previewCtx.font = `bold ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      const textMetrics = previewCtx.measureText(labelText);
+      const padX = Math.max(5, Math.round(fontSize * 0.35));
+      const tagH = Math.round(fontSize * 1.35);
+      const tagW = Math.ceil(textMetrics.width + padX * 2);
+      const tagX = Math.max(0, Math.min(w - tagW, x));
+      const tagY = (y - tagH >= 0) ? (y - tagH) : Math.min(h - tagH, y);
+
+      previewCtx.fillStyle = covered ? '#475569' : (inRevealWarning ? '#ea580c' : '#dc2626');
+      previewCtx.fillRect(tagX, tagY, tagW, tagH);
+      previewCtx.fillStyle = '#ffffff';
+      previewCtx.textBaseline = 'middle';
+      previewCtx.fillText(labelText, tagX + padX, tagY + tagH / 2);
+      previewCtx.restore();
+    }
+  }
+
   function renderPreview() {
     if (!draftBaseImage) {
       if (canvasStage) canvasStage.hidden = true;
@@ -454,6 +645,8 @@
 
     if (canvasStage) canvasStage.hidden = false;
     if (emptyGuide) emptyGuide.hidden = true;
+    // サブバー表示状態による高さ変化を反映してからステージサイズを算出
+    updatePiiBar();
     layoutStage();
 
     if (isRevealEmpty()) {
@@ -476,6 +669,9 @@
       previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
       previewCtx.drawImage(composedCacheCanvas, 0, 0);
     }
+
+    // 個人情報チェック補助の候補枠を重ね描き（プレビュー専用）
+    renderPiiOverlay();
 
     // ドラッグ中の矩形ガイド枠を重ね描き（モード別に色分け）
     if (dragStartNorm && dragCurrentNorm) {
@@ -566,6 +762,32 @@
       if (rect) {
         getActiveHistory().push(rect);
         markDraftChanged();
+      } else if (
+        Pii &&
+        !isOcrRunning &&
+        piiHasResult &&
+        piiOverlayVisible &&
+        piiCandidates.length > 0 &&
+        Pii.isTapGesture(start, end, Blur.DEFAULT_MIN_RECT_NORM)
+      ) {
+        // X・Y 両軸とも極小移動かつ OCR 非実行中の場合のみタップと判定し、候補ヒットテストを行う
+        const hit = Pii.hitTestCandidate(end.x, end.y, piiCandidates, {
+          includeWeak: showWeakCandidates
+        });
+        if (hit) {
+          if (blurMode === Blur.BLUR_MODES.HIDE) {
+            const hideHistory = blurHistories[Blur.BLUR_MODES.HIDE];
+            if (Pii.isCandidateCoveredByRects(hit, hideHistory.getRects())) {
+              showNotice('この候補領域はすでにマスク済みです。', 'info');
+            } else if (hideHistory.push(hit.rect)) {
+              markDraftChanged();
+              showNotice(`候補（${hit.label}）を「隠す」マスクに追加しました（↩️ で元に戻せます）。`, 'info');
+            }
+          } else {
+            // 確定仕様: 見せるモードでは候補タップ採用せず案内のみ
+            showNotice('「見せる」モードでは候補タップでマスク追加できません。見せる領域を調整するか「隠す」モードに切り替えてください。', 'info');
+          }
+        }
       }
     }
     renderPreview();
@@ -697,6 +919,8 @@
 
       // 下書きのみ更新する。公開中 (liveState / overlay) は一切変更しない
       cancelActiveDrag();
+      draftImageSeq += 1;
+      resetPiiState();
       draftBaseImage = decodedImg;
       blurHistories[Blur.BLUR_MODES.HIDE].clear();
       blurHistories[Blur.BLUR_MODES.REVEAL].clear();
@@ -718,6 +942,261 @@
 
   btnCapture.addEventListener('click', () => {
     captureSourceScreenshot();
+  });
+
+  /* ========================================================
+   * 個人情報チェック補助（Tesseract.js 7.0.0 CDN 遅延ロード・ブラウザ内 OCR）
+   * ======================================================== */
+  function loadTesseractGlobal() {
+    if (window.Tesseract && typeof window.Tesseract.createWorker === 'function') {
+      return Promise.resolve(window.Tesseract);
+    }
+    if (tesseractScriptPromise) {
+      return tesseractScriptPromise;
+    }
+    tesseractScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = Pii.TESSERACT_CDN_URL;
+      if (Pii.TESSERACT_CDN_INTEGRITY) {
+        script.integrity = Pii.TESSERACT_CDN_INTEGRITY;
+      }
+      script.crossOrigin = 'anonymous';
+      script.async = true;
+      script.onload = () => {
+        if (window.Tesseract && typeof window.Tesseract.createWorker === 'function') {
+          resolve(window.Tesseract);
+        } else {
+          tesseractScriptPromise = null;
+          script.remove();
+          reject(new Error('Tesseract.js の初期化に失敗しました'));
+        }
+      };
+      script.onerror = () => {
+        tesseractScriptPromise = null;
+        script.remove();
+        reject(new Error('Tesseract.js の読み込みに失敗しました'));
+      };
+      document.head.appendChild(script);
+    });
+    return tesseractScriptPromise;
+  }
+
+  async function disposeTesseractWorker(targetWorker) {
+    const worker = targetWorker || tesseractWorkerInstance;
+    if (worker && worker === tesseractWorkerInstance) {
+      tesseractWorkerInstance = null;
+      tesseractWorkerPromise = null;
+    } else if (!targetWorker) {
+      tesseractWorkerInstance = null;
+      tesseractWorkerPromise = null;
+    }
+    if (worker && typeof worker.terminate === 'function') {
+      try {
+        await worker.terminate();
+      } catch (_) {}
+    }
+  }
+
+  async function getTesseractWorker() {
+    if (tesseractWorkerInstance) {
+      return tesseractWorkerInstance;
+    }
+    if (tesseractWorkerPromise) {
+      return tesseractWorkerPromise;
+    }
+    tesseractWorkerPromise = (async () => {
+      const Tesseract = await loadTesseractGlobal();
+      const worker = await Tesseract.createWorker(Pii.TESSERACT_LANG);
+      tesseractWorkerInstance = worker;
+      return worker;
+    })().catch((err) => {
+      tesseractWorkerPromise = null;
+      tesseractWorkerInstance = null;
+      throw err;
+    });
+    return tesseractWorkerPromise;
+  }
+
+  function createInvertedOcrCanvas(sourceCanvas) {
+    const w = sourceCanvas.width;
+    const h = sourceCanvas.height;
+    const invCanvas = document.createElement('canvas');
+    invCanvas.width = w;
+    invCanvas.height = h;
+    const invCtx = invCanvas.getContext('2d');
+    invCtx.drawImage(sourceCanvas, 0, 0, w, h);
+    const imgData = invCtx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 255 - data[i];
+      data[i + 1] = 255 - data[i + 1];
+      data[i + 2] = 255 - data[i + 2];
+      data[i + 3] = 255;
+    }
+    invCtx.putImageData(imgData, 0, 0);
+    return invCanvas;
+  }
+
+  function createUpscaledHeaderCanvas(invertedCanvas, scale) {
+    const w = invertedCanvas.width;
+    const h = invertedCanvas.height;
+    const headerH = Math.max(1, Math.min(h, Math.round(h * 0.20)));
+    const upW = Math.max(1, Math.round(w * scale));
+    const upH = Math.max(1, Math.round(headerH * scale));
+    const headerCanvas = document.createElement('canvas');
+    headerCanvas.width = upW;
+    headerCanvas.height = upH;
+    const headerCtx = headerCanvas.getContext('2d');
+    headerCtx.imageSmoothingEnabled = true;
+    headerCtx.drawImage(invertedCanvas, 0, 0, w, headerH, 0, 0, upW, upH);
+    return headerCanvas;
+  }
+
+  async function runPiiCheck() {
+    if (!Pii || !draftBaseImage || isOcrRunning || isFetchingScreenshot || isShareBusy) return;
+
+    const myOcrSeq = ++ocrSeq;
+    const myDraftImageSeq = draftImageSeq;
+    isOcrRunning = true;
+    ocrProgressText = '1/3: 通常画像';
+    piiHasResult = false;
+    piiErrorMessage = '';
+    piiOverlayVisible = true;
+    renderPreview();
+
+    let activeWorker = null;
+    let recognizeFailed = false;
+    const tempCanvases = [];
+
+    function isStale() {
+      return myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage;
+    }
+
+    async function runRecognizePass(canvas, coordW, coordH, progressLabel) {
+      if (isStale()) return null;
+      ocrProgressText = progressLabel;
+      updatePiiBar();
+
+      const recognizePromise = ocrWorkerChain
+        .catch(() => {})
+        .then(() => {
+          if (isStale()) return null;
+          return activeWorker.recognize(canvas, {}, { blocks: true }).catch((err) => {
+            recognizeFailed = true;
+            throw err;
+          });
+        });
+      // OCR 結果オブジェクト（生テキスト含む）をチェーン上に保持し続けないよう戻り値を破棄する
+      ocrWorkerChain = recognizePromise.then(() => undefined, () => undefined);
+      const result = await recognizePromise;
+      if (!result || isStale()) return null;
+      return Pii.detectPiiCandidates(result.data, coordW, coordH);
+    }
+
+    try {
+      // 未加工キャプチャのスナップショットをブラウザ内メモリだけで作成し OCR へ渡す
+      const imgW = draftBaseImage.naturalWidth || draftBaseImage.width || 1920;
+      const imgH = draftBaseImage.naturalHeight || draftBaseImage.height || 1080;
+      const ocrCanvas = document.createElement('canvas');
+      ocrCanvas.width = imgW;
+      ocrCanvas.height = imgH;
+      const ocrCtx = ocrCanvas.getContext('2d');
+      ocrCtx.drawImage(draftBaseImage, 0, 0, imgW, imgH);
+      tempCanvases.push(ocrCanvas);
+
+      activeWorker = await getTesseractWorker();
+      if (isStale()) return;
+
+      const passResults = [];
+
+      // Pass 1: 通常画像（明背景の黒文字等）
+      const normalRes = await runRecognizePass(ocrCanvas, imgW, imgH, '1/3: 通常画像');
+      if (!normalRes || isStale()) return;
+      passResults.push(normalRes);
+
+      // Pass 2: 反転画像（暗背景の白文字・ダーク UI 等）
+      const invertedCanvas = createInvertedOcrCanvas(ocrCanvas);
+      tempCanvases.push(invertedCanvas);
+      const invertedRes = await runRecognizePass(invertedCanvas, imgW, imgH, '2/3: 反転画像');
+      if (!invertedRes || isStale()) return;
+      passResults.push(invertedRes);
+
+      // Pass 3: 上部ヘッダー帯（上位 20%）の反転 2 倍拡大（EC サイト等の小文字白抜きヘッダー対策）
+      const headerScale = 2;
+      const headerCanvas = createUpscaledHeaderCanvas(invertedCanvas, headerScale);
+      tempCanvases.push(headerCanvas);
+      const headerRes = await runRecognizePass(
+        headerCanvas,
+        imgW * headerScale,
+        imgH * headerScale,
+        '3/3: ヘッダー拡大'
+      );
+      if (!headerRes || isStale()) return;
+      passResults.push(headerRes);
+
+      const merged = Pii.mergePiiCandidateResults(passResults);
+      piiCandidates = merged.candidates;
+      piiStrongCount = merged.strongCount;
+      piiWeakCount = merged.weakCount;
+      piiHasResult = true;
+      piiErrorMessage = '';
+      piiOverlayVisible = true;
+    } catch (_) {
+      if (recognizeFailed && activeWorker) {
+        await disposeTesseractWorker(activeWorker);
+      }
+      if (myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq) return;
+      piiHasResult = false;
+      piiCandidates = [];
+      piiStrongCount = 0;
+      piiWeakCount = 0;
+      piiErrorMessage = 'チェックを実行できませんでした（通信環境を確認してください・必ず目視確認を行ってください）';
+      piiOverlayVisible = true;
+    } finally {
+      for (let i = 0; i < tempCanvases.length; i++) {
+        tempCanvases[i].width = 0;
+        tempCanvases[i].height = 0;
+      }
+      if (myOcrSeq === ocrSeq) {
+        isOcrRunning = false;
+        ocrProgressText = '';
+        if (!piiHasResult && !piiErrorMessage) {
+          piiOverlayVisible = false;
+        }
+        renderPreview();
+      }
+    }
+  }
+
+  if (btnPiiCheck) {
+    btnPiiCheck.addEventListener('click', () => {
+      runPiiCheck();
+    });
+  }
+
+  if (btnPiiWeak) {
+    btnPiiWeak.addEventListener('click', () => {
+      if (isOcrRunning || !piiHasResult) return;
+      showWeakCandidates = !showWeakCandidates;
+      renderPreview();
+    });
+  }
+
+  if (btnPiiClear) {
+    btnPiiClear.addEventListener('click', () => {
+      if (isOcrRunning) return;
+      piiOverlayVisible = false;
+      renderPreview();
+    });
+  }
+
+  window.addEventListener('beforeunload', () => {
+    if (tesseractWorkerInstance && typeof tesseractWorkerInstance.terminate === 'function') {
+      try {
+        tesseractWorkerInstance.terminate();
+      } catch (_) {}
+      tesseractWorkerInstance = null;
+    }
   });
 
   /* ========================================================

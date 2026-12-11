@@ -126,6 +126,51 @@ class TestSbomAudit(unittest.TestCase):
             errors = sbom_audit.check_drift(root, sbom_path, docs)
             self.assertTrue(any("actions/checkout" in e and new_sha in e for e in errors))
 
+    def test_detects_js_dynamic_jsdelivr_cdn_and_sri(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / "widget" / "js").mkdir(parents=True)
+            (root / "widget" / "test").mkdir(parents=True)
+
+            # JS 内の動的ロード用 jsDelivr 参照（隣接 SRI 付き）
+            (root / "widget" / "js" / "loader.js").write_text(
+                "const CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';\n"
+                "const CDN_INTEGRITY = 'sha384-testIntegrityHash123==';\n",
+                encoding="utf-8",
+            )
+            # テストファイル内のダミー参照は components に含めないこと
+            (root / "widget" / "test" / "loader.test.js").write_text(
+                "const DUMMY = 'https://cdn.jsdelivr.net/npm/dummy-test@9.9.9/dist/dummy.js';\n",
+                encoding="utf-8",
+            )
+            docs = root / "docs" / "DEPENDENCIES.md"
+            docs.write_text("cdn.jsdelivr.net\n", encoding="utf-8")
+
+            scan = sbom_audit.scan_repository(root)
+            libs = scan["npm_cdn_libs"]
+            self.assertEqual(len(libs), 1)
+            self.assertEqual(libs[0]["name"], "tesseract.js")
+            self.assertEqual(libs[0]["version"], "7.0.0")
+            self.assertEqual(libs[0]["integrity"], "sha384-testIntegrityHash123==")
+            self.assertEqual(libs[0]["files"], ["widget/js/loader.js"])
+
+            sbom = sbom_audit.build_cyclonedx_sbom(scan)
+            comp = next((c for c in sbom["components"] if c["bom-ref"] == "pkg:npm/tesseract.js@7.0.0"), None)
+            self.assertIsNotNone(comp)
+            self.assertEqual(comp["purl"], "pkg:npm/tesseract.js@7.0.0")
+
+            # docs/DEPENDENCIES.md に未記載の場合はドリフト検知されること
+            sbom_path = root / "sbom.cdx.json"
+            sbom_path.write_text(json.dumps(sbom, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            errors = sbom_audit.check_drift(root, sbom_path, docs)
+            self.assertTrue(any("tesseract.js@7.0.0" in e for e in errors))
+
+            # 台帳に追記すれば整合すること
+            docs.write_text("cdn.jsdelivr.net\ntesseract.js 7.0.0\n", encoding="utf-8")
+            self.assertEqual(sbom_audit.check_drift(root, sbom_path, docs), [])
+
     def test_cli_main_generate_and_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             sbom_out = Path(tmp) / "sbom.cdx.json"
