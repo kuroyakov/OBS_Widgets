@@ -112,6 +112,7 @@
   // 非同期操作の排他・世代管理
   let isFetchingScreenshot = false;
   let captureSeq = 0;
+  let draftImageSeq = 0;
   let isShareBusy = false;
 
   // 個人情報チェック補助（編集ブラウザ内 OCR・非永続・プレビュー重ね描き専用）
@@ -477,7 +478,8 @@
   function updatePiiBar() {
     if (!piiBar) return;
     const hasDraft = Boolean(draftBaseImage);
-    const shouldShow = hasDraft && piiOverlayVisible;
+    const hasDisplayableState = isOcrRunning || Boolean(piiErrorMessage) || piiHasResult;
+    const shouldShow = hasDraft && piiOverlayVisible && hasDisplayableState;
     piiBar.hidden = !shouldShow;
     if (!shouldShow) {
       piiBar.classList.remove('has-strong', 'has-error');
@@ -489,7 +491,7 @@
       ? Pii.findStrongCandidatesInRevealRects(piiCandidates, blurHistories[Blur.BLUR_MODES.REVEAL].getRects())
       : [];
 
-    piiBar.classList.toggle('has-strong', !isOcrRunning && !piiErrorMessage && piiStrongCount > 0);
+    piiBar.classList.toggle('has-strong', !isOcrRunning && !piiErrorMessage && piiHasResult && piiStrongCount > 0);
     piiBar.classList.toggle('has-error', !isOcrRunning && Boolean(piiErrorMessage));
 
     if (piiSummary) {
@@ -497,13 +499,15 @@
         piiSummary.textContent = '🔍 編集ブラウザ内で確認中...（初回は認識データの読み込みに数秒かかります）';
       } else if (piiErrorMessage) {
         piiSummary.textContent = `⚠️ ${piiErrorMessage}`;
-      } else if (piiStrongCount > 0) {
+      } else if (piiHasResult && piiStrongCount > 0) {
         const tapHint = isReveal
           ? '見せる領域を確認してください'
           : '枠タップで隠す追加可';
         piiSummary.textContent = `⚠️ 個人情報候補を ${piiStrongCount} 件検出（${tapHint}・検出漏れあり・必ず目視確認してください）`;
-      } else {
+      } else if (piiHasResult) {
         piiSummary.textContent = '🔍 強パターン未検出（検出漏れあり・必ず目視確認してください）';
+      } else {
+        piiSummary.textContent = '';
       }
     }
 
@@ -755,8 +759,15 @@
       if (rect) {
         getActiveHistory().push(rect);
         markDraftChanged();
-      } else if (Pii && piiOverlayVisible && piiCandidates.length > 0) {
-        // 極小ドラッグをタップと判定し、表示中の候補矩形に対してヒットテストを行う
+      } else if (
+        Pii &&
+        !isOcrRunning &&
+        piiHasResult &&
+        piiOverlayVisible &&
+        piiCandidates.length > 0 &&
+        Pii.isTapGesture(start, end, Blur.DEFAULT_MIN_RECT_NORM)
+      ) {
+        // X・Y 両軸とも極小移動かつ OCR 非実行中の場合のみタップと判定し、候補ヒットテストを行う
         const hit = Pii.hitTestCandidate(end.x, end.y, piiCandidates, {
           includeWeak: showWeakCandidates
         });
@@ -905,6 +916,7 @@
 
       // 下書きのみ更新する。公開中 (liveState / overlay) は一切変更しない
       cancelActiveDrag();
+      draftImageSeq += 1;
       resetPiiState();
       draftBaseImage = decodedImg;
       blurHistories[Blur.BLUR_MODES.HIDE].clear();
@@ -942,6 +954,9 @@
     tesseractScriptPromise = new Promise((resolve, reject) => {
       const script = document.createElement('script');
       script.src = Pii.TESSERACT_CDN_URL;
+      if (Pii.TESSERACT_CDN_INTEGRITY) {
+        script.integrity = Pii.TESSERACT_CDN_INTEGRITY;
+      }
       script.crossOrigin = 'anonymous';
       script.async = true;
       script.onload = () => {
@@ -949,6 +964,7 @@
           resolve(window.Tesseract);
         } else {
           tesseractScriptPromise = null;
+          script.remove();
           reject(new Error('Tesseract.js の初期化に失敗しました'));
         }
       };
@@ -960,6 +976,22 @@
       document.head.appendChild(script);
     });
     return tesseractScriptPromise;
+  }
+
+  async function disposeTesseractWorker(targetWorker) {
+    const worker = targetWorker || tesseractWorkerInstance;
+    if (worker && worker === tesseractWorkerInstance) {
+      tesseractWorkerInstance = null;
+      tesseractWorkerPromise = null;
+    } else if (!targetWorker) {
+      tesseractWorkerInstance = null;
+      tesseractWorkerPromise = null;
+    }
+    if (worker && typeof worker.terminate === 'function') {
+      try {
+        await worker.terminate();
+      } catch (_) {}
+    }
   }
 
   async function getTesseractWorker() {
@@ -986,12 +1018,15 @@
     if (!Pii || !draftBaseImage || isOcrRunning || isFetchingScreenshot || isShareBusy) return;
 
     const myOcrSeq = ++ocrSeq;
-    const myCaptureSeq = captureSeq;
+    const myDraftImageSeq = draftImageSeq;
     isOcrRunning = true;
+    piiHasResult = false;
     piiErrorMessage = '';
     piiOverlayVisible = true;
     renderPreview();
 
+    let activeWorker = null;
+    let recognizeFailed = false;
     try {
       // 未加工キャプチャのスナップショットをブラウザ内メモリだけで作成し OCR へ渡す
       const imgW = draftBaseImage.naturalWidth || draftBaseImage.width || 1920;
@@ -1002,16 +1037,22 @@
       const ocrCtx = ocrCanvas.getContext('2d');
       ocrCtx.drawImage(draftBaseImage, 0, 0, imgW, imgH);
 
-      const worker = await getTesseractWorker();
-      if (myOcrSeq !== ocrSeq || myCaptureSeq !== captureSeq || !draftBaseImage) return;
+      activeWorker = await getTesseractWorker();
+      if (myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage) return;
 
-      const result = await (ocrWorkerChain = ocrWorkerChain
+      const recognizePromise = ocrWorkerChain
         .catch(() => {})
         .then(() => {
-          if (myOcrSeq !== ocrSeq || myCaptureSeq !== captureSeq || !draftBaseImage) return null;
-          return worker.recognize(ocrCanvas, {}, { blocks: true });
-        }));
-      if (!result || myOcrSeq !== ocrSeq || myCaptureSeq !== captureSeq || !draftBaseImage) return;
+          if (myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage) return null;
+          return activeWorker.recognize(ocrCanvas, {}, { blocks: true }).catch((err) => {
+            recognizeFailed = true;
+            throw err;
+          });
+        });
+      // OCR 結果オブジェクト（生テキスト含む）をチェーン上に保持し続けないよう戻り値を破棄する
+      ocrWorkerChain = recognizePromise.then(() => undefined, () => undefined);
+      const result = await recognizePromise;
+      if (!result || myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage) return;
 
       const detected = Pii.detectPiiCandidates(result.data, imgW, imgH);
       piiCandidates = detected.candidates;
@@ -1021,7 +1062,10 @@
       piiErrorMessage = '';
       piiOverlayVisible = true;
     } catch (_) {
-      if (myOcrSeq !== ocrSeq || myCaptureSeq !== captureSeq) return;
+      if (recognizeFailed && activeWorker) {
+        await disposeTesseractWorker(activeWorker);
+      }
+      if (myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq) return;
       piiHasResult = false;
       piiCandidates = [];
       piiStrongCount = 0;
@@ -1031,6 +1075,9 @@
     } finally {
       if (myOcrSeq === ocrSeq) {
         isOcrRunning = false;
+        if (!piiHasResult && !piiErrorMessage) {
+          piiOverlayVisible = false;
+        }
         renderPreview();
       }
     }

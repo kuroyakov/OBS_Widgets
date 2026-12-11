@@ -20,12 +20,14 @@
   'use strict';
 
   const TESSERACT_VERSION = '7.0.0';
-  const TESSERACT_CDN_URL = `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.min.js`;
+  const TESSERACT_CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';
+  const TESSERACT_CDN_INTEGRITY = '';
   const TESSERACT_LANG = 'jpn+eng';
 
   const POSTAL_MAX_NEIGHBOR_LINES = 2;
   const CANDIDATE_PADDING_NORM = 0.004;
   const COVERAGE_RATIO_THRESHOLD = 0.85;
+  const DEFAULT_MAX_TAP_DELTA_NORM = 0.005;
 
   const PATTERN_LABELS = Object.freeze({
     postal: '郵便番号',
@@ -579,6 +581,26 @@
   }
 
   /**
+   * 始点と終点が X・Y 両軸とも極小移動である場合のみタップと判定する。
+   * 細長いドラッグ（片軸だけ極小）を誤ってタップ扱いしないための境界判定。
+   */
+  function isTapGesture(start, end, maxDeltaNorm) {
+    if (!start || !end) return false;
+    if (
+      typeof start.x !== 'number' || !Number.isFinite(start.x) ||
+      typeof start.y !== 'number' || !Number.isFinite(start.y) ||
+      typeof end.x !== 'number' || !Number.isFinite(end.x) ||
+      typeof end.y !== 'number' || !Number.isFinite(end.y)
+    ) {
+      return false;
+    }
+    const threshold = typeof maxDeltaNorm === 'number' && Number.isFinite(maxDeltaNorm) && maxDeltaNorm >= 0
+      ? maxDeltaNorm
+      : DEFAULT_MAX_TAP_DELTA_NORM;
+    return Math.abs(end.x - start.x) < threshold && Math.abs(end.y - start.y) < threshold;
+  }
+
+  /**
    * タップ座標 (正規化 0..1) に該当する候補を返す。
    * 強候補を優先し、同優先度内では面積の小さい候補を優先する。
    */
@@ -636,8 +658,10 @@
   return {
     TESSERACT_VERSION,
     TESSERACT_CDN_URL,
+    TESSERACT_CDN_INTEGRITY,
     TESSERACT_LANG,
     POSTAL_MAX_NEIGHBOR_LINES,
+    DEFAULT_MAX_TAP_DELTA_NORM,
     PATTERN_LABELS,
     normalizeOcrText,
     detectStrongPatterns,
@@ -646,6 +670,7 @@
     detectPiiCandidates,
     rectsIntersect,
     isCandidateCoveredByRects,
+    isTapGesture,
     hitTestCandidate,
     findStrongCandidatesInRevealRects
   };

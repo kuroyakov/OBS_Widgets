@@ -47,6 +47,28 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/tesseract.js@7.0.0",
+      "name": "tesseract.js",
+      "version": "7.0.0",
+      "purl": "pkg:npm/tesseract.js@7.0.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "obs_widgets:source",
+          "value": "https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js"
+        },
+        {
+          "name": "obs_widgets:integrity",
+          "value": ""
+        },
+        {
+          "name": "obs_widgets:used_in",
+          "value": "ChatCanvas/js/pii.js"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "external-local:onesdk.js",
       "name": "OneSDK (OneComme)",
       "scope": "required",

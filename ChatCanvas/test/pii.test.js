@@ -206,3 +206,25 @@ test('findStrongCandidatesInRevealRects returns only strong candidates intersect
     []
   );
 });
+
+test('isTapGesture requires tiny movement on BOTH axes and rejects thin drags', () => {
+  assert.equal(pii.isTapGesture({ x: 0.5, y: 0.5 }, { x: 0.502, y: 0.502 }), true);
+  assert.equal(pii.isTapGesture({ x: 0.5, y: 0.5 }, { x: 0.5, y: 0.5 }), true);
+
+  // 片軸だけ極小の細長いドラッグはタップとみなさないこと
+  assert.equal(pii.isTapGesture({ x: 0.1, y: 0.5 }, { x: 0.4, y: 0.501 }), false);
+  assert.equal(pii.isTapGesture({ x: 0.5, y: 0.1 }, { x: 0.501, y: 0.4 }), false);
+  // 閾値ちょうどはドラッグ扱い
+  assert.equal(pii.isTapGesture({ x: 0.5, y: 0.5 }, { x: 0.505, y: 0.5 }), false);
+  // 不正入力
+  assert.equal(pii.isTapGesture(null, { x: 0.5, y: 0.5 }), false);
+  assert.equal(pii.isTapGesture({ x: NaN, y: 0.5 }, { x: 0.5, y: 0.5 }), false);
+});
+
+test('TESSERACT_CDN_URL is a literal pinned jsDelivr URL for SBOM extraction', () => {
+  assert.equal(
+    pii.TESSERACT_CDN_URL,
+    'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js'
+  );
+  assert.equal(typeof pii.TESSERACT_CDN_INTEGRITY, 'string');
+});
