@@ -552,6 +552,8 @@ function createFullRecordingCanvasFactory(calls, options) {
                 op: 'drawImage',
                 source,
                 smoothing: this.imageSmoothingEnabled,
+                globalAlpha: this.globalAlpha,
+                globalCompositeOperation: this.globalCompositeOperation,
                 argsCount: rest.length + 1,
                 args: rest
               });
@@ -953,4 +955,34 @@ test('composeFinalCanvas never uses ctx.filter across all 3 styles × 2 modes, u
     ),
     /putImageData failed/
   );
+});
+
+test('composeFinalCanvas resets dirty globalAlpha and globalCompositeOperation on reused targetCanvas across all 3 styles and 2 modes', () => {
+  const baseImage = { naturalWidth: 100, naturalHeight: 100 };
+  const rects = [{ x: 0.2, y: 0.2, width: 0.4, height: 0.4 }];
+
+  for (const style of [blur.BLUR_STYLES.MOSAIC, blur.BLUR_STYLES.BLUR, blur.BLUR_STYLES.SOLID]) {
+    for (const mode of [blur.BLUR_MODES.HIDE, blur.BLUR_MODES.REVEAL]) {
+      const calls = [];
+      const createCanvas = createFullRecordingCanvasFactory(calls);
+      const targetCanvas = createCanvas(100, 100);
+      const targetCtx = targetCanvas.getContext('2d');
+      targetCtx.globalAlpha = 0.25;
+      targetCtx.globalCompositeOperation = 'multiply';
+
+      blur.composeFinalCanvas(
+        { baseImage, blurRects: rects, mode, style },
+        { createCanvas, targetCanvas, blockSize: 20 }
+      );
+
+      const paintOps = calls.filter(
+        c => c.target === '100x100' && (c.op === 'drawImage' || c.op === 'fillRect')
+      );
+      assert.ok(paintOps.length > 0, `${style}/${mode} must perform at least one paint operation on targetCanvas`);
+      for (const op of paintOps) {
+        assert.equal(op.globalAlpha, 1, `${style}/${mode} ${op.op} must run with globalAlpha=1`);
+        assert.equal(op.globalCompositeOperation, 'source-over', `${style}/${mode} ${op.op} must run with source-over`);
+      }
+    }
+  }
 });

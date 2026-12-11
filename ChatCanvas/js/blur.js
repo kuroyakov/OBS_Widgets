@@ -676,6 +676,8 @@
     if (outCanvas.height !== height) outCanvas.height = height;
 
     const ctx = outCanvas.getContext('2d');
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
     ctx.clearRect(0, 0, width, height);
 
     if (plan.mode === BLUR_MODES.HIDE) {

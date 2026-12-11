@@ -758,19 +758,25 @@
     }
 
     try {
-      // 最優先不変条件: キャッシュを経由せず必ず composeFinalCanvas() の出力のみを送信する
-      const composedCanvas = Blur.composeFinalCanvas({
-        baseImage: draftBaseImage,
-        blurRects: getActiveHistory().getRects(),
-        mode: blurMode,
-        style: blurStyle,
-        overlayItems
-      });
-      const blob = await canvasToBlob(
-        composedCanvas,
-        OBS_CONFIG.shareMimeType,
-        OBS_CONFIG.shareQuality
-      );
+      let blob;
+      try {
+        // 最優先不変条件: キャッシュを経由せず必ず composeFinalCanvas() の出力のみを送信する
+        const composedCanvas = Blur.composeFinalCanvas({
+          baseImage: draftBaseImage,
+          blurRects: getActiveHistory().getRects(),
+          mode: blurMode,
+          style: blurStyle,
+          overlayItems
+        });
+        blob = await canvasToBlob(
+          composedCanvas,
+          OBS_CONFIG.shareMimeType,
+          OBS_CONFIG.shareQuality
+        );
+      } catch (_) {
+        showNotice('画像のマスク合成またはエンコードに失敗しました。安全のため共有を中止しました。', 'error');
+        return;
+      }
 
       const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
       const res = await doFetch('/api/chatcanvas/share', {
