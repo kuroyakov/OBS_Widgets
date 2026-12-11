@@ -159,6 +159,24 @@ button:disabled {
   color: #ffffff;
 }
 
+#select-blur-style {
+  height: 36px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: #1e293b;
+  color: #f8fafc;
+  border: 1px solid #475569;
+  font-size: 12px;
+  font-weight: bold;
+  outline: none;
+  cursor: pointer;
+}
+
+#select-blur-style:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .btn-icon {
   padding: 0 9px;
   font-size: 15px;
@@ -411,7 +429,7 @@ button:disabled {
 
 @media (max-width: 1280px) {
   #toolbar {
-    padding: 6px 10px;
+    padding: 6px 8px;
     gap: 6px;
   }
 
@@ -422,6 +440,7 @@ button:disabled {
 
   .tool-group button {
     padding: 0 7px;
+    font-size: 12px;
   }
 
   .mode-segment .btn-mode {
@@ -430,7 +449,19 @@ button:disabled {
   }
 
   #select-source {
-    max-width: 135px;
+    max-width: 115px;
+  }
+
+  #select-blur-style {
+    height: 36px;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+
+  #btn-fav-source,
+  #btn-filter-source,
+  #btn-api-token {
+    padding: 0 6px;
   }
 
   .meta-badge {
@@ -476,6 +507,12 @@ button:disabled {
     max-width: 135px;
     padding: 0 6px;
     font-size: 12px;
+  }
+
+  #select-blur-style {
+    height: 34px;
+    padding: 0 5px;
+    font-size: 11px;
   }
 
   #btn-fav-source {

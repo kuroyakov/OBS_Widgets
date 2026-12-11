@@ -42,6 +42,7 @@
 
   const btnModeHide = document.getElementById('btn-mode-hide');
   const btnModeReveal = document.getElementById('btn-mode-reveal');
+  const selectBlurStyle = document.getElementById('select-blur-style');
   const btnUndo = document.getElementById('btn-undo');
   const btnRedo = document.getElementById('btn-redo');
   const btnClearBlur = document.getElementById('btn-clear-blur');
@@ -71,10 +72,11 @@
   let tokenModalAutoShown = false;
   let tokenApplyPending = false;
 
-  // 下書きレイヤー（土台画像 + モード別ボカシ矩形履歴 + 将来のオーバーレイ要素）
-  // 既定モードは安全側の 'reveal'（非永続化: 毎回 'reveal' で起動）
+  // 下書きレイヤー（土台画像 + モード別矩形履歴 + マスク方式 + 将来のオーバーレイ要素）
+  // 既定モードは安全側の 'reveal'、既定方式は 'mosaic'（いずれも非永続化）
   let draftBaseImage = null;
   let blurMode = Blur.BLUR_MODES.REVEAL;
+  let blurStyle = Blur.BLUR_STYLES.MOSAIC;
   const blurHistories = {
     [Blur.BLUR_MODES.HIDE]: Blur.createBlurHistory(),
     [Blur.BLUR_MODES.REVEAL]: Blur.createBlurHistory()
@@ -344,6 +346,12 @@
       btnModeReveal.classList.toggle('active-reveal', isReveal);
       btnModeReveal.setAttribute('aria-pressed', String(isReveal));
     }
+    if (selectBlurStyle) {
+      selectBlurStyle.disabled = isBusy;
+      if (selectBlurStyle.value !== blurStyle) {
+        selectBlurStyle.value = blurStyle;
+      }
+    }
     if (canvasStage) {
       canvasStage.classList.toggle('mode-hide', !isReveal);
       canvasStage.classList.toggle('mode-reveal', isReveal);
@@ -355,7 +363,7 @@
       btnRedo.disabled = !hasDraft || !activeHistory.canRedo() || isBusy;
     }
     if (btnClearBlur) {
-      const clearLabel = isReveal ? '下書きの表示領域をすべて解除' : '下書きのボカシをすべて解除';
+      const clearLabel = isReveal ? '下書きの表示領域をすべて解除' : '下書きのマスクをすべて解除';
       btnClearBlur.title = clearLabel;
       btnClearBlur.setAttribute('aria-label', clearLabel);
       btnClearBlur.disabled = !hasDraft || rectCount === 0 || isBusy;
@@ -385,11 +393,11 @@
       btnShare.classList.toggle('warn-unblurred', isUnblurredHide);
       btnShare.textContent = isUnblurredHide ? '⚠️ 無加工' : '📺 共有';
       if (isUnblurredHide) {
-        btnShare.title = 'ボカシが 0 個のため無加工のまま配信に共有されます';
+        btnShare.title = 'マスクが 0 個のため無加工のまま配信に共有されます';
       } else if (revealEmpty) {
         btnShare.title = '見せる領域を 1 個以上選択すると共有できます';
       } else {
-        btnShare.title = 'ボカシ焼き込み済みの画像を配信（overlay）に反映';
+        btnShare.title = 'マスク焼き込み済みの画像を配信（overlay）に反映';
       }
     }
     if (btnUnshare) {
@@ -428,6 +436,7 @@
         baseImage: draftBaseImage,
         blurRects: getActiveHistory().getRects(),
         mode: blurMode,
+        style: blurStyle,
         overlayItems
       },
       { targetCanvas: composedCacheCanvas }
@@ -587,6 +596,34 @@
     btnModeReveal.addEventListener('click', () => setBlurMode(Blur.BLUR_MODES.REVEAL));
   }
 
+  function setBlurStyle(nextStyle) {
+    if (isShareBusy || isFetchingScreenshot) {
+      if (selectBlurStyle) selectBlurStyle.value = blurStyle;
+      return;
+    }
+    if (
+      nextStyle !== Blur.BLUR_STYLES.MOSAIC &&
+      nextStyle !== Blur.BLUR_STYLES.BLUR &&
+      nextStyle !== Blur.BLUR_STYLES.SOLID
+    ) {
+      if (selectBlurStyle) selectBlurStyle.value = blurStyle;
+      return;
+    }
+    if (nextStyle === blurStyle) return;
+    cancelActiveDrag();
+    blurStyle = nextStyle;
+    if (draftBaseImage) {
+      markDraftChanged();
+    }
+    renderPreview();
+  }
+
+  if (selectBlurStyle) {
+    selectBlurStyle.addEventListener('change', () => {
+      setBlurStyle(selectBlurStyle.value);
+    });
+  }
+
   btnUndo.addEventListener('click', () => {
     if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
     if (getActiveHistory().undo()) {
@@ -726,6 +763,7 @@
         baseImage: draftBaseImage,
         blurRects: getActiveHistory().getRects(),
         mode: blurMode,
+        style: blurStyle,
         overlayItems
       });
       const blob = await canvasToBlob(
@@ -761,7 +799,7 @@
       if (draftRevision === sharedRevision) {
         draftDirty = false;
       }
-      showNotice('ボカシ焼き込み済みの画像を配信（overlay）へ共有しました。', 'success');
+      showNotice('マスク焼き込み済みの画像を配信（overlay）へ共有しました。', 'success');
     } catch (_) {
       showNotice('共有の送信に失敗しました。サーバー接続を確認してください。', 'error');
     } finally {
