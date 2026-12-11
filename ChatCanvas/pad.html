@@ -24,10 +24,14 @@
 
     <!-- 2. ボカシ編集（ドラッグで矩形指定） -->
     <div class="tool-group">
-      <button id="btn-undo" type="button" class="btn-icon" title="直前のボカシを元に戻す" aria-label="直前のボカシを元に戻す" disabled>↩️</button>
-      <button id="btn-redo" type="button" class="btn-icon" title="元に戻したボカシをやり直す" aria-label="元に戻したボカシをやり直す" disabled>↪️</button>
-      <button id="btn-clear-blur" type="button" class="btn-icon" title="下書きのボカシをすべて解除" aria-label="下書きのボカシをすべて解除" disabled>🧹</button>
-      <span id="blur-count" class="meta-badge" title="適用中のボカシ矩形数">ボカシ: 0</span>
+      <div id="mode-segment" class="mode-segment" role="group" aria-label="ボカシモード">
+        <button id="btn-mode-hide" type="button" class="btn-mode" data-mode="hide" aria-pressed="false" title="隠すモード: 選択した矩形内をボカシます">隠す</button>
+        <button id="btn-mode-reveal" type="button" class="btn-mode active-reveal" data-mode="reveal" aria-pressed="true" title="見せるモード: 選択した矩形内のみ表示し、それ以外を全面ボカシします">見せる</button>
+      </div>
+      <button id="btn-undo" type="button" class="btn-icon" title="直前の操作を元に戻す" aria-label="直前の操作を元に戻す" disabled>↩️</button>
+      <button id="btn-redo" type="button" class="btn-icon" title="元に戻した操作をやり直す" aria-label="元に戻した操作をやり直す" disabled>↪️</button>
+      <button id="btn-clear-blur" type="button" class="btn-icon" title="下書きの表示領域をすべて解除" aria-label="下書きの表示領域をすべて解除" disabled>🧹</button>
+      <span id="blur-count" class="meta-badge" title="見せる矩形数（1 個以上選択するまで共有できません）">見せる: 0</span>
     </div>
 
     <!-- 3. 共有・共有解除（配信への反映はここだけ） -->
@@ -49,7 +53,7 @@
       <p class="guide-title">確認付き画面共有（ChatCanvas）</p>
       <p class="guide-desc">
         1. 上のメニューから OBS ソースを選び「📸 キャプチャ」を押します（この時点では配信に出ません）。<br>
-        2. 隠したい部分をマウス・ペン・指でドラッグしてボカシを入れます。<br>
+        2. 既定の「見せる」モードでは、プレビューを見ながら見せたい部分をドラッグで選択します（1 個以上選択すると外側がボカシになり共有可能になります）。「隠す」モードに切り替えると、隠したい部分をドラッグでボカシできます。<br>
         3. 確認できたら「📺 共有」を押すと、ボカシ焼き込み済みの画像だけが overlay に表示されます。
       </p>
     </div>
