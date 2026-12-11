@@ -25,6 +25,7 @@ on:
           - pngtuber
           - commentviewer
           - voicecommand
+          - chatcanvas
       version:
         description: "version (X.Y.Z)"
         required: true
