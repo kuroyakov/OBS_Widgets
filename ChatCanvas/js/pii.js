@@ -25,6 +25,8 @@
   const TESSERACT_LANG = 'jpn+eng';
 
   const POSTAL_MAX_NEIGHBOR_LINES = 2;
+  const POSTAL_MAX_CLUSTER_WIDTH_NORM = 0.35;
+  const POSTAL_SAME_ROW_MAX_GAP_NORM = 0.025;
   const CANDIDATE_PADDING_NORM = 0.004;
   const COVERAGE_RATIO_THRESHOLD = 0.85;
   const DEFAULT_MAX_TAP_DELTA_NORM = 0.005;
@@ -311,43 +313,66 @@
 
   /**
    * 郵便番号検出行の矩形を、同一行および上下最大 maxNeighborLines 行（既定 2 行）の
-   * 近接テキスト行まで拡張し、氏名・住所クラスタを 1 タップで覆える矩形を生成する。
+   * 水平方向に重なる近接テキスト行まで拡張し、氏名・住所クラスタを 1 タップで覆える矩形を生成する。
+   * カラム越えを防ぐため、上下行はアンカーと水平重複する行のみに限定し、最大幅クランプを適用する。
    */
-  function expandPostalLineRect(targetIndex, lines, maxNeighborLines) {
+  function expandPostalLineRect(targetIndex, lines, maxNeighborLines, options) {
     const limit = typeof maxNeighborLines === 'number' && Number.isFinite(maxNeighborLines) && maxNeighborLines >= 0
       ? Math.floor(maxNeighborLines)
       : POSTAL_MAX_NEIGHBOR_LINES;
+    const opts = options || {};
     const target = lines[targetIndex];
     if (!target) return null;
+
+    const configuredMaxWidth = typeof opts.maxWidthNorm === 'number' && Number.isFinite(opts.maxWidthNorm) && opts.maxWidthNorm > 0
+      ? opts.maxWidthNorm
+      : POSTAL_MAX_CLUSTER_WIDTH_NORM;
+    const maxWidth = Math.max(target.rect.width, configuredMaxWidth);
 
     let clusterRect = { ...target.rect };
     const includedIndices = new Set([targetIndex]);
 
     const refH = Math.max(target.rect.height, 0.012);
-    const horizMargin = Math.max(refH * 6, target.rect.width * 0.5, 0.06);
+    const sameRowGapMax = Math.min(refH * 1.5, POSTAL_SAME_ROW_MAX_GAP_NORM);
     const maxVerticalGap = Math.max(refH * 2.2, 0.035);
     const targetCenterY = target.rect.y + target.rect.height / 2;
 
-    function isHorizontallyNear(candRect, baseRect) {
-      return (
-        candRect.x <= baseRect.x + baseRect.width + horizMargin &&
-        candRect.x + candRect.width >= baseRect.x - horizMargin
-      );
+    function overlapsHorizontally(a, b) {
+      return a.x < b.x + b.width && a.x + a.width > b.x;
     }
 
-    // 1. 同一行上に分割検出された隣接テキストを取り込む
+    function horizontalGap(a, b) {
+      if (overlapsHorizontally(a, b)) return 0;
+      if (a.x + a.width <= b.x) return b.x - (a.x + a.width);
+      return a.x - (b.x + b.width);
+    }
+
+    function canMergeIntoCluster(candRect) {
+      const next = unionRects(clusterRect, candRect);
+      return next.width <= maxWidth;
+    }
+
+    // 1. 同一行上に分割検出された直近の隣接テキストのみ取り込む（カラム間の余白は越えない）
     for (let i = 0; i < lines.length; i++) {
       if (i === targetIndex) continue;
       const r = lines[i].rect;
       const overlapY = Math.min(target.rect.y + target.rect.height, r.y + r.height) - Math.max(target.rect.y, r.y);
       const minH = Math.min(target.rect.height, r.height);
-      if (minH > 0 && overlapY >= minH * 0.5 && isHorizontallyNear(r, clusterRect)) {
+      if (
+        minH > 0 &&
+        overlapY >= minH * 0.5 &&
+        horizontalGap(r, target.rect) <= sameRowGapMax &&
+        canMergeIntoCluster(r)
+      ) {
         clusterRect = unionRects(clusterRect, r);
         includedIndices.add(i);
       }
     }
 
-    // 2. 上方向: 近い行から最大 limit 行まで
+    // 上下行の水平重複判定は同一行アンカーに対して固定し、連鎖拡大（別カラムへの飛び火）を防ぐ
+    const anchorRect = { ...clusterRect };
+
+    // 2. 上方向: アンカーと水平方向に重なる近い行から最大 limit 行まで
     const above = [];
     const below = [];
     for (let i = 0; i < lines.length; i++) {
@@ -366,30 +391,49 @@
     let addedAbove = 0;
     for (let i = 0; i < above.length && addedAbove < limit; i++) {
       const item = above[i];
-      if (!isHorizontallyNear(item.rect, clusterRect)) continue;
+      if (!overlapsHorizontally(item.rect, anchorRect)) continue;
       const gap = curTop - item.bottom;
       if (gap < -refH * 0.6) continue;
       if (gap > maxVerticalGap) break;
+      if (!canMergeIntoCluster(item.rect)) continue;
       clusterRect = unionRects(clusterRect, item.rect);
       curTop = Math.min(curTop, item.rect.y);
       includedIndices.add(item.idx);
       addedAbove += 1;
     }
 
-    // 3. 下方向: 近い行から最大 limit 行まで
+    // 3. 下方向: アンカーと水平方向に重なる近い行から最大 limit 行まで
     below.sort((a, b) => a.top - b.top);
     let curBottom = clusterRect.y + clusterRect.height;
     let addedBelow = 0;
     for (let i = 0; i < below.length && addedBelow < limit; i++) {
       const item = below[i];
-      if (!isHorizontallyNear(item.rect, clusterRect)) continue;
+      if (!overlapsHorizontally(item.rect, anchorRect)) continue;
       const gap = item.top - curBottom;
       if (gap < -refH * 0.6) continue;
       if (gap > maxVerticalGap) break;
+      if (!canMergeIntoCluster(item.rect)) continue;
       clusterRect = unionRects(clusterRect, item.rect);
       curBottom = Math.max(curBottom, item.rect.y + item.rect.height);
       includedIndices.add(item.idx);
       addedBelow += 1;
+    }
+
+    // 最終安全クランプ: 万一 maxWidth を超過している場合はターゲット基準で幅を制限
+    if (clusterRect.width > maxWidth) {
+      const targetCenterX = target.rect.x + target.rect.width / 2;
+      let clampedX = clamp01(targetCenterX - maxWidth / 2);
+      if (clampedX > target.rect.x) clampedX = target.rect.x;
+      if (clampedX + maxWidth < target.rect.x + target.rect.width) {
+        clampedX = clamp01(target.rect.x + target.rect.width - maxWidth);
+      }
+      const clampedX2 = clamp01(clampedX + maxWidth);
+      clusterRect = {
+        x: clampedX,
+        y: clusterRect.y,
+        width: Math.max(0, clampedX2 - clampedX),
+        height: clusterRect.height
+      };
     }
 
     return {
@@ -408,6 +452,9 @@
     const maxNeighborLines = typeof opts.postalMaxNeighborLines === 'number'
       ? opts.postalMaxNeighborLines
       : POSTAL_MAX_NEIGHBOR_LINES;
+    const postalMaxWidthNorm = typeof opts.postalMaxWidthNorm === 'number'
+      ? opts.postalMaxWidthNorm
+      : POSTAL_MAX_CLUSTER_WIDTH_NORM;
     const pad = typeof opts.paddingNorm === 'number' && opts.paddingNorm >= 0
       ? opts.paddingNorm
       : CANDIDATE_PADDING_NORM;
@@ -423,7 +470,9 @@
       let rect = lines[i].rect;
       let expanded = false;
       if (types.includes('postal')) {
-        const exp = expandPostalLineRect(i, lines, maxNeighborLines);
+        const exp = expandPostalLineRect(i, lines, maxNeighborLines, {
+          maxWidthNorm: postalMaxWidthNorm
+        });
         if (exp) {
           rect = exp.rect;
           expanded = exp.expanded;
@@ -521,6 +570,127 @@
       strongCount: strongMerged.length,
       weakCount,
       lineCount: lines.length
+    };
+  }
+
+  /**
+   * 複数パス（通常画像・反転画像・ヘッダー拡大など）の検出結果を統合し、
+   * 重複する強候補・弱候補をマージして単一の候補一覧を返す。
+   */
+  function mergePiiCandidateResults(resultList, options) {
+    const opts = options || {};
+    const postalMaxWidthNorm = typeof opts.postalMaxWidthNorm === 'number' && opts.postalMaxWidthNorm > 0
+      ? opts.postalMaxWidthNorm
+      : POSTAL_MAX_CLUSTER_WIDTH_NORM;
+    const list = Array.isArray(resultList) ? resultList : [];
+    const strongMerged = [];
+    const weakPool = [];
+    let totalLineCount = 0;
+
+    for (let r = 0; r < list.length; r++) {
+      const res = list[r];
+      if (!res || !Array.isArray(res.candidates)) continue;
+      totalLineCount += typeof res.lineCount === 'number' ? res.lineCount : 0;
+
+      for (let i = 0; i < res.candidates.length; i++) {
+        const cand = res.candidates[i];
+        if (!cand || !cand.rect) continue;
+
+        if (cand.kind === 'strong') {
+          let merged = false;
+          for (let j = 0; j < strongMerged.length; j++) {
+            const prev = strongMerged[j];
+            if (!rectsIntersect(cand.rect, prev.rect)) continue;
+            const inter = computeIntersectionArea(cand.rect, prev.rect);
+            const minArea = Math.min(
+              cand.rect.width * cand.rect.height,
+              prev.rect.width * prev.rect.height
+            );
+            if (minArea > 0 && inter / minArea >= 0.5) {
+              const combined = unionRects(prev.rect, cand.rect);
+              const maxAllowedWidth = Math.max(prev.rect.width, cand.rect.width, postalMaxWidthNorm);
+              if (combined.width <= maxAllowedWidth) {
+                prev.rect = combined;
+                prev.expanded = prev.expanded || Boolean(cand.expanded);
+                const types = Array.isArray(cand.types) ? cand.types : [];
+                for (let t = 0; t < types.length; t++) {
+                  if (!prev.types.includes(types[t])) {
+                    prev.types.push(types[t]);
+                  }
+                }
+                merged = true;
+                break;
+              }
+            }
+          }
+          if (!merged) {
+            strongMerged.push({
+              types: Array.isArray(cand.types) ? cand.types.slice() : [],
+              rect: { ...cand.rect },
+              expanded: Boolean(cand.expanded)
+            });
+          }
+        } else if (cand.kind === 'weak') {
+          weakPool.push({ ...cand.rect });
+        }
+      }
+    }
+
+    const candidates = [];
+    for (let i = 0; i < strongMerged.length; i++) {
+      const item = strongMerged[i];
+      candidates.push({
+        id: `strong-${i + 1}`,
+        kind: 'strong',
+        types: item.types,
+        label: formatPatternLabel(item.types),
+        rect: item.rect,
+        expanded: item.expanded
+      });
+    }
+
+    const weakKept = [];
+    for (let i = 0; i < weakPool.length; i++) {
+      const rect = weakPool[i];
+      const area = rect.width * rect.height;
+      if (area <= 0) continue;
+
+      let coveredByStrong = false;
+      for (let s = 0; s < strongMerged.length; s++) {
+        if (computeIntersectionArea(rect, strongMerged[s].rect) / area >= 0.7) {
+          coveredByStrong = true;
+          break;
+        }
+      }
+      if (coveredByStrong) continue;
+
+      let dupWeak = false;
+      for (let w = 0; w < weakKept.length; w++) {
+        const prev = weakKept[w];
+        const minArea = Math.min(area, prev.width * prev.height);
+        if (minArea > 0 && computeIntersectionArea(rect, prev) / minArea >= 0.5) {
+          dupWeak = true;
+          break;
+        }
+      }
+      if (dupWeak) continue;
+
+      weakKept.push(rect);
+      candidates.push({
+        id: `weak-${weakKept.length}`,
+        kind: 'weak',
+        types: ['text'],
+        label: '文字',
+        rect,
+        expanded: false
+      });
+    }
+
+    return {
+      candidates,
+      strongCount: strongMerged.length,
+      weakCount: weakKept.length,
+      lineCount: totalLineCount
     };
   }
 
@@ -661,6 +831,7 @@
     TESSERACT_CDN_INTEGRITY,
     TESSERACT_LANG,
     POSTAL_MAX_NEIGHBOR_LINES,
+    POSTAL_MAX_CLUSTER_WIDTH_NORM,
     DEFAULT_MAX_TAP_DELTA_NORM,
     PATTERN_LABELS,
     normalizeOcrText,
@@ -668,6 +839,7 @@
     extractOcrLines,
     expandPostalLineRect,
     detectPiiCandidates,
+    mergePiiCandidateResults,
     rectsIntersect,
     isCandidateCoveredByRects,
     isTapGesture,

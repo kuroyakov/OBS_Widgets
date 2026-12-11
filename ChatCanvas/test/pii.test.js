@@ -228,3 +228,100 @@ test('TESSERACT_CDN_URL is a literal pinned jsDelivr URL for SBOM extraction', (
   );
   assert.equal(typeof pii.TESSERACT_CDN_INTEGRITY, 'string');
 });
+
+test('postal code expansion does not bleed across column gutter into center product column', () => {
+  // EC 商品ページ 1920x1080:
+  // 中央カラム (x: 800..1360) と右側購入パネル (x: 1420..1740) の間は 60px のみ
+  const lines = [
+    // 中央カラム（別カラム・水平非重複）: 巻き込まないこと
+    makeLine('商品名: ワイヤレスヘッドホン 高音質モデル', 800, 170, 1360, 195),
+    makeLine('価格: 12,800円 送料無料', 800, 205, 1360, 230),
+    makeLine('在庫あり・明日中にお届け', 800, 240, 1360, 265),
+    // 右側購入パネル（同一カラム・水平重複）: 巻き込むこと
+    makeLine('お届け先 山田 太郎', 1420, 170, 1720, 195),
+    makeLine('〒150-0001', 1420, 205, 1580, 230),
+    makeLine('東京都渋谷区道玄坂1-2-3', 1420, 240, 1740, 265)
+  ];
+
+  const result = pii.detectPiiCandidates(makeV7Blocks(lines), 1920, 1080, { paddingNorm: 0 });
+  assert.equal(result.strongCount, 1);
+  const strong = result.candidates.find(c => c.kind === 'strong');
+  assert.ok(strong);
+  assert.equal(strong.expanded, true);
+  // 右側購入パネル (1420..1740) 内に厳密に収まり、中央カラム (x=800..1360) へ広がらないこと
+  assert.ok(Math.abs(strong.rect.x - 1420 / 1920) < 1e-6);
+  assert.ok(Math.abs((strong.rect.x + strong.rect.width) - 1740 / 1920) < 1e-6);
+  assert.ok(strong.rect.width <= pii.POSTAL_MAX_CLUSTER_WIDTH_NORM);
+  // 中央カラムの 3 行は弱候補のまま残ること
+  assert.equal(result.weakCount, 3);
+});
+
+test('postal code expansion enforces max cluster width even when an adjacent line spans across columns', () => {
+  // OCR が別カラムと結合して異常に横長な行 (x: 300..1700, 幅 73%) を隣接行として出力したケース
+  const lines = [
+    makeLine('商品画像キャプションと購入パネルが誤結合された横長行', 300, 170, 1700, 195),
+    makeLine('〒150-0001', 1420, 205, 1580, 230),
+    makeLine('東京都渋谷区1-2-3', 1420, 240, 1700, 265)
+  ];
+
+  const result = pii.detectPiiCandidates(makeV7Blocks(lines), 1920, 1080, { paddingNorm: 0 });
+  assert.equal(result.strongCount, 1);
+  const strong = result.candidates.find(c => c.kind === 'strong');
+  assert.ok(strong);
+  // 横長行は最大幅クランプで弾かれ、下1行目のみ取り込まれること
+  assert.ok(strong.rect.width <= pii.POSTAL_MAX_CLUSTER_WIDTH_NORM);
+  assert.ok(Math.abs(strong.rect.x - 1420 / 1920) < 1e-6);
+  assert.ok(Math.abs(strong.rect.y - 205 / 1080) < 1e-6);
+  assert.ok(Math.abs((strong.rect.y + strong.rect.height) - 265 / 1080) < 1e-6);
+});
+
+test('mergePiiCandidateResults combines normal, inverted, and upscaled header passes without duplicates', () => {
+  // Pass 1: 通常画像で右側購入パネルの郵便番号を検出
+  const pass1 = pii.detectPiiCandidates(
+    makeV7Blocks([
+      makeLine('お届け先 山田 太郎', 1420, 170, 1700, 195),
+      makeLine('〒150-0001', 1420, 205, 1580, 230),
+      makeLine('商品説明テキスト', 800, 300, 1200, 330)
+    ]),
+    1920,
+    1080,
+    { paddingNorm: 0 }
+  );
+
+  // Pass 2: 反転画像で左上暗背景ヘッダーの郵便番号を検出
+  const pass2 = pii.detectPiiCandidates(
+    makeV7Blocks([
+      makeLine('お届け先 佐藤', 120, 15, 280, 32),
+      makeLine('〒100-0001', 120, 35, 250, 52)
+    ]),
+    1920,
+    1080,
+    { paddingNorm: 0 }
+  );
+
+  // Pass 3: ヘッダー 2 倍拡大（座標系 3840x2160）でも同一ヘッダー郵便番号を再検出
+  const pass3 = pii.detectPiiCandidates(
+    makeV7Blocks([
+      makeLine('お届け先 佐藤', 240, 30, 560, 64),
+      makeLine('〒100-0001', 240, 70, 500, 104),
+      makeLine('検索バー', 800, 40, 1200, 80)
+    ]),
+    3840,
+    2160,
+    { paddingNorm: 0 }
+  );
+
+  const merged = pii.mergePiiCandidateResults([pass1, pass2, pass3]);
+  // 右側パネル + 左上ヘッダーの 2 件（Pass 2 と Pass 3 の重複は 1 件に統合）
+  assert.equal(merged.strongCount, 2);
+  const strongs = merged.candidates.filter(c => c.kind === 'strong');
+  assert.equal(strongs.length, 2);
+  // どちらも最大幅以内に収まり、OCR 生テキストを保持しないこと
+  strongs.forEach((s) => {
+    assert.ok(s.rect.width <= pii.POSTAL_MAX_CLUSTER_WIDTH_NORM);
+    assert.equal('text' in s, false);
+    assert.equal('normalizedText' in s, false);
+  });
+  // 弱候補は商品説明 + 検索バーの 2 件
+  assert.equal(merged.weakCount, 2);
+});

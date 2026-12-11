@@ -118,6 +118,7 @@
   // 個人情報チェック補助（編集ブラウザ内 OCR・非永続・プレビュー重ね描き専用）
   let ocrSeq = 0;
   let isOcrRunning = false;
+  let ocrProgressText = '';
   let piiHasResult = false;
   let piiErrorMessage = '';
   let piiCandidates = [];
@@ -496,7 +497,8 @@
 
     if (piiSummary) {
       if (isOcrRunning) {
-        piiSummary.textContent = '🔍 編集ブラウザ内で確認中...（初回は認識データの読み込みに数秒かかります）';
+        const progressLabel = ocrProgressText ? `（${ocrProgressText}）` : '';
+        piiSummary.textContent = `🔍 編集ブラウザ内で確認中${progressLabel}...（初回は認識データの読み込みに数秒かかります）`;
       } else if (piiErrorMessage) {
         piiSummary.textContent = `⚠️ ${piiErrorMessage}`;
       } else if (piiHasResult && piiStrongCount > 0) {
@@ -539,6 +541,7 @@
   function resetPiiState() {
     ocrSeq += 1;
     isOcrRunning = false;
+    ocrProgressText = '';
     piiHasResult = false;
     piiErrorMessage = '';
     piiCandidates = [];
@@ -1014,12 +1017,48 @@
     return tesseractWorkerPromise;
   }
 
+  function createInvertedOcrCanvas(sourceCanvas) {
+    const w = sourceCanvas.width;
+    const h = sourceCanvas.height;
+    const invCanvas = document.createElement('canvas');
+    invCanvas.width = w;
+    invCanvas.height = h;
+    const invCtx = invCanvas.getContext('2d');
+    invCtx.drawImage(sourceCanvas, 0, 0, w, h);
+    const imgData = invCtx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 255 - data[i];
+      data[i + 1] = 255 - data[i + 1];
+      data[i + 2] = 255 - data[i + 2];
+      data[i + 3] = 255;
+    }
+    invCtx.putImageData(imgData, 0, 0);
+    return invCanvas;
+  }
+
+  function createUpscaledHeaderCanvas(invertedCanvas, scale) {
+    const w = invertedCanvas.width;
+    const h = invertedCanvas.height;
+    const headerH = Math.max(1, Math.min(h, Math.round(h * 0.15)));
+    const upW = Math.max(1, Math.round(w * scale));
+    const upH = Math.max(1, Math.round(headerH * scale));
+    const headerCanvas = document.createElement('canvas');
+    headerCanvas.width = upW;
+    headerCanvas.height = upH;
+    const headerCtx = headerCanvas.getContext('2d');
+    headerCtx.imageSmoothingEnabled = true;
+    headerCtx.drawImage(invertedCanvas, 0, 0, w, headerH, 0, 0, upW, upH);
+    return headerCanvas;
+  }
+
   async function runPiiCheck() {
     if (!Pii || !draftBaseImage || isOcrRunning || isFetchingScreenshot || isShareBusy) return;
 
     const myOcrSeq = ++ocrSeq;
     const myDraftImageSeq = draftImageSeq;
     isOcrRunning = true;
+    ocrProgressText = '1/3: 通常画像';
     piiHasResult = false;
     piiErrorMessage = '';
     piiOverlayVisible = true;
@@ -1027,6 +1066,33 @@
 
     let activeWorker = null;
     let recognizeFailed = false;
+    const tempCanvases = [];
+
+    function isStale() {
+      return myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage;
+    }
+
+    async function runRecognizePass(canvas, coordW, coordH, progressLabel) {
+      if (isStale()) return null;
+      ocrProgressText = progressLabel;
+      updatePiiBar();
+
+      const recognizePromise = ocrWorkerChain
+        .catch(() => {})
+        .then(() => {
+          if (isStale()) return null;
+          return activeWorker.recognize(canvas, {}, { blocks: true }).catch((err) => {
+            recognizeFailed = true;
+            throw err;
+          });
+        });
+      // OCR 結果オブジェクト（生テキスト含む）をチェーン上に保持し続けないよう戻り値を破棄する
+      ocrWorkerChain = recognizePromise.then(() => undefined, () => undefined);
+      const result = await recognizePromise;
+      if (!result || isStale()) return null;
+      return Pii.detectPiiCandidates(result.data, coordW, coordH);
+    }
+
     try {
       // 未加工キャプチャのスナップショットをブラウザ内メモリだけで作成し OCR へ渡す
       const imgW = draftBaseImage.naturalWidth || draftBaseImage.width || 1920;
@@ -1036,28 +1102,42 @@
       ocrCanvas.height = imgH;
       const ocrCtx = ocrCanvas.getContext('2d');
       ocrCtx.drawImage(draftBaseImage, 0, 0, imgW, imgH);
+      tempCanvases.push(ocrCanvas);
 
       activeWorker = await getTesseractWorker();
-      if (myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage) return;
+      if (isStale()) return;
 
-      const recognizePromise = ocrWorkerChain
-        .catch(() => {})
-        .then(() => {
-          if (myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage) return null;
-          return activeWorker.recognize(ocrCanvas, {}, { blocks: true }).catch((err) => {
-            recognizeFailed = true;
-            throw err;
-          });
-        });
-      // OCR 結果オブジェクト（生テキスト含む）をチェーン上に保持し続けないよう戻り値を破棄する
-      ocrWorkerChain = recognizePromise.then(() => undefined, () => undefined);
-      const result = await recognizePromise;
-      if (!result || myOcrSeq !== ocrSeq || myDraftImageSeq !== draftImageSeq || !draftBaseImage) return;
+      const passResults = [];
 
-      const detected = Pii.detectPiiCandidates(result.data, imgW, imgH);
-      piiCandidates = detected.candidates;
-      piiStrongCount = detected.strongCount;
-      piiWeakCount = detected.weakCount;
+      // Pass 1: 通常画像（明背景の黒文字等）
+      const normalRes = await runRecognizePass(ocrCanvas, imgW, imgH, '1/3: 通常画像');
+      if (!normalRes || isStale()) return;
+      passResults.push(normalRes);
+
+      // Pass 2: 反転画像（暗背景の白文字・ダーク UI 等）
+      const invertedCanvas = createInvertedOcrCanvas(ocrCanvas);
+      tempCanvases.push(invertedCanvas);
+      const invertedRes = await runRecognizePass(invertedCanvas, imgW, imgH, '2/3: 反転画像');
+      if (!invertedRes || isStale()) return;
+      passResults.push(invertedRes);
+
+      // Pass 3: 上部ヘッダー帯（上位 15%）の反転 2 倍拡大（EC サイト等の小文字白抜きヘッダー対策）
+      const headerScale = 2;
+      const headerCanvas = createUpscaledHeaderCanvas(invertedCanvas, headerScale);
+      tempCanvases.push(headerCanvas);
+      const headerRes = await runRecognizePass(
+        headerCanvas,
+        imgW * headerScale,
+        imgH * headerScale,
+        '3/3: ヘッダー拡大'
+      );
+      if (!headerRes || isStale()) return;
+      passResults.push(headerRes);
+
+      const merged = Pii.mergePiiCandidateResults(passResults);
+      piiCandidates = merged.candidates;
+      piiStrongCount = merged.strongCount;
+      piiWeakCount = merged.weakCount;
       piiHasResult = true;
       piiErrorMessage = '';
       piiOverlayVisible = true;
@@ -1073,8 +1153,13 @@
       piiErrorMessage = 'チェックを実行できませんでした（通信環境を確認してください・必ず目視確認を行ってください）';
       piiOverlayVisible = true;
     } finally {
+      for (let i = 0; i < tempCanvases.length; i++) {
+        tempCanvases[i].width = 0;
+        tempCanvases[i].height = 0;
+      }
       if (myOcrSeq === ocrSeq) {
         isOcrRunning = false;
+        ocrProgressText = '';
         if (!piiHasResult && !piiErrorMessage) {
           piiOverlayVisible = false;
         }
