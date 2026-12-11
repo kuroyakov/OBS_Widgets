@@ -40,6 +40,8 @@
   const statusPill = document.getElementById('status-pill');
   const btnApiToken = document.getElementById('btn-api-token');
 
+  const btnModeHide = document.getElementById('btn-mode-hide');
+  const btnModeReveal = document.getElementById('btn-mode-reveal');
   const btnUndo = document.getElementById('btn-undo');
   const btnRedo = document.getElementById('btn-redo');
   const btnClearBlur = document.getElementById('btn-clear-blur');
@@ -69,12 +71,25 @@
   let tokenModalAutoShown = false;
   let tokenApplyPending = false;
 
-  // 下書きレイヤー（土台画像 + ボカシ矩形履歴 + 将来のオーバーレイ要素）
+  // 下書きレイヤー（土台画像 + モード別ボカシ矩形履歴 + 将来のオーバーレイ要素）
+  // 既定モードは安全側の 'reveal'（非永続化: 毎回 'reveal' で起動）
   let draftBaseImage = null;
-  const blurHistory = Blur.createBlurHistory();
+  let blurMode = Blur.BLUR_MODES.REVEAL;
+  const blurHistories = {
+    [Blur.BLUR_MODES.HIDE]: Blur.createBlurHistory(),
+    [Blur.BLUR_MODES.REVEAL]: Blur.createBlurHistory()
+  };
   const overlayItems = [];
   let draftRevision = 0;
   let draftDirty = false;
+
+  // 確定済み合成結果のオフスクリーンキャッシュ（ドラッグ中ガイド枠の再描画から分離）
+  const composedCacheCanvas = document.createElement('canvas');
+  let composedCacheRevision = -1;
+
+  function getActiveHistory() {
+    return blurHistories[blurMode];
+  }
 
   // 公開中状態（サーバーの /api/chatcanvas/state と同期）
   let liveState = { active: false, seq: 0, width: 0, height: 0, updated_at: 0 };
@@ -305,22 +320,50 @@
    * ======================================================== */
   function updateActionButtons() {
     const hasDraft = Boolean(draftBaseImage);
-    const blurCount = blurHistory.count();
+    const activeHistory = getActiveHistory();
+    const rectCount = activeHistory.count();
+    const isReveal = blurMode === Blur.BLUR_MODES.REVEAL;
+    const isUnblurredHide = hasDraft && !isReveal && blurHistories[Blur.BLUR_MODES.HIDE].count() === 0;
+    const isBusy = isShareBusy || isFetchingScreenshot;
 
     if (btnCapture) {
-      btnCapture.disabled = !isConnected || !selectSource.value || isFetchingScreenshot || isShareBusy;
+      btnCapture.disabled = !isConnected || !selectSource.value || isBusy;
+    }
+    if (btnModeHide) {
+      btnModeHide.disabled = isBusy;
+      btnModeHide.classList.toggle('active-hide', !isReveal);
+      btnModeHide.setAttribute('aria-pressed', String(!isReveal));
+    }
+    if (btnModeReveal) {
+      btnModeReveal.disabled = isBusy;
+      btnModeReveal.classList.toggle('active-reveal', isReveal);
+      btnModeReveal.setAttribute('aria-pressed', String(isReveal));
+    }
+    if (canvasStage) {
+      canvasStage.classList.toggle('mode-hide', !isReveal);
+      canvasStage.classList.toggle('mode-reveal', isReveal);
     }
     if (btnUndo) {
-      btnUndo.disabled = !hasDraft || !blurHistory.canUndo() || isShareBusy || isFetchingScreenshot;
+      btnUndo.disabled = !hasDraft || !activeHistory.canUndo() || isBusy;
     }
     if (btnRedo) {
-      btnRedo.disabled = !hasDraft || !blurHistory.canRedo() || isShareBusy || isFetchingScreenshot;
+      btnRedo.disabled = !hasDraft || !activeHistory.canRedo() || isBusy;
     }
     if (btnClearBlur) {
-      btnClearBlur.disabled = !hasDraft || blurCount === 0 || isShareBusy || isFetchingScreenshot;
+      const clearLabel = isReveal ? '下書きの表示領域をすべて解除' : '下書きのボカシをすべて解除';
+      btnClearBlur.title = clearLabel;
+      btnClearBlur.setAttribute('aria-label', clearLabel);
+      btnClearBlur.disabled = !hasDraft || rectCount === 0 || isBusy;
     }
     if (blurCountEl) {
-      blurCountEl.textContent = `ボカシ: ${blurCount}`;
+      if (isReveal) {
+        blurCountEl.textContent = `見せる: ${rectCount}`;
+        blurCountEl.title = '見せる矩形数（0 個時は全面ボカシ）';
+      } else {
+        blurCountEl.textContent = `隠す: ${rectCount}`;
+        blurCountEl.title = isUnblurredHide ? '隠す矩形が 0 個のため無加工になります' : '隠す矩形数';
+      }
+      blurCountEl.classList.toggle('warn', isUnblurredHide);
     }
     if (shareStatusPill) {
       const isLive = Boolean(liveState && liveState.active);
@@ -331,7 +374,12 @@
       draftDirtyBadge.hidden = !(hasDraft && draftDirty);
     }
     if (btnShare) {
-      btnShare.disabled = !hasDraft || isShareBusy || isFetchingScreenshot;
+      btnShare.disabled = !hasDraft || isBusy;
+      btnShare.classList.toggle('warn-unblurred', isUnblurredHide);
+      btnShare.textContent = isUnblurredHide ? '⚠️ 無加工' : '📺 共有';
+      btnShare.title = isUnblurredHide
+        ? 'ボカシが 0 個のため無加工のまま配信に共有されます'
+        : 'ボカシ焼き込み済みの画像を配信（overlay）に反映';
     }
     if (btnUnshare) {
       btnUnshare.disabled = !(liveState && liveState.active) || isShareBusy;
@@ -360,6 +408,22 @@
     canvasStage.style.height = `${dispH}px`;
   }
 
+  function ensureComposedCache() {
+    if (!draftBaseImage) return;
+    if (composedCacheRevision === draftRevision) return;
+    // プレビューにも共有時と完全に同一の合成パイプラインを適用する (WYSIWYG)
+    Blur.composeFinalCanvas(
+      {
+        baseImage: draftBaseImage,
+        blurRects: getActiveHistory().getRects(),
+        mode: blurMode,
+        overlayItems
+      },
+      { targetCanvas: composedCacheCanvas }
+    );
+    composedCacheRevision = draftRevision;
+  }
+
   function renderPreview() {
     if (!draftBaseImage) {
       if (canvasStage) canvasStage.hidden = true;
@@ -372,17 +436,17 @@
     if (emptyGuide) emptyGuide.hidden = true;
     layoutStage();
 
-    // プレビューにも共有時と完全に同一の合成パイプラインを適用する (WYSIWYG)
-    Blur.composeFinalCanvas(
-      {
-        baseImage: draftBaseImage,
-        blurRects: blurHistory.getRects(),
-        overlayItems
-      },
-      { targetCanvas: previewCanvas }
-    );
+    ensureComposedCache();
+    if (previewCanvas.width !== composedCacheCanvas.width) {
+      previewCanvas.width = composedCacheCanvas.width;
+    }
+    if (previewCanvas.height !== composedCacheCanvas.height) {
+      previewCanvas.height = composedCacheCanvas.height;
+    }
+    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+    previewCtx.drawImage(composedCacheCanvas, 0, 0);
 
-    // ドラッグ中の矩形ガイド枠を重ね描き
+    // ドラッグ中の矩形ガイド枠を重ね描き（モード別に色分け）
     if (dragStartNorm && dragCurrentNorm) {
       const w = previewCanvas.width;
       const h = previewCanvas.height;
@@ -390,10 +454,11 @@
       const y = Math.min(dragStartNorm.y, dragCurrentNorm.y) * h;
       const rw = Math.abs(dragCurrentNorm.x - dragStartNorm.x) * w;
       const rh = Math.abs(dragCurrentNorm.y - dragStartNorm.y) * h;
+      const isReveal = blurMode === Blur.BLUR_MODES.REVEAL;
 
       previewCtx.save();
-      previewCtx.fillStyle = 'rgba(59, 130, 246, 0.25)';
-      previewCtx.strokeStyle = '#60a5fa';
+      previewCtx.fillStyle = isReveal ? 'rgba(167, 139, 250, 0.25)' : 'rgba(59, 130, 246, 0.25)';
+      previewCtx.strokeStyle = isReveal ? '#a78bfa' : '#60a5fa';
       previewCtx.lineWidth = Math.max(2, Math.round(Math.min(w, h) / 360));
       previewCtx.setLineDash([10, 6]);
       previewCtx.fillRect(x, y, rw, rh);
@@ -442,24 +507,30 @@
     renderPreview();
   });
 
+  function cancelActiveDrag() {
+    if (activePointerId !== null) {
+      try {
+        if (previewCanvas.hasPointerCapture(activePointerId)) {
+          previewCanvas.releasePointerCapture(activePointerId);
+        }
+      } catch (_) {}
+    }
+    activePointerId = null;
+    dragStartNorm = null;
+    dragCurrentNorm = null;
+  }
+
   function finishPointerDrag(e, commit) {
     if (activePointerId === null || e.pointerId !== activePointerId) return;
     e.preventDefault();
     const start = dragStartNorm;
     const end = commit ? clientToNormalized(e.clientX, e.clientY) : null;
-    activePointerId = null;
-    dragStartNorm = null;
-    dragCurrentNorm = null;
-    try {
-      if (previewCanvas.hasPointerCapture(e.pointerId)) {
-        previewCanvas.releasePointerCapture(e.pointerId);
-      }
-    } catch (_) {}
+    cancelActiveDrag();
 
     if (commit && start && end) {
       const rect = Blur.normalizeRect(start.x, start.y, end.x, end.y);
       if (rect) {
-        blurHistory.push(rect);
+        getActiveHistory().push(rect);
         markDraftChanged();
       }
     }
@@ -470,11 +541,30 @@
   previewCanvas.addEventListener('pointercancel', (e) => finishPointerDrag(e, false));
 
   /* ========================================================
-   * Undo / Redo / ボカシ全解除
+   * モード切替・Undo / Redo / 全解除
    * ======================================================== */
+  function setBlurMode(nextMode) {
+    if (isShareBusy || isFetchingScreenshot) return;
+    if (nextMode !== Blur.BLUR_MODES.HIDE && nextMode !== Blur.BLUR_MODES.REVEAL) return;
+    if (nextMode === blurMode) return;
+    cancelActiveDrag();
+    blurMode = nextMode;
+    if (draftBaseImage) {
+      markDraftChanged();
+    }
+    renderPreview();
+  }
+
+  if (btnModeHide) {
+    btnModeHide.addEventListener('click', () => setBlurMode(Blur.BLUR_MODES.HIDE));
+  }
+  if (btnModeReveal) {
+    btnModeReveal.addEventListener('click', () => setBlurMode(Blur.BLUR_MODES.REVEAL));
+  }
+
   btnUndo.addEventListener('click', () => {
     if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
-    if (blurHistory.undo()) {
+    if (getActiveHistory().undo()) {
       markDraftChanged();
       renderPreview();
     }
@@ -482,7 +572,7 @@
 
   btnRedo.addEventListener('click', () => {
     if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
-    if (blurHistory.redo()) {
+    if (getActiveHistory().redo()) {
       markDraftChanged();
       renderPreview();
     }
@@ -490,7 +580,7 @@
 
   btnClearBlur.addEventListener('click', () => {
     if (!draftBaseImage || isShareBusy || isFetchingScreenshot) return;
-    if (blurHistory.clear()) {
+    if (getActiveHistory().clear()) {
       markDraftChanged();
       renderPreview();
     }
@@ -540,8 +630,10 @@
       if (mySeq !== captureSeq) return;
 
       // 下書きのみ更新する。公開中 (liveState / overlay) は一切変更しない
+      cancelActiveDrag();
       draftBaseImage = decodedImg;
-      blurHistory.clear();
+      blurHistories[Blur.BLUR_MODES.HIDE].clear();
+      blurHistories[Blur.BLUR_MODES.REVEAL].clear();
       markDraftChanged();
       renderPreview();
       showNotice(`「${targetSource}」をキャプチャしました（配信にはまだ反映されていません）。`, 'info');
@@ -596,10 +688,11 @@
     updateActionButtons();
 
     try {
-      // 最優先不変条件: 必ず composeFinalCanvas() の出力のみを送信する
+      // 最優先不変条件: キャッシュを経由せず必ず composeFinalCanvas() の出力のみを送信する
       const composedCanvas = Blur.composeFinalCanvas({
         baseImage: draftBaseImage,
-        blurRects: blurHistory.getRects(),
+        blurRects: getActiveHistory().getRects(),
+        mode: blurMode,
         overlayItems
       });
       const blob = await canvasToBlob(

@@ -16,12 +16,30 @@
 
   const MIN_BLOCK_SIZE = 20;
   const DEFAULT_MIN_RECT_NORM = 0.005;
+  const BLUR_MODES = Object.freeze({
+    HIDE: 'hide',
+    REVEAL: 'reveal'
+  });
 
   function clamp01(value) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return NaN;
     if (value < 0) return 0;
     if (value > 1) return 1;
     return value;
+  }
+
+  /**
+   * 合成モードを検証・解決する。
+   * undefined / null は後方互換として 'hide' を返し、それ以外の不正値は Error を送出する。
+   */
+  function resolveBlurMode(mode) {
+    if (mode === undefined || mode === null) {
+      return BLUR_MODES.HIDE;
+    }
+    if (mode === BLUR_MODES.HIDE || mode === BLUR_MODES.REVEAL) {
+      return mode;
+    }
+    throw new Error(`Invalid blur mode: ${String(mode)}`);
   }
 
   /**
@@ -64,8 +82,15 @@
 
   /**
    * 正規化矩形をキャンバス内の整数ピクセル領域 {sx, sy, sw, sh} へ変換する。
+   * rounding:
+   * - 'outward'（既定・hide 用）: 外側寄せ（floor / ceil）で隠し漏れを防ぐ。
+   * - 'inward'（reveal 用）: 内側寄せ（ceil / floor）で元画像の矩形外漏洩を防ぐ。
    */
-  function rectToPixelBox(rect, canvasWidth, canvasHeight) {
+  function rectToPixelBox(rect, canvasWidth, canvasHeight, rounding) {
+    const mode = (rounding === undefined || rounding === null) ? 'outward' : rounding;
+    if (mode !== 'outward' && mode !== 'inward') {
+      throw new Error(`Invalid rounding mode: ${String(rounding)}`);
+    }
     if (!rect || typeof rect !== 'object') return null;
     const cw = Math.floor(Number(canvasWidth));
     const ch = Math.floor(Number(canvasHeight));
@@ -79,14 +104,43 @@
     if (Number.isNaN(rx) || Number.isNaN(ry) || Number.isNaN(rw) || Number.isNaN(rh)) {
       return null;
     }
-    const sx = Math.max(0, Math.min(cw, Math.floor(rx * cw)));
-    const sy = Math.max(0, Math.min(ch, Math.floor(ry * ch)));
-    const ex = Math.max(sx, Math.min(cw, Math.ceil((rx + rw) * cw)));
-    const ey = Math.max(sy, Math.min(ch, Math.ceil((ry + rh) * ch)));
+    let sx;
+    let sy;
+    let ex;
+    let ey;
+    if (mode === 'inward') {
+      sx = Math.max(0, Math.min(cw, Math.ceil(rx * cw)));
+      sy = Math.max(0, Math.min(ch, Math.ceil(ry * ch)));
+      ex = Math.max(sx, Math.min(cw, Math.floor((rx + rw) * cw)));
+      ey = Math.max(sy, Math.min(ch, Math.floor((ry + rh) * ch)));
+    } else {
+      sx = Math.max(0, Math.min(cw, Math.floor(rx * cw)));
+      sy = Math.max(0, Math.min(ch, Math.floor(ry * ch)));
+      ex = Math.max(sx, Math.min(cw, Math.ceil((rx + rw) * cw)));
+      ey = Math.max(sy, Math.min(ch, Math.ceil((ry + rh) * ch)));
+    }
     const sw = ex - sx;
     const sh = ey - sy;
     if (sw <= 0 || sh <= 0) return null;
     return { sx, sy, sw, sh };
+  }
+
+  /**
+   * Canvas 経路と RGBA 配列経路で共通使用する合成計画を生成する。
+   * モード解決・丸め方向決定・整数ピクセル領域変換を単一関数へ集約する。
+   */
+  function buildCompositionPlan(rects, canvasWidth, canvasHeight, mode) {
+    const resolvedMode = resolveBlurMode(mode);
+    const rounding = resolvedMode === BLUR_MODES.REVEAL ? 'inward' : 'outward';
+    const list = Array.isArray(rects) ? rects : [];
+    const boxes = [];
+    for (let i = 0; i < list.length; i++) {
+      const box = rectToPixelBox(list[i], canvasWidth, canvasHeight, rounding);
+      if (box) {
+        boxes.push(box);
+      }
+    }
+    return { mode: resolvedMode, rounding, boxes };
   }
 
   function defaultCreateCanvas(width, height) {
@@ -99,11 +153,7 @@
     return canvas;
   }
 
-  /**
-   * 2 段階ピクセル化（縮小 -> 最近傍拡大）で指定矩形を Canvas へ不可逆焼き込みする。
-   */
-  function pixelateRegion(ctx, canvasWidth, canvasHeight, rect, options) {
-    const box = rectToPixelBox(rect, canvasWidth, canvasHeight);
+  function pixelateBoxOnCanvas(ctx, canvasWidth, canvasHeight, box, options) {
     if (!box) return false;
     const opts = options || {};
     const createCanvas = typeof opts.createCanvas === 'function'
@@ -138,10 +188,14 @@
   }
 
   /**
-   * RGBA ピクセル配列に対して同等のブロック平均ピクセル化を適用する（純粋関数・テスト検証用）。
+   * 2 段階ピクセル化（縮小 -> 最近傍拡大）で指定矩形を Canvas へ不可逆焼き込みする。
    */
-  function pixelateImageData(rgba, width, height, rect, blockSizeOverride) {
-    const box = rectToPixelBox(rect, width, height);
+  function pixelateRegion(ctx, canvasWidth, canvasHeight, rect, options) {
+    const box = rectToPixelBox(rect, canvasWidth, canvasHeight, 'outward');
+    return pixelateBoxOnCanvas(ctx, canvasWidth, canvasHeight, box, options);
+  }
+
+  function pixelateBoxInImageData(rgba, width, height, box, blockSizeOverride) {
     if (!box) return false;
     const blockSize = (typeof blockSizeOverride === 'number' && blockSizeOverride >= MIN_BLOCK_SIZE)
       ? Math.round(blockSizeOverride)
@@ -190,6 +244,54 @@
   }
 
   /**
+   * RGBA ピクセル配列に対して同等のブロック平均ピクセル化を適用する（純粋関数・テスト検証用）。
+   */
+  function pixelateImageData(rgba, width, height, rect, blockSizeOverride) {
+    const box = rectToPixelBox(rect, width, height, 'outward');
+    return pixelateBoxInImageData(rgba, width, height, box, blockSizeOverride);
+  }
+
+  /**
+   * RGBA ピクセル配列に対して hide / reveal モードの合成を適用した新しい Uint8ClampedArray を返す。
+   * buildCompositionPlan() を composeFinalCanvas() と共有し、境界丸めとモード解釈を一致させる。
+   */
+  function composeImageData(rgba, width, height, rects, options) {
+    const cw = Math.floor(Number(width));
+    const ch = Math.floor(Number(height));
+    if (!Number.isFinite(cw) || !Number.isFinite(ch) || cw <= 0 || ch <= 0) {
+      throw new Error('Invalid image dimensions');
+    }
+    const expectedLen = cw * ch * 4;
+    if (!rgba || typeof rgba.length !== 'number' || rgba.length < expectedLen) {
+      throw new Error('Invalid RGBA buffer');
+    }
+
+    const opts = options || {};
+    const plan = buildCompositionPlan(rects, cw, ch, opts.mode);
+    const src = rgba instanceof Uint8ClampedArray ? rgba : new Uint8ClampedArray(rgba);
+    const out = new Uint8ClampedArray(src);
+
+    if (plan.mode === BLUR_MODES.HIDE) {
+      for (let i = 0; i < plan.boxes.length; i++) {
+        pixelateBoxInImageData(out, cw, ch, plan.boxes[i], opts.blockSize);
+      }
+      return out;
+    }
+
+    // reveal モード: 全面ボカシを生成し、inward 変換済み矩形領域のみ元画像から上書き
+    pixelateBoxInImageData(out, cw, ch, { sx: 0, sy: 0, sw: cw, sh: ch }, opts.blockSize);
+    for (let i = 0; i < plan.boxes.length; i++) {
+      const box = plan.boxes[i];
+      for (let py = box.sy; py < box.sy + box.sh; py++) {
+        const rowStart = (py * cw + box.sx) * 4;
+        const rowEnd = rowStart + box.sw * 4;
+        out.set(src.subarray(rowStart, rowEnd), rowStart);
+      }
+    }
+    return out;
+  }
+
+  /**
    * 土台レイヤー + ボカシ矩形レイヤー (+ 将来のオーバーレイ要素レイヤー) を単一 Canvas へ合成する。
    * 共有 POST 時は必ずこの関数の出力のみを送信する。
    */
@@ -208,6 +310,9 @@
       throw new Error('Invalid baseImage dimensions');
     }
 
+    // Canvas 破壊前にモード検証とピクセルボックス変換を完了させる
+    const plan = buildCompositionPlan(layers.blurRects, width, height, layers.mode);
+
     const opts = options || {};
     const createCanvas = typeof opts.createCanvas === 'function'
       ? opts.createCanvas
@@ -221,9 +326,38 @@
     ctx.clearRect(0, 0, width, height);
     ctx.drawImage(baseImage, 0, 0, width, height);
 
-    const blurRects = Array.isArray(layers.blurRects) ? layers.blurRects : [];
-    for (let i = 0; i < blurRects.length; i++) {
-      pixelateRegion(ctx, width, height, blurRects[i], opts);
+    if (plan.mode === BLUR_MODES.HIDE) {
+      for (let i = 0; i < plan.boxes.length; i++) {
+        pixelateBoxOnCanvas(ctx, width, height, plan.boxes[i], opts);
+      }
+    } else {
+      // reveal モード: 全面ボカシを生成し、inward 変換済み矩形領域のみ元画像から上書き
+      pixelateBoxOnCanvas(ctx, width, height, { sx: 0, sy: 0, sw: width, sh: height }, opts);
+
+      const natW = Math.floor(Number(baseImage.naturalWidth || baseImage.width || 0));
+      const natH = Math.floor(Number(baseImage.naturalHeight || baseImage.height || 0));
+      const sameDimensions = natW === width && natH === height;
+
+      for (let i = 0; i < plan.boxes.length; i++) {
+        const box = plan.boxes[i];
+        if (sameDimensions) {
+          ctx.save();
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(
+            baseImage,
+            box.sx, box.sy, box.sw, box.sh,
+            box.sx, box.sy, box.sw, box.sh
+          );
+          ctx.restore();
+        } else {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(box.sx, box.sy, box.sw, box.sh);
+          ctx.clip();
+          ctx.drawImage(baseImage, 0, 0, width, height);
+          ctx.restore();
+        }
+      }
     }
 
     // 将来の拡張ポイント: 付箋・貼り付け画像レイヤーの描画
@@ -301,11 +435,15 @@
   return {
     MIN_BLOCK_SIZE,
     DEFAULT_MIN_RECT_NORM,
+    BLUR_MODES,
+    resolveBlurMode,
     computeBlockSize,
     normalizeRect,
     rectToPixelBox,
+    buildCompositionPlan,
     pixelateRegion,
     pixelateImageData,
+    composeImageData,
     composeFinalCanvas,
     createBlurHistory
   };
