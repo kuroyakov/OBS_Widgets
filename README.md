@@ -1,14 +1,14 @@
 # OBS_Widgets
 
-配信（Twitch / YouTube Live）で使う OBS Studio 向けブラウザソース・オーバーレイと、ローカル統合バックエンドサーバーのセットです。個人開発のオープンソースプロジェクトとして公開しています。
+配信（Twitch / YouTube Live / ツイキャス）で使う OBS Studio 向けブラウザソース・オーバーレイと、ローカル統合バックエンドサーバーのセットです。個人開発のオープンソースプロジェクトとして公開しています。
 
 ## 含まれるもの
 
 | 名前 | 内容 |
 | :--- | :--- |
-| **CommentViewer** | Twitch ＆ YouTube Live 統合コメント＆アラートビュワー（自動翻訳・VOICEVOX 読み上げ・字幕連動） |
+| **CommentViewer** | Twitch ＆ YouTube Live ＆ ツイキャス統合コメント＆アラートビュワー（自動翻訳・VOICEVOX 読み上げ・字幕連動） |
 | **PngTuber** | OBS の音声レベルに連動する口パク・瞬き付き PNGTuber オーバーレイ |
-| **Ticker** | 配信画面下部のスクロールティッカー |
+| **Ticker** | 配信画面上部・下部のスクロールティッカー |
 | **Clock** | 日付・曜日・デジタル時計ウィジェット |
 | **EndRoll** | チャット参加者を集計して流すエンドロール |
 | **StampAlert_Twitch** | Twitch IRC 直接接続のスタンプカットインアラート |
@@ -20,7 +20,7 @@
 | **twitch-audio-panner** | Chrome タブ別パンニング・EQ・LUFS メーター Chrome 拡張 |
 | **server/** | 上記を配信するローカル Web サーバー（HTTP `8080` / TLS `8443`）と拡張機構 |
 
-各ウィジェットの導入手順は、それぞれのフォルダ内の `README.md` が正本です。
+各ウィジェットの導入手順はそれぞれのフォルダ内の `README.md` が正本です。OBS WebSocket・サーバー起動・API トークン確認・Chrome 拡張読み込みなどの共通手順は [docs/COMMON_SETUP.md](docs/COMMON_SETUP.md) にまとめています。
 
 ## 使い方
 
@@ -40,7 +40,7 @@ python3 server.py
 
 ### 設定
 
-- Twitch / YouTube 連携: `twitch_config.example.json` を `twitch_config.json` にコピーして編集します（ご自身の Twitch アプリの Client ID / Secret が必要です）。認可後、`CommentViewer/settings.html` から Twitch のタイトル・カテゴリ確認・検索・変更も行えます。
+- Twitch / YouTube / ツイキャス連携: `twitch_config.example.json` を `twitch_config.json` にコピーして編集します（ご自身の Twitch アプリの Client ID / Secret が必要です）。認可後、`CommentViewer/settings.html` から Twitch のタイトル・カテゴリ確認・検索・変更やツイキャス認可も行えます。
 - YouTube 枠作成（API 連携・任意）: `CommentViewer/settings.html` から配信枠（任意でカテゴリ指定可）を作成して OBS/Aitum 送信開始で自動開始したい場合は、`youtube_api_client_secret.json` を配置して認可します（手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。
 - PngTuber: サーバー起動後にブラウザで設定ページ（`http://localhost:8080/PngTuber/settings.html`）を開いて、画像（4枚1組）・しきい値・対象マイクを設定できます（`pngtuber_config.json` に自動保存されます。手動編集する場合は `pngtuber_config.example.json` をコピーして使います。動作前提や詳細は [PngTuber/README.md](PngTuber/README.md) を参照）。
 - OBS WebSocket のパスワード等は `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーして設定します。
