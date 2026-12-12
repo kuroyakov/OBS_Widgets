@@ -60,10 +60,10 @@ OBS と連携するウィジェット（シーン連動・BGM 自動ダッキン
 
 ### パスワードの記入先（2 通り）
 
-| 記入先 | 対象ウィジェット | 手順 |
+| 記入先 | 対象パッケージ | 手順 |
 | --- | --- | --- |
-| `shared/env-config.local.js` | サーバー不要ウィジェット / 全般 | `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に記入 |
-| `twitch_config.json` | サーバー同梱ウィジェット（`CommentViewer` 等） | `twitch_config.example.json` を `twitch_config.json` にコピーし、`obs_password` に記入 |
+| `shared/env-config.local.js` | `CommentViewer` 以外のパッケージ全般（サーバー不要ウィジェット、`VoiceCommand` / `WebCanvas` / `PngTuber` / `ChatCanvas` 等） | `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に記入 |
+| `twitch_config.json` | `CommentViewer` のみ（`twitch_config.example.json` 同梱） | `twitch_config.example.json` を `twitch_config.json` にコピーし、`obs_password` に記入 |
 
 - 両方に設定がある場合、サーバー側の処理では `twitch_config.json` の `obs_password` が優先され、未設定時は `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` が自動的にフォールバック参照されます。
 - OBS 側でパスワード認証を無効にしている場合（同一 PC 限定）は、パスワード欄を空文字 `""` のままにできます。
@@ -99,10 +99,10 @@ OBS_WIDGETS_PORT=18080 python3 server.py
 
 ### API トークン（`X-Widget-Token`）の確認方法
 
-Chrome 拡張機能や iPad（LAN 経由）からサーバー API を呼び出す際に必要となる認証トークンです（初回起動時に自動生成され、`twitch_config.json` の `api_token` に保存されます）。
+Chrome 拡張機能や iPad（LAN 経由）からサーバー API を呼び出す際に必要となる認証トークンです（初回に `/api/auth/token` へアクセスした際、または認証付き API 利用時に生成され、`twitch_config.json` の `api_token` に保存されます）。
 
 - **確認方法 1（推奨・簡単）**: `python3 server.py` を起動した状態で、配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開きます。表示された JSON の `api_token` の値をコピーしてください。
-- **確認方法 2**: パッケージ直下の `twitch_config.json` をテキストエディタで開き、`api_token` の値をコピーします。
+- **確認方法 2（生成済みの場合）**: すでにトークンが生成されている場合は、パッケージ直下の `twitch_config.json` をテキストエディタで開き、`api_token` の値をコピーします。
 
 > 同一 PC のブラウザから `http://localhost:8080/...` のウィジェット画面を直接開く場合は、API トークンの手動入力は不要です。
 

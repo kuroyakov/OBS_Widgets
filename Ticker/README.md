@@ -10,7 +10,7 @@ OBS の配信画面上部・下部にお知らせテキストをシームレス�
 
 ```mermaid
 flowchart LR
-  OBS["OBS Studio<br/>(シーン切替 / CustomEvent)"] -.->|OBS WebSocket (任意)| Ticker["Ticker/info.html<br/>(OBS ブラウザソース)"]
+  OBS["OBS Studio<br/>(シーン切替 / CustomEvent)"] -.->|"OBS WebSocket (任意)"| Ticker["Ticker/info.html<br/>(OBS ブラウザソース)"]
   Local["js/info.js 初期文面<br/>または localStorage"] --> Ticker
 ```
 

@@ -24,7 +24,7 @@ flowchart LR
 
 1. **ローカル統合サーバーを起動し、API トークンを確認する**:
    - 同梱元パッケージ（`CommentViewer` または `VoiceCommand`）のルートで `python3 server.py` を起動します。
-   - PC のブラウザで `http://localhost:8080/api/auth/token` を開き、`api_token` の値をコピーします（`twitch_config.json` の `api_token` でも確認できます）。
+   - PC のブラウザで `http://localhost:8080/api/auth/token` を開き、`api_token` の値をコピーします（初回に `/api/auth/token` へアクセスした際、または認証付き API 利用時に生成されます。生成済みの場合は `twitch_config.json` の `api_token` でも確認できます）。
 2. **Chrome へ拡張機能を読み込む**:
    - Chrome で `chrome://extensions` を開き、右上の **「デベロッパーモード」** を ON にします。
    - **「パッケージ化されていない拡張機能を読み込む」** をクリックし、この `jimakuChan-auto-lang/` フォルダを選択します。

@@ -27,7 +27,7 @@ flowchart LR
    - パッケージ直下の `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に同じパスワードを記入します（`twitch_config.json` に `obs_password` を設定している場合はそちらが優先されます）。
 2. **ローカル統合サーバーを起動する**:
    - パッケージ直下で `python3 server.py` を実行します（`http://localhost:8080` で待ち受け開始）。
-   - 初回起動時に API トークンが自動生成されます。ブラウザで `http://localhost:8080/api/auth/token` を開き、`api_token` の値をコピーしておきます。
+   - API トークンは初回に `http://localhost:8080/api/auth/token` へアクセスした際（または認証付き API 利用時）に生成されます。ブラウザで `http://localhost:8080/api/auth/token` を開き、`api_token` の値をコピーしておきます（生成済みの場合は `twitch_config.json` の `api_token` でも確認できます）。
 3. **同梱 Chrome 拡張機能（`jimakuChan-auto-lang/`）を導入し、API トークンを設定する**:
    - Chrome で `chrome://extensions` を開き、右上の「デベロッパーモード」を ON にして「パッケージ化されていない拡張機能を読み込む」からパッケージ内の `jimakuChan-auto-lang/` を選択します。
    - 拡張機能の **「詳細」→「拡張機能のオプション」** を開き、手順 2 でコピーした **API トークン**（およびポートを変更した場合はポート番号）を入力して **「保存」** します（トークン未設定のままでは発話がサーバーへ送信されません。詳細は [../jimakuChan-auto-lang/README.md](../jimakuChan-auto-lang/README.md) を参照）。

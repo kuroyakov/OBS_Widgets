@@ -52,8 +52,8 @@ python3 server.py
 ### 4. 管理ページから Twitch 認可と動作確認を行う
 
 1. PC のブラウザで管理ページ `http://localhost:8080/CommentViewer/settings.html` を開きます。
-2. 画面内の認可ボタンから **Twitch OAuth 認可** を完了します（コメント表示・EventSub アラート・同画面からの Twitch タイトル／カテゴリ変更が有効になります）。
-3. **動作確認**: 管理ページの **テスト発火** ボタンを押し、OBS 側の `CommentViewer` にテストコメント／アラートが表示されれば基本セットアップ完了です。
+2. 画面内の **「🔑 Twitch 認可」**（または **「🔑 Twitch 全スコープを一括認可する」**）ボタンから **Twitch OAuth 認可** を完了します（コメント表示・EventSub アラート・同画面からの Twitch タイトル／カテゴリ変更が有効になります）。
+3. **動作確認**: 管理ページの **「🧪 テスト発火・画面操作」** から **「⚡ サンプル一括テスト」**（または各種テストボタン）を押し、OBS 側の `CommentViewer` にテストコメント／アラートが表示されれば基本セットアップ完了です。
 
 ### 5. 任意機能のセットアップ
 
@@ -89,7 +89,7 @@ python3 server.py
 - **コメントが出ない / EventSub アラートが来ない**:
   - `http://localhost:8080/CommentViewer/settings.html` で接続ステータスを確認し、Twitch 認可が完了しているか・`twitch_config.json` の `channel_name` が正しいか確認してください。
 - **読み上げが鳴らない**:
-  - VOICEVOX Engine が起動しているか、管理ページの VOICEVOX 接続ステータスと「読み上げ有効」チェックを確認してください。
+  - VOICEVOX Engine が起動しているか、管理ページの VOICEVOX 接続ステータスと **「VOICEVOX 読み上げ」** チェックを確認してください。
 
 ---
 
