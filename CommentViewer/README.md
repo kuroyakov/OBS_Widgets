@@ -1,8 +1,101 @@
 # `CommentViewer/` — Twitch ＆ YouTube Live ＆ ツイキャス統合コメント＆アラートビュワー
 
-Twitch（IRC チャット ＆ EventSub アラート）、YouTube Live（チャット・スパチャ・メンバーシップ）、ツイキャス / TwitCasting（公式 API v2 コメント）を1つの透過オーバーレイに統合表示し、**外国語コメントの日本語自動翻訳**・**VOICEVOX ずんだもん等による音声読み上げ**・**音声認識字幕ちゃん (jimakuChan) の翻訳言語5分間自動切替**を行うウィジェットです。
+Twitch（IRC チャット ＆ EventSub アラート）、YouTube Live（チャット・スパチャ・メンバーシップ）、ツイキャス / TwitCasting（公式 API v2 コメント）を 1 つの透過オーバーレイに統合表示し、**外国語コメントの日本語自動翻訳**・**VOICEVOX ずんだもん等による音声読み上げ**・**音声認識字幕ちゃん（`jimakuChan`）の翻訳言語 5 分間自動切替**を行うウィジェットです。
 
-## ファイル構成と主な責務
+## 動作前提・構成イメージ
+
+- **必須環境**: Python 3（同梱の `python3 server.py`、標準ライブラリのみ）＋ OBS Studio
+- **Twitch 連携**: Twitch 開発者コンソールで作成したアプリの Client ID / Client Secret
+- **任意連携**:
+  - **OBS WebSocket（ポート `4455`）**: Chrome 内蔵翻訳ブリッジ・配信者モードのステータス表示・緊急操作を使う場合に有効化
+  - **VOICEVOX Engine**: コメント・アラートの音声読み上げを使う場合に起動（既定 `http://127.0.0.1:50021`）
+  - **Chrome 拡張 `jimakuChan-auto-lang/`**: 音声認識字幕ちゃんの言語自動切替・Chrome 内蔵翻訳ブリッジを使う場合に導入
+  - **YouTube Live / ツイキャス**: 必要に応じて設定を追加
+
+```mermaid
+flowchart LR
+  Platforms["Twitch / YouTube Live / ツイキャス"] --> Server["python3 server.py<br/>(localhost:8080)"]
+  Server --> Overlay["CommentViewer/index.html<br/>(OBS ブラウザソース)"]
+  Server <--> Settings["CommentViewer/settings.html<br/>(管理・認可・設定・テスト発火)"]
+  Overlay -.->|任意| VOICEVOX["VOICEVOX Engine<br/>(127.0.0.1:50021)"]
+  Overlay -.->|OBS WebSocket| Jimaku["Chrome: 字幕ちゃん<br/>+ jimakuChan-auto-lang"]
+  Server -.->|HTTPS :8443 任意| Streamer["配信者モード<br/>index.html?mode=streamer"]
+```
+
+## セットアップ（配布パッケージ利用時）
+
+> 配布 ZIP の展開・OBS ブラウザソース追加・OBS WebSocket・サーバー起動・LAN 経由 HTTPS の共通手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
+
+### 1. 設定ファイル（`twitch_config.json`）を作成する
+
+パッケージ直下の `twitch_config.example.json` を `twitch_config.json` にコピーし、以下を記入します。
+
+- `client_id` / `client_secret`: [Twitch 開発者コンソール](https://dev.twitch.tv/console) で作成したアプリの値。
+  - アプリの **OAuth リダイレクト URL** には `http://localhost:8080/api/twitch/callback` を登録してください（ポートを変更している場合は `8080` を読み替え）。
+- `channel_name`: 自分の Twitch チャンネル名
+- `obs_password`: OBS WebSocket のパスワード（OBS の「ツール → WebSocket サーバー設定」で設定したもの。OBS 連携を使わない場合は空欄可）
+
+### 2. ローカル統合サーバーを起動する
+
+パッケージのルートフォルダで以下を実行します（`http://localhost:8080` で待ち受けます）。
+
+```bash
+python3 server.py
+```
+
+### 3. OBS にブラウザソースを追加する
+
+1. OBS のソースに **「ブラウザ」** を追加します（「ローカルファイル」のチェックは外したまま）。
+2. **URL**: `http://localhost:8080/CommentViewer/`（テーマ指定例: `?theme=comic` / `?theme=default`）
+3. **幅 / 高さ**: 配信レイアウトに合わせて設定します（例: `500` × `900` や `1920` × `1080`）。
+
+### 4. 管理ページから Twitch 認可と動作確認を行う
+
+1. PC のブラウザで管理ページ `http://localhost:8080/CommentViewer/settings.html` を開きます。
+2. 画面内の認可ボタンから **Twitch OAuth 認可** を完了します（コメント表示・EventSub アラート・同画面からの Twitch タイトル／カテゴリ変更が有効になります）。
+3. **動作確認**: 管理ページの **テスト発火** ボタンを押し、OBS 側の `CommentViewer` にテストコメント／アラートが表示されれば基本セットアップ完了です。
+
+### 5. 任意機能のセットアップ
+
+- **VOICEVOX 読み上げ**:
+  - VOICEVOX Engine を起動し、管理ページ（`http://localhost:8080/CommentViewer/settings.html`）から読み上げ ON/OFF・話者・速度・音量を調整します（設定は `twitch_config.json` の `viewer_settings` に自動保存されます）。
+- **YouTube Live チャット取得**:
+  - `twitch_config.json` の `youtube_handle`（または `youtube_video_id`）を設定します。
+- **YouTube 配信枠作成（API 連携）**:
+  - Google Cloud Console で取得した OAuth クライアント JSON をパッケージ直下に `youtube_api_client_secret.json` として配置すると、管理ページから Google 認可・紐付け先ストリーム選択・枠作成（任意カテゴリ指定対応）を行えます（詳細手順は [../docs/youtube_live_setup.md](../docs/youtube_live_setup.md) を参照。ファイル未配置時は不活性のままです）。
+- **ツイキャス（TwitCasting）連携**:
+  1. [ツイキャス開発者ページ](https://twitcasting.tv/developer.php) でアプリを新規登録し、**Callback URL** に `http://localhost:8080/api/twitcasting/callback` を設定します（ポート変更時は `8080` を読み替え）。
+  2. Client ID / Client Secret を `twitch_config.json` の `twitcasting_client_id` / `twitcasting_client_secret` に記入し、`python3 server.py` を起動します。
+  3. 管理ページ（`http://localhost:8080/CommentViewer/settings.html`）で「🔵 ツイキャス（TwitCasting）接続設定」の **「🔑 ツイキャス認可 / 再認可」** を実行します（`twitcasting_user_id` は認可アカウントの `screen_id` が自動補完されます）。
+  4. アクセストークン有効期限は約 180 日（リフレッシュトークンなし）です。期限 14 日以内または失効時は管理ページに警告が出るため再認可してください。
+  5. ツイキャス単体配信でコメントログ（`logs/feed-YYYYMMDD.jsonl`）を残す場合は、`twitch_config.json` の `feed_log.record_off_stream_comments` を `true` に設定します（初回対応範囲外: コメント投稿・削除等の書込 API、WebHook/Realtime 受信、アイテム専用アラート、合言葉・保護配信）。
+- **音声認識字幕ちゃん連動 ＆ Chrome 内蔵翻訳ブリッジ**:
+  - 同梱の `jimakuChan-auto-lang/` を Chrome に読み込み、拡張オプションへ API トークンを設定したうえで字幕ちゃんページを開いておきます（手順は [../jimakuChan-auto-lang/README.md](../jimakuChan-auto-lang/README.md) を参照）。
+
+## 使い方・カスタマイズ
+
+- **表示テーマ切替**: 管理ページ（`settings.html`）または URL パラメータ（`?theme=comic` スト6風コミック吹き出し / `?theme=default` ダークグラス）で即座に切り替えられます。
+- **管理ページ（`settings.html`）でできること**: 接続ステータス確認（Twitch / YouTube / ツイキャス / VOICEVOX / 翻訳）、読み上げ・翻訳・表示件数設定、Twitch タイトル／カテゴリ変更、YouTube 枠作成、ユーザー台帳（呼び方・メモ）、テスト発火。
+- **配信者モード（`?mode=streamer`）**:
+  - 配信画面には映さない配信者本人向けのダークテーマ監視・緊急操作画面です。
+  - PC からは `http://localhost:8080/CommentViewer/index.html?mode=streamer`、iPad 等の LAN 端末からは `https://<PCのLAN IP または ホスト名.local>:8443/CommentViewer/index.html?mode=streamer` を開きます（HTTPS 設定は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) を参照）。
+  - OBS 側の通常オーバーレイと同時に開いても、配信者モード側からは読み上げ・FeedLog 送信・字幕連動・設定保存は一切発生しません。
+  - 中断用シーン切替ボタンは `shared/env-config.local.js` の `OBS_SCENE_NAMES.intermission` にシーン名を設定した場合のみ表示されます（既定は空文字で非表示）。未導入の拡張機能 UI も自動で非表示になります。
+
+## トラブル切り分け
+
+- **サーバー起動ログに `[TLS WARNING]` や `CERTIFICATE_VERIFY_FAILED` が出る**:
+  - macOS（python.org 版 Python）では `Install Certificates.command` を実行するか、`pip3 install certifi` または環境変数 `SSL_CERT_FILE` で CA バンドル（`.pem`）を指定してください（詳細は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#トラブル-tls-warning-や-certificate_verify_failed-が出る場合)）。
+- **コメントが出ない / EventSub アラートが来ない**:
+  - `http://localhost:8080/CommentViewer/settings.html` で接続ステータスを確認し、Twitch 認可が完了しているか・`twitch_config.json` の `channel_name` が正しいか確認してください。
+- **読み上げが鳴らない**:
+  - VOICEVOX Engine が起動しているか、管理ページの VOICEVOX 接続ステータスと「読み上げ有効」チェックを確認してください。
+
+---
+
+## 開発者向け情報
+
+### ファイル構成と主な責務
 
 ```text
 CommentViewer/
@@ -15,79 +108,39 @@ CommentViewer/
 └── js/
     ├── settings.js          # 管理ページ（settings.html）のステータス・Twitch配信情報・YouTube枠作成・ユーザー台帳ロジック
     ├── state-settings.js    # DOM参照・VIEWER_MODE単一切り替え点・設定(settings)の読込/保存・重複ID排除
+    ├── feed-logger.js       # コメント・アラート履歴送信 (/api/feed-log) とセッション状態復元
     ├── translator-jimaku.js # Chrome内蔵翻訳(直接＆OBS WebSocket×Chrome拡張ブリッジ)・Webフォールバック・字幕ちゃん連動
     ├── voicevox-tts.js      # VOICEVOX話者リスト取得・読み上げテキスト整形・音声合成再生キュー・読み上げ状態通知
     ├── feed-renderer.js     # Twitch/YouTube/TwitCastingバッジ生成・コメント/アラートDOM描画・配信者モード用コンパクト描画・重複耐性テスト発火
-    ├── feed-logger.js       # コメント・アラート履歴送信 (/api/feed-log) とセッション状態復元
     ├── twitch-client.js     # Twitch IRC ＆ EventSub 接続・全イベント横断重複排除・マルチパケットテスト注入
     ├── youtube-poller.js    # YouTube Live ポーリング (/api/youtube/poll)・リロード時過去コメスキップ
     ├── twitcasting-poller.js # ツイキャス ポーリング (/api/twitcasting/poll)・リロード時過去コメスキップ
     └── streamer-mode.js     # 配信者モード (?mode=streamer) 専用コントローラ（通常モード時は不活性）
 ```
 
-## 各JSモジュールの責務（`index.html` 読み込み順）
+### 各 JS モジュールの責務（`index.html` 読み込み順）
 
 1. **[js/state-settings.js](js/state-settings.js)**
-   * `API_BASE`、`VOICEVOX_DIRECT_URL`、全DOM要素の参照、設定オブジェクト `settings` の `localStorage` ＆ `server.py` 同期を管理。
-   * **表示スタイル/テーマ切替 (`settings.theme`)**: `comic`（スト6風コミック吹き出し）と `default`（スタンダード・ダークグラス）をHUD選択またはURLパラメータ（`?theme=comic` / `?theme=default`）で即座に切替可能。
-   * IRC と EventSub の二重受信や再送を防ぐ `markProcessed(id)` セットを管理。
-   * 管理ページ（`/CommentViewer/settings.html`）から接続ステータス（Twitch IRC / EventSub / YouTube / VOICEVOX / 翻訳）、各種設定、OAuth 一括認可、Twitch 配信情報（現在タイトル・カテゴリ確認、タイトル変更、カテゴリ検索・変更）、YouTube 枠作成（既存ストリーム選択・任意カテゴリ指定と自動開始付き枠作成・カテゴリ部分失敗時の警告表示）、ユーザー台帳（呼び方・メモ）を操作可能（配信画面に出る `index.html` からは `#hud-panel` と `H` キー切替を撤去、`?hud=0` は互換維持のため無視）。
-2. **[js/translator-jimaku.js](js/translator-jimaku.js)**
-   * **多段翻訳パイプライン (`convertCommentToJapanese`)**:
-     * **ステージ0-A（ローカル Chrome 内蔵翻訳）**: CommentViewer 自体を Chrome で開いている場合は、直接 `window.Translator` ＆ `window.LanguageDetector` でオンデバイス翻訳（高速・無料・429なし）。
-     * **ステージ0-B（OBS ブラウザソース ⇄ OBS WebSocket ⇄ Chrome 拡張ブリッジ）**: CommentViewer を OBS のブラウザソース（CEF）で表示している場合、OBS WebSocket (`BroadcastCustomEvent` / `realm: 'obs-chrome-translate-v1'`) 経由で、裏で開いている Google Chrome の `jimakuChan-auto-lang` 拡張へ翻訳リクエスト（`CHROME_TRANSLATE_REQ`）を送信。本物の Chrome 側の `window.Translator` で高速・無料に日本語化して結果（`CHROME_TRANSLATE_RES`）を受け取ります。
-     * **ステージ1〜3（Chrome を開いていない時のフォールバック）**: メモリキャッシュ（200件）＋ 配信スラング辞書 → ブラウザ直接 Google 翻訳（429時は60秒クールダウン） → `POST /api/translate` → MyMemory API。
-   * 外国語コメントを翻訳した際、OBS WebSocket `BroadcastCustomEvent` と `POST /api/subtitle/lang` の両方で「音声認識字幕ちゃん」の翻訳先言語を該当言語へ切り替え、5分無発言で英語 (`en`) に自動復帰する `notifyForeignCommentToJimakuChan()`。
-3. **[js/voicevox-tts.js](js/voicevox-tts.js)**
-   * ローカル VOICEVOX Engine (`127.0.0.1:50021` 直接または `/api/voicevox/*` 経由) から話者一覧を取得し、コメントやアラートを順番に音声合成して再生するキュー (`enqueueTts`, `processTtsQueue`)。
-   * 読み上げ開始・継続中ハートビート（5 秒間隔）・キュー完了・ページ離脱（`pagehide` / `beforeunload`）のタイミングで `POST /api/tts/state` へ best-effort で読み上げ状態（`speaking` / `idle`）を通知します。
-4. **[js/feed-renderer.js](js/feed-renderer.js)**
-   * プラットフォーム識別バッジ（🟣 Twitch / 🔴 YouTube / 🔵 ツイキャス）のSVG生成、コメントカード描画 (`handleIncomingChat`)、アラートカード描画 (`handleIncomingAlert`)、およびテスト発火 (`runTestTrigger`)。
-   * ツイキャスのアバター画像はコメントペイロードの `from_user.image` を `avatarUrl` として表示します（URL 欠落時は頭文字アバターにフォールバックし、Twitch API は呼びません）。
-5. **[js/feed-logger.js](js/feed-logger.js)**
-   * 配信開始／終了マーカーに連動して `alert` / `deletion` を配信中のみ送信し、`comment` はサーバー側の設定変更（`twitch_config.json` の `feed_log.record_off_stream_comments`）をリロードなしで反映するため配信外でも `POST /api/feed-log` へ送信します（記録可否と `off_stream` 印の付与はサーバー側で判定）。リロード時は `GET /api/feed-log/status` からセッション状態を復元します。
-   * 各コメント記録には `platform`（およびツイキャス配信時は配信枠 ID `movie_id`）が付与され、ツイキャス配信の開始・枠切替・終了境界も `kind: "movie"` として記録されます（配信枠ごとの集計・抽出に利用可能）。
+   - `API_BASE`、`VOICEVOX_DIRECT_URL`、全 DOM 要素の参照、設定オブジェクト `settings` の `localStorage` ＆ `server.py` 同期、`VIEWER_MODE` 単一切り替え点、IRC / EventSub 横断重複排除用 `markProcessed(id)` を管理します。
+   - 配信画面に出る `index.html` からは `#hud-panel` と `H` キー切替を撤去済み（`?hud=0` は互換維持のため無視）。設定操作はすべて `settings.html` へ集約しています。
+2. **[js/feed-logger.js](js/feed-logger.js)**
+   - 配信開始／終了マーカーに連動して `alert` / `deletion` を配信中のみ送信し、`comment` は `twitch_config.json` の `feed_log.record_off_stream_comments` をリロードなしで反映するため配信外でも `POST /api/feed-log` へ送信します（記録可否と `off_stream` 印の付与はサーバー側で判定）。リロード時は `GET /api/feed-log/status` からセッション状態を復元します。
+   - 各コメント記録に `platform`（ツイキャス時は `movie_id`）が付与され、ツイキャス配信の開始・枠切替・終了境界も `kind: "movie"` として記録されます。
+3. **[js/translator-jimaku.js](js/translator-jimaku.js)**
+   - **多段翻訳パイプライン（`convertCommentToJapanese`）**:
+     - **ステージ 0-A**: Chrome で直接開いている場合は `window.Translator` / `window.LanguageDetector` でオンデバイス翻訳。
+     - **ステージ 0-B**: OBS ブラウザソース（CEF）時は OBS WebSocket（`realm: 'obs-chrome-translate-v1'`）経由で Chrome 側 `jimakuChan-auto-lang` 拡張へ `CHROME_TRANSLATE_REQ` を送り、`CHROME_TRANSLATE_RES` を受信。
+     - **ステージ 1〜3（フォールバック）**: メモリキャッシュ（200 件）＋配信スラング辞書 → ブラウザ直接 Google 翻訳（429 時は 60 秒クールダウン） → `POST /api/translate` → MyMemory API。
+   - 外国語コメント翻訳時、OBS WebSocket と `POST /api/subtitle/lang` の両方で字幕ちゃんの翻訳先言語を切り替え、5 分無発言で英語（`en`）に自動復帰します（`notifyForeignCommentToJimakuChan()`）。
+4. **[js/voicevox-tts.js](js/voicevox-tts.js)**
+   - ローカル VOICEVOX Engine（`127.0.0.1:50021` 直接または `/api/voicevox/*` 経由）で音声合成再生キューを実行し、読み上げ開始・5 秒ハートビート・完了・ページ離脱時に `POST /api/tts/state` へ best-effort で通知します。
+5. **[js/feed-renderer.js](js/feed-renderer.js)**
+   - プラットフォーム識別バッジ（Twitch / YouTube / ツイキャス）の SVG 生成、コメント／アラートカード描画、テスト発火（`runTestTrigger`）を担当します。ツイキャスのアバターは `from_user.image` を使用し、欠落時は頭文字アバターへフォールバックします。
 6. **[js/twitch-client.js](js/twitch-client.js)**
-   * Twitch IRC WebSocket と Twitch EventSub WebSocket の同時接続および横断的な重複排除（チャネポ・ビッツ・継続サブスクの通常チャット混入防止、および IRC `USERNOTICE` と EventSub の二重発火防止）。
+   - Twitch IRC WebSocket と Twitch EventSub WebSocket の同時接続および横断重複排除を担当します。
 7. **[js/youtube-poller.js](js/youtube-poller.js)**
-   * 2秒間隔で `/api/youtube/poll` をポーリング（初回 `since=-1` でリロード前の過去コメント再読み上げを防止）。
+   - 2 秒間隔で `/api/youtube/poll` をポーリング（初回 `since=-1` で過去コメント再読み上げを防止）。
 8. **[js/twitcasting-poller.js](js/twitcasting-poller.js)**
-   * 5秒間隔で `/api/twitcasting/poll` をポーリング（初回 `since=-1` でリロード前の過去コメント再読み上げを防止）。サーバー側 (`server/twitcasting_chat.py`) は非配信時15秒間隔・配信中30秒間隔で `current_live` を確認し、配信中のみ5秒間隔で `comments` を差分取得（`slice_id`）します。
+   - 5 秒間隔で `/api/twitcasting/poll` をポーリング（初回 `since=-1`）。サーバー側（`server/twitcasting_chat.py`）は非配信時 15 秒・配信中 30 秒間隔で `current_live` を確認し、配信中のみ 5 秒間隔で `comments` を差分取得（`slice_id`）します。
 9. **[js/streamer-mode.js](js/streamer-mode.js)**
-   * `?mode=streamer` で開いた場合のみ有効化される配信者向け監視・緊急操作コントローラ（通常モード時は先頭で即 return し完全に不活性）。
-   * `state-settings.js` の単一切り替え点 `VIEWER_MODE` により、VOICEVOX 読み上げ・FeedLog 記録・字幕ちゃん連動・Chrome 拡張翻訳ブリッジ・ブラウザ直接翻訳・設定書き込み・BroadcastChannel 同期・ステータス上書き・ユーザー台帳更新・リモートコマンド実行をすべて抑止し、OBS 側オーバーレイとの同時起動でも二重読み上げやログ重複を起こしません。
-   * 最大300件のスクロールバック可能なタイムライン（未読カウンタ付き「最新へ戻る」、単一既読ライン、「イベントのみ」フィルタ、翻訳文＋原文併記、CLEARMSG/CLEARCHAT 削除マーク、`hype_train` / `stream.online` / `stream.offline` 表示）と、OBS WebSocket 共用接続によるステータスヘッダー（ON AIR/OFFLINE・経過時間・現在シーン・縦型出力・接続状態ドット・ドロップ警告）および折りたたみ式緊急操作ドロワー（離席トグル・2段階確認付き中断用シーン切替・チェックボックス付きモーダル確認による緊急配信停止）を提供します。
-   * 中断用シーン切替ボタンは `shared/env-config.local.js` の `OBS_SCENE_NAMES.intermission` にシーン名を設定した場合のみ表示されます（既定は空文字で非表示）。
-
-## 配信者モード（`?mode=streamer`）の使い方
-
-iPad などの別端末ブラウザから `https://<MacのLAN IP>:8443/CommentViewer/index.html?mode=streamer`（または `http://localhost:8080/CommentViewer/index.html?mode=streamer`）を開くと、配信画面には映さない配信者本人向けのダークテーマ画面として起動します。
-
-* 既存の OBS ブラウザソース（`?mode=streamer` なし、または `?theme=comic&hud=0`）と同時に開いても、配信者モード側からは読み上げ・FeedLog 送信・字幕連動・設定保存が一切発生しません。
-* 公開単体構成（Controller 拡張未導入・中断用シーン未設定・離席 API 無効構成）でもエラーにならず、未対応の UI は自動的に非表示になります。
-
-## セットアップ（配布パッケージ利用時）
-
-このパッケージは同梱のウィジェットサーバー（Python 3、標準ライブラリのみ）を使います。
-
-1. `twitch_config.example.json` を `twitch_config.json` にコピーし、以下を記入します。
-   * `client_id` / `client_secret`: [Twitch 開発者コンソール](https://dev.twitch.tv/console) で作成したアプリの値。アプリの OAuth リダイレクト URL には `http://localhost:8080/api/twitch/callback` を登録してください。
-   * `channel_name`: 自分の Twitch チャンネル名
-   * `obs_password`: OBS WebSocket のパスワード（OBS の「ツール → WebSocket サーバー設定」で設定したもの）
-2. パッケージのルートで `python3 server.py` を実行し、サーバーを起動します（http://localhost:8080 で待ち受けます）。
-3. OBS のソースに「ブラウザ」を追加し、URL に `http://localhost:8080/CommentViewer/` を指定します。
-4. 初回は CommentViewer の管理ページ（`http://localhost:8080/CommentViewer/settings.html`）にある認可ボタンから Twitch 認可を行います。認可が完了するとコメント表示とアラート（EventSub）、および同画面からの Twitch タイトル・カテゴリ確認・検索・変更が有効になります。
-5. 任意機能:
-   * 読み上げ: VOICEVOX Engine を起動し、`twitch_config.json` の `viewer_settings`（`tts_enabled` / `speaker_id` 等）を調整します。
-   * YouTube Live 連携（チャット取得）: `youtube_handle`（または `youtube_video_id`）を設定します。
-   * YouTube 枠作成（API 連携・任意）: Google Cloud Console で取得した OAuth クライアント JSON をルート直下に `youtube_api_client_secret.json` として配置し、`http://localhost:8080/CommentViewer/settings.html` から Google 認可・紐付け先ストリーム選択・枠作成（任意カテゴリ指定対応）を行えます（詳細はリポジトリの `docs/youtube_live_setup.md` を参照。ファイル未配置時は不活性のままです）。
-   * ツイキャス（TwitCasting）連携（任意）:
-     1. [ツイキャス開発者ページ](https://twitcasting.tv/developer.php) でアプリを新規登録し、**Callback URL** に `http://localhost:8080/api/twitcasting/callback` を設定します（ポートを変更している場合は `8080` を該当ポートに読み替えてください）。
-     2. 発行された Client ID と Client Secret を `twitch_config.json` の `twitcasting_client_id` / `twitcasting_client_secret` に記入し、`python3 server.py` を起動します。
-     3. PC 上のブラウザで `http://localhost:8080/CommentViewer/settings.html` を開き、「🔵 ツイキャス（TwitCasting）接続設定」の **「🔑 ツイキャス認可 / 再認可」** をクリックして認可を完了します（認可アカウントの `screen_id` が `twitcasting_user_id` へ自動補完されます）。
-     4. ツイキャスのアクセストークン有効期限は約180日（リフレッシュトークンなし）です。期限が14日以内になるか失効した場合は管理ページに警告が表示されるため、「🔑 ツイキャス認可 / 再認可」から再認可してください。
-     5. ツイキャス単体配信でコメントログ（`logs/feed-YYYYMMDD.jsonl`）を残したい場合は、`twitch_config.json` の `feed_log.record_off_stream_comments` を `true` に設定してください（各コメントに `platform` と `movie_id`、枠境界に `kind: "movie"` が記録されます）。
-     6. 初回対応範囲外: コメント投稿・削除などの書き込み系 API、WebHook/Realtime 受信、アイテム（ギフト）専用アラート、合言葉配信・保護配信。
-   * 字幕ちゃん連動・Chrome 内蔵翻訳ブリッジ: 同梱の `jimakuChan-auto-lang` 拡張を Chrome に読み込み、字幕ちゃんのページを開いておきます（手順は `jimakuChan-auto-lang/README.md` を参照）。
-6. トラブルシューティング（TLS 証明書ストア警告が出る場合）:
-   * 通常は追加パッケージなしで動作しますが、環境によってサーバー起動ログに `[TLS WARNING]` や `CERTIFICATE_VERIFY_FAILED` が出る場合は、macOS（python.org 版 Python）では `Install Certificates.command` を実行するか、`pip3 install certifi` または環境変数 `SSL_CERT_FILE` で CA バンドル（`.pem`）を指定してください。
+   - `?mode=streamer` 時のみ有効化される監視・緊急操作コントローラ（通常モード時は即 return）。最大 300 件のスクロールバック・未読カウンタ・単一既読ライン・イベントフィルタ・OBS ステータスヘッダー・折りたたみ式緊急操作ドロワー（離席トグル・2 段階確認付き中断シーン切替・確認モーダル付き緊急配信停止）を提供します。

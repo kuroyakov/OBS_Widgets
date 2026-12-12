@@ -47,6 +47,7 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
         # 初期状態 (ticker-v0.1.0, twitch-audio-panner-v0.1.0)
         for rel in (
             "LICENSE",
+            "docs/COMMON_SETUP.md",
             "Ticker/info.html",
             "Ticker/README.md",
             "PngTuber/index.html",

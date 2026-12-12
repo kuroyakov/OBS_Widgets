@@ -1,0 +1,156 @@
+# 共通セットアップガイド（OBS Widgets）
+
+複数のウィジェットで共通して使用する基本手順をまとめています。各ウィジェットの `README.md` から必要に応じて参照してください。
+
+## 目次
+
+1. [配布 ZIP の展開](#1-配布-zip-の展開)
+2. [OBS ブラウザソースの追加と基本設定](#2-obs-ブラウザソースの追加と基本設定)
+3. [OBS WebSocket の有効化とパスワード設定](#3-obs-websocket-の有効化とパスワード設定)
+4. [ローカル統合サーバー（`python3 server.py`）の起動と API トークン確認](#4-ローカル統合サーバーpython3-serverpyの起動と-api-トークン確認)
+5. [LAN 経由（iPad 等）での HTTPS アクセス手順](#5-lan-経由ipad-等での-https-アクセス手順)
+6. [Chrome 拡張機能の読み込み手順（`chrome://extensions`）](#6-chrome-拡張機能の読み込み手順chromeextensions)
+
+---
+
+## 1. 配布 ZIP の展開
+
+配布 ZIP（`<package>-vX.Y.Z.zip`）を任意のフォルダへそのまま展開してください。
+
+```text
+<展開先フォルダ>/
+├── <WidgetDir>/         # 各ウィジェット本体（例: CommentViewer/, Ticker/ など）
+├── shared/              # 共通設定・通信スクリプト（相対パス ../shared/ で参照）
+├── docs/                # 共通セットアップガイド等
+├── server.py            # ローカル統合サーバー（サーバー同梱パッケージのみ）
+├── server/              # サーバーモジュール群（サーバー同梱パッケージのみ）
+└── LICENSE
+```
+
+> **重要**: `<WidgetDir>/` だけを取り出して別フォルダへ移動すると、HTML が相対参照している `../shared/` が読み込めず動作しません。展開されたフォルダ構成を保ったまま配置してください（わんコメ用テンプレートの `EndRoll/` のみ配置ルールが異なります）。
+
+---
+
+## 2. OBS ブラウザソースの追加と基本設定
+
+1. OBS Studio の「ソース」パネルで **「＋」→「ブラウザ」** を選択し、任意の名前を付けて作成します。
+2. 対象ウィジェットの指定方法に合わせて入力します。
+   - **ローカルファイル指定のウィジェット**: 「ローカルファイル」にチェックを入れ、「参照」から該当の `.html` ファイルを選択します。
+     - **注意**: 「ローカルファイル」にチェックを入れた状態では、ファイルパス末尾に `?channel=...` などの URL パラメータは付けられません。URL パラメータを使いたい場合は、チェックを外して `file:///...` または `http://localhost:8080/...` の URL 形式で指定してください。
+   - **ローカルサーバー経由のウィジェット**: 「ローカルファイル」のチェックを外したまま、URL 欄に `http://localhost:8080/...` を入力します。
+3. **幅 / 高さ**: 各ウィジェットの `README.md` に記載された推奨サイズ（多くは `1920` × `1080`）を設定します。
+4. **「表示されていないときにソースをシャットダウンする」**:
+   - 各ウィジェットの `README.md` に特別な指定がある場合（例: 裏で集計・待機が必要な場合）は、指示に従ってチェックを外してください。
+5. **OBS 上でウィジェットの画面をクリック・キー操作したい場合**:
+   - ソース一覧で対象のブラウザソースを右クリックし、**「対話 (操作)」** を開くと、クリックやキーボード入力（`H` キーによるモニター非表示切替、`T` キーによるテスト発火など）が行えます。
+
+---
+
+## 3. OBS WebSocket の有効化とパスワード設定
+
+OBS と連携するウィジェット（シーン連動・BGM 自動ダッキング・音声コマンド・Chrome 翻訳ブリッジ等）では、OBS Studio 28 以降に標準搭載されている **obs-websocket** を有効にします。
+
+### 手順
+
+1. OBS Studio の上部メニューから **「ツール」→「WebSocket サーバー設定」** を開きます。
+2. **「WebSocket サーバーを有効にする」** にチェックを入れます。
+3. **サーバーポート** は既定の `4455` のままにします。
+4. **「認証を有効にする」** にチェックを入れ、任意のパスワードを設定して「OK」を押します（LAN 経由利用時は必須、同一 PC 内のみでも設定を推奨します）。
+5. 設定したパスワードを、パッケージ内の設定ファイルへ記入します。
+
+### パスワードの記入先（2 通り）
+
+| 記入先 | 対象ウィジェット | 手順 |
+| --- | --- | --- |
+| `shared/env-config.local.js` | サーバー不要ウィジェット / 全般 | `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に記入 |
+| `twitch_config.json` | サーバー同梱ウィジェット（`CommentViewer` 等） | `twitch_config.example.json` を `twitch_config.json` にコピーし、`obs_password` に記入 |
+
+- 両方に設定がある場合、サーバー側の処理では `twitch_config.json` の `obs_password` が優先され、未設定時は `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` が自動的にフォールバック参照されます。
+- OBS 側でパスワード認証を無効にしている場合（同一 PC 限定）は、パスワード欄を空文字 `""` のままにできます。
+
+### シーン名・ソース名・フィルタ名の上書き
+
+OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`、`BGM`、`Fade In` / `Fade Out`、`Desktop Audio` 等）と異なる場合は、`shared/env-config.local.js` 内のコメントアウト例に従って必要なキーだけ上書きできます。
+
+---
+
+## 4. ローカル統合サーバー（`python3 server.py`）の起動と API トークン確認
+
+### 起動手順
+
+1. ターミナル（Windows の場合はコマンドプロンプトまたは PowerShell）を開き、展開したパッケージのルートフォルダへ移動します。
+2. 以下を実行してサーバーを起動します（Python 3 標準ライブラリのみで動作し、`pip install` は不要です）。
+   ```bash
+   python3 server.py
+   ```
+   （Windows で `python3` が見つからない場合は `py -3 server.py` または `python server.py` を使用してください。）
+3. `http://localhost:8080` で待ち受けが開始されれば起動完了です。ウィジェット利用中はターミナルを閉じずに起動したままにしてください（終了は `Ctrl+C`）。
+
+### 待ち受けポートを変更する場合
+
+他のアプリとポート `8080` が競合する場合は、環境変数 `OBS_WIDGETS_PORT` を指定して起動します。
+
+```bash
+# macOS / Linux
+OBS_WIDGETS_PORT=18080 python3 server.py
+```
+
+ポートを変更した場合、Chrome 拡張（`jimakuChan-auto-lang`）のオプション画面や `shared/env-config.local.js` の `SERVER_PORT` にも同じポート番号を設定してください。
+
+### API トークン（`X-Widget-Token`）の確認方法
+
+Chrome 拡張機能や iPad（LAN 経由）からサーバー API を呼び出す際に必要となる認証トークンです（初回起動時に自動生成され、`twitch_config.json` の `api_token` に保存されます）。
+
+- **確認方法 1（推奨・簡単）**: `python3 server.py` を起動した状態で、配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開きます。表示された JSON の `api_token` の値をコピーしてください。
+- **確認方法 2**: パッケージ直下の `twitch_config.json` をテキストエディタで開き、`api_token` の値をコピーします。
+
+> 同一 PC のブラウザから `http://localhost:8080/...` のウィジェット画面を直接開く場合は、API トークンの手動入力は不要です。
+
+### トラブル: `[TLS WARNING]` や `CERTIFICATE_VERIFY_FAILED` が出る場合
+
+通常は追加パッケージなしで動作しますが、macOS（python.org 版 Python）などで証明書ストアの警告が出る場合は、以下のいずれかを実施してください。
+
+- macOS の `/Applications/Python 3.x/Install Certificates.command` を実行する
+- `pip3 install certifi` を実行する
+- 環境変数 `SSL_CERT_FILE` に有効な CA バンドル（`.pem`）のパスを指定して起動する
+
+---
+
+## 5. LAN 経由（iPad 等）での HTTPS アクセス手順
+
+iPad の Safari など同一 LAN 上の別端末からウィジェット（配信者モードや編集ページ等）を開く場合は、HTTPS（既定ポート `8443`）と API トークン認証が必要です。
+
+> **セキュリティ注意**:
+> - LAN 経由で利用する場合は、OBS 側の WebSocket サーバー設定で**パスワード認証を必ず有効**にしてください。
+> - ポート `8443` はルーターのポート開放等でインターネット側へ公開せず、信頼された自宅 LAN 内でのみ使用してください。
+
+### 手順
+
+1. 展開したパッケージのルート直下に `certs/` フォルダを作り、`certs/tls-cert.pem` と `certs/tls-key.pem` を配置します（両ファイルが存在する場合のみ、サーバーがポート `8443` の HTTPS リスナーを自動起動します）。
+   - **`mkcert` を使う場合（推奨）**:
+     ```bash
+     mkdir -p certs
+     mkcert -cert-file certs/tls-cert.pem -key-file certs/tls-key.pem localhost 127.0.0.1 <ホスト名>.local <PCのLAN IP>
+     ```
+   - **`openssl` で自己署名証明書を作る場合**:
+     ```bash
+     mkdir -p certs
+     openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+       -keyout certs/tls-key.pem -out certs/tls-cert.pem \
+       -subj "/CN=localhost"
+     ```
+2. `python3 server.py` を起動（または再起動）し、起動ログにポート `8443` の待ち受けが表示されることを確認します。
+3. 別端末のブラウザから `https://<PCのLAN IP または ホスト名.local>:8443/...` を開きます。
+4. 認証を求められたら、[セクション 4](#api-トークンx-widget-tokenの確認方法) で確認した API トークンを入力します。
+
+---
+
+## 6. Chrome 拡張機能の読み込み手順（`chrome://extensions`）
+
+パッケージ同梱の Chrome 拡張機能（`jimakuChan-auto-lang/` など）を導入する手順です。
+
+1. Google Chrome でアドレスバーに `chrome://extensions` と入力して開きます。
+2. 画面右上の **「デベロッパーモード」** を ON にします。
+3. 左上に表示される **「パッケージ化されていない拡張機能を読み込む」** をクリックします。
+4. 展開したパッケージ内の対象拡張フォルダ（例: `jimakuChan-auto-lang/`）を選択して読み込みます。
+5. 拡張機能の設定（ポート番号や API トークン等）が必要な場合は、拡張機能カードの **「詳細」→「拡張機能のオプション」** を開いて値を入力・保存します。
