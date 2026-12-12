@@ -51,7 +51,8 @@ flowchart LR
 | `obs_input_name` | 計測対象の OBS 音声ソース名（空文字で自動選択。旧キー `mic_device_name` も受理） | `""` |
 | `obs_ws_host` / `obs_ws_port` / `obs_ws_password` | OBS WebSocket 接続先の上書き（未設定時は `127.0.0.1` / `4455` / `twitch_config.json` または `env-config.local.js`） | 省略可 |
 | `open_threshold` / `close_threshold` | 口を開く／閉じる正規化音量しきい値（`0.0`〜`1.0`） | `0.05` / `0.025` |
-| `dip_close_ratio` | 発話中の音節切れ目で一瞬閉じる感度（`0.0`〜`0.98`、`0` で無効。コンプレッサー適用時は `0.85` 前後推奨） | `0.82` |
+| `crosstalk_margin_db` | 複数アバター運用時のクロストーク抑制マージン（dB、`0.0`〜`24.0`、`0.0` で無効。`settings.html` からも調整可） | `0.0` |
+| `dip_close_ratio` | 発話中の音節切れ目で一瞬閉じる感度（`0.0`〜`0.98`、`0` で無効。コンプレッサー適用時は `0.85` 前後推奨、`pngtuber_config.json` 直接編集） | `0.82` |
 | `min_open_ms` / `min_closed_ms` | 口を開いてから／閉じてからの最小維持時間（ms） | `80` / `45` |
 | `blink_min_ms` / `blink_max_ms` | 瞬き間隔の下限／上限（ms） | `2200` / `5500` |
 | `poll_ms` | SSE 非対応・エラー時フォールバック用ポーリング間隔（ms） | `120` |
@@ -64,7 +65,7 @@ flowchart LR
   - OBS Studio で WebSocket サーバーが有効（ポート `4455`）で、`shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` が一致しているか確認してください。
   - OBS 側で対象マイクがミュートになっていると即座に口を閉じる仕様です。`?debug=1` で `device_connected` とレベル値を確認してください。
 - **口が開きっぱなしになる**:
-  - コンプレッサー等を強くかけている場合は、`settings.html` で `open_threshold` / `close_threshold` や `dip_close_ratio`（`0.85` 前後）を調整してください。
+  - コンプレッサー等を強くかけている場合は、`settings.html` で `open_threshold` / `close_threshold` を調整するか、`pngtuber_config.json` を直接編集して `dip_close_ratio`（`0.85` 前後、`settings.html` には設定 UI がありません）を調整してください。
 
 ---
 

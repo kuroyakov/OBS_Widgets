@@ -62,5 +62,5 @@ twitch-audio-panner/
 - **[popup.html](popup.html)** / **[popup.css](popup.css)**: ポップアップ UI のマークアップとスタイルを分離。デザイン変更時は `popup.css` のみを編集します。
 - **[js/rotary-and-utils.js](js/rotary-and-utils.js)**: ドラッグ・ダブルクリックリセット・ホイール微調整に対応したロータリーノブ制御（`setupRotaryControl`）、LUFS メーター表示更新（`updateTrackMeterUI`、`setLufsDisplay`）、周波数・ゲインのフォーマット関数群。
 - **[popup.js](popup.js)**: 音声再生中タブの検出、チャンネルストリップ UI 構築、Solo / Mute、聖徳太子モード（自動 L/R 定位分散＋-15 LUFS 自動ゲイン調整）、Pre 1973 EQ モーダル連携。
-- **[content.js](content.js)**: ページ内の `<video>` / `<audio>` 要素を `AudioContext` に接続し、`Input Trim → HPF → Low Shelf → Mid Peaking → High Shelf (12kHz) → StereoPanner → Master Gain → AnalyserNode` の処理チェーンを構築します。
+- **[content.js](content.js)**: ページ内の `<video>` / `<audio>` 要素を `AudioContext` に接続し、`Source → HPF → Low Shelf → Mid Peaking → High Shelf (12kHz) → Gain → StereoPanner → Destination` の処理チェーンを構築します（`High Shelf` 出力から `AnalyserNode` へ分岐し、Post-EQ / Pre-Gain のラウドネスを計測）。
 - **[background.js](background.js)**: タブのリロードや同一オリジン内遷移時に `chrome.storage.session` からパン・音量・EQ 設定を自動復元し（保存時のオリジン一致時のみ注入、マスター音量・ミュート状態は `chrome.storage.local` に保持）、タブを閉じると設定をクリーンアップします。
