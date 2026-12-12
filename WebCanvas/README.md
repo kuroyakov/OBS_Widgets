@@ -1,49 +1,89 @@
-# `WebCanvas/` — スプラ解説・画面注記ペン (Telestrator)
+# `WebCanvas/` — 画面注記ペン（Telestrator）
 
-iPad の Safari から OBS の映像ソースをキャプチャしながら、Apple Pencil や指でペン・矢印・四角・楕円を描き込み、OBS の透過ブラウザソース (`overlay.html`) にリアルタイムで重ね合わせる注記ツールです。
+iPad の Safari やブラウザから OBS の映像ソースをキャプチャしながら、Apple Pencil・指・マウスでペン・矢印・四角・楕円を描き込み、OBS の透過ブラウザソース（`overlay.html`）にリアルタイムで重ね合わせる注記ツールです。
 
-## ファイル構成と主な責務
+## 動作前提・構成イメージ
+
+- **必須環境**: OBS Studio 28+（**obs-websocket 有効化が必須**）
+- **iPad など別端末から描く場合（推奨）**: Python 3（同梱の `python3 server.py`、標準ライブラリのみ）＋ HTTPS 証明書（`certs/tls-cert.pem` / `certs/tls-key.pem`）
+- **同一 PC 内のみで利用する場合**: Python サーバー不要（ローカルファイルで完結可）
+
+```mermaid
+flowchart LR
+  Pad["iPad / ブラウザ<br/>WebCanvas/pad.html<br/>(背景キャプチャ・ペン/図形描画)"] -->|"HTTPS :8443 (/obs-ws)<br/>または OBS WebSocket :4455"| OBS["OBS Studio<br/>(obs-websocket:4455)"]
+  OBS -->|"BroadcastCustomEvent"| Overlay["WebCanvas/overlay.html<br/>(OBS ブラウザソース 1920x1080)"]
+```
+
+## セットアップ（配布パッケージ利用時）
+
+> 配布 ZIP の展開・OBS WebSocket の有効化・サーバー起動・API トークン確認・LAN 経由 HTTPS の共通手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
+
+### 1. OBS WebSocket を有効にし、パスワードを設定する
+
+1. OBS Studio の **「ツール → WebSocket サーバー設定」** で WebSocket サーバーを有効にします（既定ポート `4455`）。
+   - **セキュリティ注意**: iPad 等から LAN 経由（HTTPS ポート `8443` / `/obs-ws` トンネル）で利用する場合は、**OBS 側でパスワード認証を必ず有効**にし、ポート `8443` をインターネット側へ公開せず自宅 LAN 内のみで使用してください。
+2. パッケージ直下の `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に OBS 側のパスワードを記入します。
+
+### 2. 利用パターンに合わせて起動・配置する
+
+#### パターン A: iPad など別端末から描画する場合（推奨）
+
+1. [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) に従い、パッケージ直下へ `certs/tls-cert.pem` と `certs/tls-key.pem` を配置します（`mkcert` 推奨）。
+2. パッケージ直下で `python3 server.py`（macOS では `WebCanvas/start.command` でも可）を起動します。
+3. OBS で **ブラウザソース** を追加し、以下を設定します（「ローカルファイル」は OFF）。
+   - **URL**: `http://localhost:8080/WebCanvas/overlay.html`
+   - **幅 / 高さ**: `1920` × `1080`
+4. iPad の Safari で `https://<PCのホスト名>.local:8443/WebCanvas/pad.html`（または `https://<PCのLAN IP>:8443/WebCanvas/pad.html`）を開きます。
+5. 初回アクセス時に API トークン入力モーダル（またはツールバーの **🔑 ボタン**）が表示されたら、配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開いて確認した `api_token` を入力し、**「適用して再接続」** を押します。
+
+#### パターン B: 同一 PC 内のブラウザのみで描画する場合（サーバー不要）
+
+1. OBS で **ブラウザソース** を追加し、**「ローカルファイル」** にチェックを入れて `WebCanvas/overlay.html`（幅 `1920` × 高さ `1080`）を指定します。
+2. PC のブラウザで `WebCanvas/pad.html` を直接開きます。
+
+### 3. 動作確認
+
+- `pad.html` の接続ステータスが「接続完了」になり、プルダウンから映像ソースを選択して背景が表示され、線を 1 本引いたときに OBS 側の `overlay.html` へリアルタイム描画されれば完了です。
+
+## 使い方・カスタマイズ
+
+- **スマート映像ソース選択**: 既定で **`🎯 映像のみ`** フィルタが有効になっており、BGM・マイク・オーバーレイ・PNGTuber アバター（`PNGTUBER_SOURCE_NAME` 指定ソース）を除外してゲーム画面などの映像ソースだけを表示します。ボタン押下で全ソース表示へ切り替えられます。
+- **お気に入りピン留め（`☆` / `★`）**: よく使うソースを選択して `☆` をタップすると `★` として `localStorage` に保存され、次回以降もプルダウン最上部に固定されます。
+- **描画時の背景自動ロック**: 何も描いていないときは 1 秒おきに背景スクリーンショットを自動更新します（`🔄 自動`）。1 画描くと自動で背景更新がロックされ静止画上で解説でき、**`🗑️`（全消去）** で自動更新に戻ります。`📸` で手動更新も可能です。
+- **ツールバー**: ペン（`✏️`）・矢印（`➔`）・四角（`□`）・楕円（`○`）、太さ（細 / 中 / 太）、カラーパレット（4 色）、元に戻す（`↩️`）・やり直す（`↪️`）・全消去（`🗑️`）。
+
+## トラブル切り分け
+
+- **iPad から開けない / OBS に接続できない**:
+  - `certs/tls-cert.pem` と `certs/tls-key.pem` が配置され、`python3 server.py` の起動ログにポート `8443` の待ち受けが出ているか確認してください。
+  - アクセス URL が `https://...:8443/WebCanvas/pad.html` であること、および OBS 側でパスワード認証が有効かつ `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` と一致していることを確認してください。
+- **認証エラーになる**:
+  - 配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開き、最新の `api_token` を 🔑 ボタンから再入力してください。
+- **対象の映像ソースがプルダウンに出ない**:
+  - `🎯 映像のみ` フィルタで除外されている場合は、ボタンを押して全ソース表示に切り替えて確認してください。
+
+---
+
+## 開発者向け情報
+
+### ファイル構成と主な責務
 
 ```text
 WebCanvas/
 ├── README.md          # 本ドキュメント
-├── pad.html           # iPad 操作用キャンバス＆ツールバー画面（映像のみ絞り込み・★お気に入りボタン付き）
+├── pad.html           # iPad / ブラウザ操作用キャンバス＆ツールバー画面
 ├── overlay.html       # OBS ブラウザソース用透過キャンバス画面 (1920x1080)
-├── start.command      # サーバー起動ラッパー（server.py を直接起動）
+├── start.command      # macOS 向けサーバー起動ラッパー（server.py を起動）
 ├── css/
-│   ├── pad.css        # iPad ツールバー・カラーパレット・16:9キャンバス枠スタイル
+│   ├── pad.css        # ツールバー・カラーパレット・16:9 キャンバス枠スタイル
 │   └── overlay.css    # OBS 透過オーバーレイ用スタイル
 └── js/
-    ├── shapes.js      # 矢印(先端突き抜け防止)・矩形・楕円の共通Canvas描画関数
-    ├── pad.js         # iPad側タッチ/Apple Pencil入力・映像ソース自動絞り込み・お気に入り管理・OBSスクショ同期
-    └── overlay.js     # OBS側 BroadcastCustomEvent 受信＆リアルタイム描画 (shared/obs-client.js 使用)
+    ├── shapes.js      # 矢印（先端突き抜け防止）・矩形・楕円の共通 Canvas 描画関数
+    ├── pad.js         # タッチ/Apple Pencil 入力・映像ソース絞り込み・お気に入り管理・OBS スクショ同期
+    └── overlay.js     # OBS 側 BroadcastCustomEvent 受信＆リアルタイム描画 (shared/obs-client.js 使用)
 ```
 
-## 使い方・機能仕様
+### 動作の仕組み
 
-1. **OBS 側設定**:「ブラウザ」ソースを追加し、URL に `http://localhost:8080/WebCanvas/overlay.html`、幅 `1920`・高さ `1080` を指定します。
-2. **iPad 側操作**: `https://<Macのホスト名>.local:8443/WebCanvas/pad.html`（または `https://<MacのIP>:8443/WebCanvas/pad.html`）を開きます（LAN 経由の接続には TLS ポート `8443` / HTTPS が必要です）。
-   * **スマート映像ソース選択**: デフォルトで **`🎯 映像のみ`** フィルタが有効になっており、BGM・マイク・ブラウザオーバーレイ・PNGTuberアバター（`PNGTUBER_SOURCE_NAME` で指定したソース）を除外して、ゲーム画面等の映像キャプチャソース（`🎮`）だけをプルダウンに表示します。
-   * **お気に入りピン留め (`☆` / `★`)**: よく使うソースを選んで `☆` をタップすると `★` お気に入りとして `localStorage` に保存され、次回以降も常にプルダウン最上部に固定表示されます（`🎯 映像のみ` ボタンをタップすると `📋 全ソース` 表示へいつでも切り替えられます）。
-   * **描画時の背景自動ロック**: 画面上に何も描かれていない時は1秒おきに選択ソースのスクリーンショットを自動取得して背景に表示します。ペンや矢印を1画描くと自動的に背景更新が「🔒 ロック」され、静止画の上で解説を行えます。「🗑️ 全消去」すると再び自動同期に戻ります。
-
-## セットアップ（配布パッケージ利用時）
-
-1. `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に OBS WebSocket のパスワードを記入します（OBS の「ツール → WebSocket サーバー設定」で設定したもの）。
-   * **セキュリティ注意**: TLS（ポート `8443`）および `/obs-ws` トンネルを利用する場合は、LAN 内の未認証クライアントによる操作を防ぐため **OBS 側の WebSocket サーバー設定でパスワード認証を必ず有効にしてください**。また、ポート `8443` をルーターのポート開放等でインターネット側へ公開せず、信頼された自宅 LAN 内でのみ使用してください。
-2. **iPad など別端末から描画する場合（推奨）**:
-   - iPad の Safari など別端末から開くには HTTPS（ポート `8443`）が必要です。サーバーはパッケージ直下に `certs/tls-cert.pem` と `certs/tls-key.pem` が存在するときだけポート `8443`（HTTPS）を起動します。事前にいずれかの方法で証明書を作成してください：
-     * **`mkcert` を使う場合（推奨）**:
-       ```bash
-       mkdir -p certs
-       mkcert -cert-file certs/tls-cert.pem -key-file certs/tls-key.pem localhost 127.0.0.1 <PCのホスト名>.local <PCのIPアドレス>
-       ```
-     * **`openssl` で自己署名証明書を作る場合**:
-       ```bash
-       mkdir -p certs
-       openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
-         -keyout certs/tls-key.pem -out certs/tls-cert.pem \
-         -subj "/CN=localhost"
-       ```
-   - 証明書を配置したら、パッケージ直下で `python3 server.py`（macOS では `WebCanvas/start.command` でも可）を起動し、上記「使い方・機能仕様」のとおり OBS 側で `http://localhost:8080/WebCanvas/overlay.html`、iPad 側で `https://<PCのホスト名>.local:8443/WebCanvas/pad.html` を開きます。
-3. **同一 PC 内のブラウザのみで描画する場合**: サーバーを起動せず、OBS のブラウザソースでローカルファイルの `WebCanvas/overlay.html`（幅 1920・高さ 1080）、ブラウザで `WebCanvas/pad.html` を直接開くことでも動作します。
+- HTTPS で開かれた `pad.html` は `shared/env-config.js` により混合コンテンツ回避のため `wss://<host>:8443/obs-ws` トンネル経由で OBS WebSocket へ接続し、描画データを `BroadcastCustomEvent` で `overlay.html` へ配信します。
+- `overlay.html` は `shared/obs-client.js` で OBS WebSocket に常時接続し、受信した描画命令を 1920×1080 透過キャンバスへ即座に反映します。

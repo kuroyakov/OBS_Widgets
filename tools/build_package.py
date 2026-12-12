@@ -39,7 +39,7 @@ PACKAGES = {
         "shared": [],
         "extra": [],
         "title": "Clock（日付・デジタル時計ウィジェット）",
-        "summary": "OBS の配信画面隅に配置する、日付・曜日・現在時刻（秒付き）のデジタル時計オーバーレイです。",
+        "summary": "OBS の配信画面隅に配置する、日付・曜日・現在時刻（hh:mm）のデジタル時計オーバーレイです。",
         "runtime": "Python サーバー不要（OBS のブラウザソースでローカルファイル `Clock/Date.html` を指定）",
         "readme": "Clock/README.md",
     },
