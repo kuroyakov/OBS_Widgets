@@ -33,7 +33,7 @@ flowchart LR
    - `KeyboardVisualizer/keyboard.html` を Google Chrome で開き、MIDI デバイスへのアクセス許可を求められたら「許可」します。
    - 画面上のステータスで **MIDI** が接続済み、**OBS** が接続済みになっていることを確認します。
 4. **動作確認**:
-   - MIDI キーボードを弾き、Chrome 側の `keyboard.html` と OBS 側の `viewer.html` の両方で鍵盤が光り、和音を弾くとコード名が表示されれば完了です。
+   - MIDI キーボードを弾き、Chrome 側の `keyboard.html` と OBS 側の `viewer.html` の両方で鍵盤が光れば完了です（初期状態ではコード名表示 `chordDisplay` がオフのため、単体利用時は鍵盤発光のみ表示されます。コード名表示は外部コントロール連携時に有効化できます）。
    - ※ 配信中は Chrome の `keyboard.html` タブを開いたままにしておきます（OBS 側へ配信するのは `viewer.html` のみ）。
 
 ## 使い方・カスタマイズ
