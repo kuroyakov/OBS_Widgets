@@ -32,7 +32,10 @@ jobs:
 
       - name: JS unit tests (node --test)
         run: |
-          mapfile -d '' js_tests < <(git ls-files -z '*.test.js' '*.spec.js' '*_test.js' 'test_*.js' '*.test.mjs' '*.spec.mjs' '*.test.cjs' '*.spec.cjs')
+          mapfile -d '' js_tests < <(git ls-files -z \
+            ':(glob)**/*.test.js' ':(glob)**/*.spec.js' ':(glob)**/*_test.js' ':(glob)**/test_*.js' \
+            ':(glob)**/*.test.mjs' ':(glob)**/*.spec.mjs' ':(glob)**/test_*.mjs' \
+            ':(glob)**/*.test.cjs' ':(glob)**/*.spec.cjs' ':(glob)**/test_*.cjs')
           if [ "${#js_tests[@]}" -gt 0 ]; then
             node --test "${js_tests[@]}"
           fi

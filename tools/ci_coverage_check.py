@@ -297,43 +297,150 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out))
 
 
-def _match_git_ls_files_pattern(test_path: str, pattern: str) -> bool:
-    """git ls-files の単純 pathspec（例: '*.test.js' や 'dir/*.test.js'）に一致するか判定。"""
+def _parse_git_pathspec(token: str) -> Tuple[bool, bool, str]:
+    """git pathspec を (is_exclude, is_glob, pattern) へ分解する。"""
+    if token.startswith(":("):
+        close_idx = token.find(")")
+        if close_idx != -1:
+            magic_part = token[2:close_idx]
+            pattern = token[close_idx + 1 :]
+            magics = {m.strip() for m in magic_part.split(",") if m.strip()}
+            return ("exclude" in magics, "glob" in magics, pattern)
+    if token.startswith(":!") or token.startswith(":^"):
+        return (True, False, token[2:])
+    if token.startswith(":/"):
+        return (False, False, token[2:])
+    return (False, False, token)
+
+
+def _match_git_ls_files_pattern(
+    test_path: str,
+    pattern: str,
+    *,
+    is_glob: bool = False,
+) -> bool:
+    """git ls-files の pathspec に一致するか判定する。
+
+    - is_glob=True (`:(glob)`): `*`/`?` は `/` を跨がず、`**/` で 0 段以上のディレクトリに一致する。
+    - is_glob=False (既定の git pathspec): リポジトリルートからのフル相対パスに対して
+      ディレクトリプレフィックスまたは wildmatch (`*`/`?` は `/` も含む) で判定する。
+      ベースネーム一致にはしない（例: `test_*.js` は `subdir/test_a.js` に一致しない）。
+    """
+    if pattern.startswith(":("):
+        _, parsed_glob, parsed_pat = _parse_git_pathspec(pattern)
+        is_glob = is_glob or parsed_glob
+        pattern = parsed_pat
     norm = _normalize_rel_path(pattern)
-    if "/" not in norm:
-        return fnmatch.fnmatchcase(PurePosixPath(test_path).name, norm)
-    return bool(_glob_to_regex(norm).match(test_path))
+    if not norm or norm == ".":
+        return True
+    has_wild = any(ch in norm for ch in ("*", "?", "["))
+    if not has_wild:
+        return test_path == norm or test_path.startswith(norm.rstrip("/") + "/")
+    if is_glob:
+        return bool(_glob_to_regex(norm).match(test_path))
+    return fnmatch.fnmatchcase(test_path, norm)
 
 
-def _extract_git_ls_files_patterns(block: str) -> Tuple[List[str], List[str]]:
-    """run: ブロック内の git ls-files に渡された (include, exclude) pathspec 群を抽出する。"""
-    includes: List[str] = []
-    excludes: List[str] = []
-    # コメント行を除外した論理行に対して走査する。
-    non_comment_lines: List[str] = []
+_GIT_LS_FILES_HEAD_RE = re.compile(r"git\s+ls-files(?=$|[\s);&|])")
+
+
+def _scan_git_ls_files_arg_strings(line: str) -> List[str]:
+    """1 論理行からクォート・エスケープ・コメントを追跡しつつ `git ls-files` の引数部を抽出する。"""
+    results: List[str] = []
+    n = len(line)
+    i = 0
+    quote: str | None = None
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            break
+        if ch == "g" and (i == 0 or line[i - 1] in (" ", "\t", "(", ";", "&", "|")):
+            m = _GIT_LS_FILES_HEAD_RE.match(line, i)
+            if m is not None:
+                i = m.end()
+                arg_start = i
+                arg_quote: str | None = None
+                paren_depth = 0
+                while i < n:
+                    c = line[i]
+                    if arg_quote is not None:
+                        if arg_quote == '"' and c == "\\" and i + 1 < n:
+                            i += 2
+                            continue
+                        if c == arg_quote:
+                            arg_quote = None
+                        i += 1
+                        continue
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if c in ("'", '"'):
+                        arg_quote = c
+                        i += 1
+                        continue
+                    if c == "#" and (i == arg_start or line[i - 1].isspace()):
+                        break
+                    if c == "(":
+                        paren_depth += 1
+                        i += 1
+                        continue
+                    if c == ")":
+                        if paren_depth == 0:
+                            break
+                        paren_depth -= 1
+                        i += 1
+                        continue
+                    if c in (";", "&", "|"):
+                        break
+                    i += 1
+                results.append(line[arg_start:i])
+                continue
+        i += 1
+    return results
+
+
+def _extract_git_ls_files_patterns(
+    block: str,
+) -> Tuple[List[Tuple[str, bool]], List[Tuple[str, bool]]]:
+    """run: ブロック内の git ls-files に渡された (include, exclude) の (pattern, is_glob) 群を抽出する。"""
+    includes: List[Tuple[str, bool]] = []
+    excludes: List[Tuple[str, bool]] = []
     for logical in _join_continued_lines(block):
         if logical.lstrip().startswith("#"):
             continue
-        non_comment_lines.append(logical)
-    cleaned_block = "\n".join(non_comment_lines)
-    # `< <(git ls-files ...)` や通常行の双方を拾うため、プロセス置換の括弧内も含めて走査する。
-    for match in re.finditer(r"git\s+ls-files\b([^)\n;&|]*)", cleaned_block):
-        tokens = _safe_shlex_split(match.group(1))
-        after_dd = False
-        for tok in tokens:
-            if not after_dd and tok == "--":
-                after_dd = True
-                continue
-            if not after_dd and tok.startswith("-"):
-                continue
-            if not tok:
-                continue
-            if tok.startswith(":!"):
-                excludes.append(tok[2:])
-            elif tok.startswith(":(exclude)"):
-                excludes.append(tok[len(":(exclude)") :])
-            else:
-                includes.append(tok)
+        for arg_str in _scan_git_ls_files_arg_strings(logical):
+            tokens = _safe_shlex_split(arg_str)
+            after_dd = False
+            for tok in tokens:
+                if not after_dd and tok == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and tok.startswith("-"):
+                    continue
+                if not tok:
+                    continue
+                is_exclude, is_glob, pat = _parse_git_pathspec(tok)
+                if not pat:
+                    continue
+                if is_exclude:
+                    excludes.append((pat, is_glob))
+                else:
+                    includes.append((pat, is_glob))
     return includes, excludes
 
 
@@ -446,8 +553,12 @@ def compute_covered_tests(
         if has_dynamic_node_test:
             includes, excludes = _extract_git_ls_files_patterns(block)
             for t in js_tests:
-                if any(_match_git_ls_files_pattern(t, pat) for pat in includes) and not any(
-                    _match_git_ls_files_pattern(t, pat) for pat in excludes
+                if any(
+                    _match_git_ls_files_pattern(t, pat, is_glob=is_glob)
+                    for pat, is_glob in includes
+                ) and not any(
+                    _match_git_ls_files_pattern(t, pat, is_glob=is_glob)
+                    for pat, is_glob in excludes
                 ):
                     covered.add(t)
 

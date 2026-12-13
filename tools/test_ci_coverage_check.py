@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -290,6 +291,182 @@ class TestCiCoverageCheck(unittest.TestCase):
             with redirect_stdout(out2), redirect_stderr(err2):
                 rc2 = ccc.main(["--repo-root", tmp, "--workflow", "checks.yml", "--allowlist", "missing.txt"])
             self.assertEqual(rc2, 2)
+
+    def test_non_glob_vs_glob_pathspec_matching(self):
+        # 既定の非 glob pathspec では `test_*.js` はサブディレクトリの test_sub.js に一致しない
+        self.assertTrue(ccc._match_git_ls_files_pattern("test_root.js", "test_*.js", is_glob=False))
+        self.assertFalse(ccc._match_git_ls_files_pattern("widgets/test_sub.js", "test_*.js", is_glob=False))
+        # 非 glob では `*` が `/` を跨ぐため test_dir/helper.js にも一致する（偽陽性の原因）
+        self.assertTrue(ccc._match_git_ls_files_pattern("test_dir/helper.js", "test_*.js", is_glob=False))
+
+        # `:(glob)` では `**/test_*.js` がルート・サブディレクトリ両方に一致し、test_dir/helper.js には一致しない
+        self.assertTrue(ccc._match_git_ls_files_pattern("test_root.js", "**/test_*.js", is_glob=True))
+        self.assertTrue(ccc._match_git_ls_files_pattern("widgets/test_sub.js", "**/test_*.js", is_glob=True))
+        self.assertTrue(ccc._match_git_ls_files_pattern("a/b/c/test_sub.js", "**/test_*.js", is_glob=True))
+        self.assertFalse(ccc._match_git_ls_files_pattern("test_dir/helper.js", "**/test_*.js", is_glob=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "non_glob.yml").write_text(
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  c:",
+                        "    steps:",
+                        "      - run: |",
+                        "          mapfile -d '' js_tests < <(git ls-files -z 'test_*.js')",
+                        "          node --test \"${js_tests[@]}\"",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            report = ccc.evaluate_workflows(
+                root,
+                [".github/workflows/non_glob.yml"],
+                discovered_tests=["test_root.js", "widgets/test_sub.js"],
+            )
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["workflows"][0]["uncovered"], ["widgets/test_sub.js"])
+
+    def test_extract_git_ls_files_patterns_with_parens_in_quotes(self):
+        block = "\n".join(
+            [
+                "# git ls-files -z ':(glob)**/commented.test.js'",
+                'echo "git ls-files -z \'*.ignored.js\'"',
+                "mapfile -d '' js_tests < <(git ls-files -z \\",
+                "  ':(glob)**/*.test.js' \":(glob)**/test_*.mjs\" \\",
+                "  ':(exclude)ChatCanvas/test/skip.test.js' ':(exclude,glob)**/ignored_*.js') # trailing ) comment",
+                'node --test "${js_tests[@]}"',
+            ]
+        )
+        includes, excludes = ccc._extract_git_ls_files_patterns(block)
+        self.assertEqual(
+            includes,
+            [
+                ("**/*.test.js", True),
+                ("**/test_*.mjs", True),
+            ],
+        )
+        self.assertEqual(
+            excludes,
+            [
+                ("ChatCanvas/test/skip.test.js", False),
+                ("**/ignored_*.js", True),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "checks.yml").write_text(
+                "jobs:\n  c:\n    steps:\n      - run: |\n"
+                + "\n".join(f"          {line}" for line in block.splitlines())
+                + "\n",
+                encoding="utf-8",
+            )
+            discovered = [
+                "ChatCanvas/test/ok.test.js",
+                "ChatCanvas/test/skip.test.js",
+                "sub/test_mod.mjs",
+                "sub/ignored_case.test.js",
+            ]
+            report = ccc.evaluate_workflows(
+                root,
+                [".github/workflows/checks.yml"],
+                discovered_tests=discovered,
+            )
+            self.assertFalse(report["ok"])
+            self.assertEqual(
+                report["workflows"][0]["uncovered"],
+                ["ChatCanvas/test/skip.test.js", "sub/ignored_case.test.js"],
+            )
+
+    def test_production_checks_yml_covers_all_is_js_test_file_variants(self):
+        variants = [
+            "a.test.js",
+            "nested/dir/a.test.js",
+            "a.spec.js",
+            "nested/dir/a.spec.js",
+            "a_test.js",
+            "nested/dir/a_test.js",
+            "test_a.js",
+            "nested/dir/test_a.js",
+            "a.test.mjs",
+            "nested/dir/a.test.mjs",
+            "a.spec.mjs",
+            "nested/dir/a.spec.mjs",
+            "test_a.mjs",
+            "nested/dir/test_a.mjs",
+            "a.test.cjs",
+            "nested/dir/a.test.cjs",
+            "a.spec.cjs",
+            "nested/dir/a.spec.cjs",
+            "test_a.cjs",
+            "nested/dir/test_a.cjs",
+        ]
+        for v in variants:
+            self.assertTrue(ccc.is_js_test_file(v), msg=v)
+
+        report = ccc.evaluate_workflows(
+            REPO_ROOT,
+            [".github/workflows/checks.yml"],
+            discovered_tests=variants,
+        )
+        self.assertTrue(report["ok"], msg=report)
+        wf = report["workflows"][0]
+        self.assertEqual(wf["uncovered"], [])
+        self.assertEqual(wf["coverage_pct"], 100.0)
+
+        # 非テストファイル（test_dir/helper.js 等）が本番ワークフローの動的 JS パターンに偽陽性一致しないこと
+        non_test = "test_dir/helper.js"
+        self.assertFalse(ccc.is_js_test_file(non_test))
+        wf_text = (REPO_ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
+        for block in ccc.extract_run_blocks(wf_text):
+            if "node --test" not in block:
+                continue
+            includes, _ = ccc._extract_git_ls_files_patterns(block)
+            self.assertGreater(len(includes), 0)
+            self.assertFalse(
+                any(ccc._match_git_ls_files_pattern(non_test, pat, is_glob=is_glob) for pat, is_glob in includes),
+                msg=f"checks.yml matched non-test {non_test}",
+            )
+
+    def test_real_git_ls_files_matches_evaluator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True, timeout=10)
+            files = [
+                "test_root.js",
+                "sub/test_nested.js",
+                "test_dir/helper.js",
+                "sub/test_mod.mjs",
+                "sub/test_mod.cjs",
+            ]
+            for rel in files:
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", *files], check=True, timeout=10)
+
+            for raw_spec in ("test_*.js", ":(glob)**/test_*.js", ":(glob)**/test_*.mjs", ":(glob)**/test_*.cjs"):
+                res = subprocess.run(
+                    ["git", "-C", str(root), "ls-files", "-z", raw_spec],
+                    capture_output=True,
+                    check=True,
+                    timeout=10,
+                )
+                git_matched = sorted(
+                    entry.decode("utf-8") for entry in res.stdout.split(b"\x00") if entry
+                )
+                _, is_glob, pat = ccc._parse_git_pathspec(raw_spec)
+                eval_matched = sorted(
+                    f for f in files if ccc._match_git_ls_files_pattern(f, pat, is_glob=is_glob)
+                )
+                self.assertEqual(eval_matched, git_matched, msg=f"spec={raw_spec}")
 
 
 if __name__ == "__main__":
