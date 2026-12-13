@@ -30,6 +30,13 @@ jobs:
           done < <(git ls-files -z '*.js')
           exit $fail
 
+      - name: JS unit tests (node --test)
+        run: |
+          mapfile -d '' js_tests < <(git ls-files -z '*.test.js' '*.spec.js' '*_test.js' 'test_*.js' '*.test.mjs' '*.spec.mjs' '*.test.cjs' '*.spec.cjs')
+          if [ "${#js_tests[@]}" -gt 0 ]; then
+            node --test "${js_tests[@]}"
+          fi
+
       - name: Python compile
         run: python3 -m compileall -q server.py server tools
 
@@ -37,6 +44,9 @@ jobs:
         run: |
           python3 -m unittest discover -s server -p 'test_*.py'
           python3 -m unittest discover -s tools -p 'test_*.py'
+
+      - name: CI test coverage gate
+        run: python3 tools/ci_coverage_check.py --workflow .github/workflows/checks.yml --allowlist tools/ci_coverage_allowlist.txt
 
       - name: SBOM & dependency ledger check
         run: python3 tools/sbom_audit.py --check

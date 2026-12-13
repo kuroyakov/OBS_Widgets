@@ -28,6 +28,7 @@ LOCAL_PY_MODULES = {
     "server",
     "tools",
     "build_package",
+    "ci_coverage_check",
     "e2e_smoke",
     "privacy_scan",
     "sbom_audit",
