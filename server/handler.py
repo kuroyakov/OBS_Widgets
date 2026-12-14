@@ -51,6 +51,7 @@ from .config import (
     OBS_WS_UPSTREAM_HOST,
     OBS_WS_UPSTREAM_PORT,
     CLIENT_WRITABLE_CONFIG_KEYS,
+    ConfigCorruptError,
     load_twitch_config,
     get_twitch_config_status,
     save_twitch_config,
@@ -1243,6 +1244,17 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return st
         return {"status": st.get("status", "ok")}
 
+    def _send_config_corrupt_error(self):
+        """設定ファイル破損による保存抑止を HTTP 409 で返す (Issue #148)。"""
+        self.send_json(
+            {
+                "error": "設定ファイル (twitch_config.json) が破損しているため保存できません。ファイルを修正してから再試行してください。",
+                "code": "config_corrupt",
+                "config_status": self._visible_config_status(),
+            },
+            409,
+        )
+
     def _is_valid_obs_ws_origin(self):
         """/obs-ws トンネル接続時の Origin を厳密に検証する (Issue #52 / #98)。
 
@@ -2313,7 +2325,16 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     save_payload["twitcasting_user_id"] = _validate_twitcasting_user_id_safe(verified_screen_id)
                 except ValueError:
                     pass
-            save_twitch_config(save_payload)
+            try:
+                save_twitch_config(save_payload)
+            except ConfigCorruptError:
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ 設定ファイル (twitch_config.json) が破損しているため保存できません</h3>
+                <p style="color:#cbd5e1;"><code>twitch_config.json</code> を修正してから再度認可を実行してください。</p>
+                </body></html>
+                """, 409)
+                return
             if _TWITCASTING_MANAGER is not None:
                 _TWITCASTING_MANAGER.force_reconnect()
 
@@ -3283,7 +3304,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     except ValueError as exc:
                         self.send_json({"error": str(exc)}, 400)
                         return
-            config = save_twitch_config(req_data, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+            try:
+                config = save_twitch_config(req_data, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+            except ConfigCorruptError:
+                self._send_config_corrupt_error()
+                return
             if isinstance(vs_in, dict):
                 global _viewer_settings_seq
                 with _comment_viewer_status_lock:
@@ -3512,7 +3537,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             if "youtube_video_id" in req_data:
                 save_payload["youtube_video_id"] = str(req_data["youtube_video_id"]).strip()
             if save_payload:
-                save_twitch_config(save_payload)
+                try:
+                    save_twitch_config(save_payload)
+                except ConfigCorruptError:
+                    self._send_config_corrupt_error()
+                    return
             YOUTUBE_MANAGER.force_reconnect()
             self.send_json({"status": "reconnecting", **save_payload})
             return
@@ -3541,7 +3570,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         self.send_json({"error": str(exc)}, 400)
                         return
             if save_payload:
-                save_twitch_config(save_payload, allow_empty_keys=("twitcasting_user_id",))
+                try:
+                    save_twitch_config(save_payload, allow_empty_keys=("twitcasting_user_id",))
+                except ConfigCorruptError:
+                    self._send_config_corrupt_error()
+                    return
             _TWITCASTING_MANAGER.force_reconnect()
             self.send_json({"status": "reconnecting", **save_payload})
             return

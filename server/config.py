@@ -228,7 +228,8 @@ DEFAULT_COMMENT_VIEWER_SETTINGS = {
 
 
 # load_twitch_config のキャッシュ (Issue #106 / 監査 P-02)。
-# ファイルの stat (パス, mtime_ns, サイズ, inode) が変わらなければ読み直さない。
+# ファイルの stat (パス, mtime_ns, サイズ, inode, mode, ctime_ns) が変わらなければ読み直さない。
+# chmod による権限修復でも自動回復できるよう st_mode / st_ctime_ns も含める (Issue #148)。
 # save_twitch_config は os.replace でファイルを差し替えるため stat が変わり、
 # 次回の読み込みで自動的に再読込される。
 # 返り値は呼び出し側が書き換える前提（save の current.update() 等）のため、
@@ -241,6 +242,11 @@ CONFIG_ERROR_INVALID_JSON = "invalid_json"
 CONFIG_ERROR_INVALID_ENCODING = "invalid_encoding"
 CONFIG_ERROR_ROOT_NOT_OBJECT = "root_not_object"
 CONFIG_ERROR_READ_ERROR = "read_error"
+
+
+class ConfigCorruptError(RuntimeError):
+    """twitch_config.json が破損しているため保存を抑止した際に送出される例外 (Issue #148)。"""
+
 
 _CONFIG_CACHE = {"key": None, "value": None, "status": None}
 
@@ -264,9 +270,9 @@ def _make_config_status(status, error_code=None, line=None, column=None):
 def _config_file_key():
     try:
         st = os.stat(CONFIG_FILE)
-        return (CONFIG_FILE, st.st_mtime_ns, st.st_size, st.st_ino)
+        return (CONFIG_FILE, st.st_mtime_ns, st.st_size, st.st_ino, st.st_mode, st.st_ctime_ns)
     except OSError:
-        return (CONFIG_FILE, None, None, None)
+        return (CONFIG_FILE, None, None, None, None, None)
 
 
 def _ensure_config_loaded_locked():
@@ -462,7 +468,10 @@ def save_twitch_config(data, allow_empty_keys=(), allow_api_token=False, allowed
     allowed_set = frozenset(allowed_keys) if allowed_keys is not None else None
 
     with _CONFIG_LOCK:
-        current = load_twitch_config()
+        _ensure_config_loaded_locked()
+        if _CONFIG_CACHE["status"].get("status") == CONFIG_STATUS_CORRUPT:
+            raise ConfigCorruptError("twitch_config.json is corrupt; save aborted")
+        current = copy.deepcopy(_CONFIG_CACHE["value"])
         sanitized = {}
 
         for k, v in data.items():
@@ -496,7 +505,7 @@ def save_twitch_config(data, allow_empty_keys=(), allow_api_token=False, allowed
             os.replace(tmp_file, CONFIG_FILE)
             _CONFIG_CACHE["key"] = None
         except Exception as e:
-            print(f"Error saving twitch_config.json: {e}")
+            print(f"Error saving twitch_config.json: {type(e).__name__}")
             try:
                 if os.path.exists(tmp_file):
                     os.remove(tmp_file)

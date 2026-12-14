@@ -196,7 +196,7 @@ function updateTwitCastingAuthButton() {
   }
 }
 
-function applyConfigStatus(st, { triggerRefresh = true } = {}) {
+function applyConfigStatus(st, { triggerRefresh = true, source = null } = {}) {
   if (!st || typeof st !== 'object') return;
   const rawStatus = st.status;
   if (rawStatus !== 'ok' && rawStatus !== 'missing' && rawStatus !== 'corrupt') return;
@@ -229,9 +229,9 @@ function applyConfigStatus(st, { triggerRefresh = true } = {}) {
 
   if (prevStatus === 'corrupt' && next.status !== 'corrupt' && triggerRefresh) {
     setLog('✅ twitch_config.json の読み込みが回復しました。設定を再取得します...');
-    loadTwitchConfig();
-    loadTwitchStatus();
-    pollTwitCastingStatus();
+    if (source !== 'config') loadTwitchConfig();
+    if (source !== 'twitch_status') loadTwitchStatus();
+    if (source !== 'twitcasting') pollTwitCastingStatus();
   }
 }
 
@@ -341,7 +341,11 @@ async function saveSettingsFromForm() {
     if (res.ok) {
       setLog('💾 設定を保存し、CommentViewer 本体に反映しました');
     } else {
-      setLog(`⚠️ 設定保存に失敗しました (HTTP ${res.status})`);
+      const errData = await res.json().catch(() => ({}));
+      if (errData.config_status) {
+        applyConfigStatus(errData.config_status, { triggerRefresh: false });
+      }
+      setLog(`⚠️ 設定保存に失敗しました: ${errData.error || `HTTP ${res.status}`}`);
     }
   } catch (e) {
     setLog(`⚠️ 設定保存エラー: ${e.message}`);
@@ -361,7 +365,10 @@ async function loadTwitchConfig() {
     if (!res.ok) return;
     const cfg = await res.json();
     if (cfg.config_status) {
-      applyConfigStatus(cfg.config_status);
+      applyConfigStatus(cfg.config_status, { source: 'config' });
+    }
+    if (currentConfigStatus.status === 'corrupt') {
+      return;
     }
     if (cfg.viewer_settings && typeof cfg.viewer_settings === 'object') {
       applySettingsToForm(cfg.viewer_settings);
@@ -427,7 +434,7 @@ function updateCurrentTwitchChannelInfo(channelInfo, syncTitleInput = false) {
 function applyTwitchStatus(st) {
   if (!st || typeof st !== 'object') return;
   if (st.config_status) {
-    applyConfigStatus(st.config_status);
+    applyConfigStatus(st.config_status, { source: 'twitch_status' });
   }
   const configured = Boolean(st.configured);
   const tokenInfo = (st.token_info && typeof st.token_info === 'object') ? st.token_info : {};
@@ -761,7 +768,7 @@ async function pollViewerStatus() {
     if (!res.ok) return;
     const st = await res.json();
     if (st.config_status) {
-      applyConfigStatus(st.config_status);
+      applyConfigStatus(st.config_status, { source: 'viewer' });
     }
     if (!st.alive) {
       setDot(dotIrc, '', '本体未起動 / 応答なし (不明・停止)');
@@ -820,7 +827,7 @@ async function pollTwitCastingStatus() {
     if (!res.ok) return;
     const data = await res.json();
     if (data.config_status) {
-      applyConfigStatus(data.config_status);
+      applyConfigStatus(data.config_status, { source: 'twitcasting' });
     }
     const status = data.status || 'unconfigured';
     const hasClientCreds = Boolean(data.has_client_credentials);
@@ -926,7 +933,11 @@ if (btnYtSave) {
         body: JSON.stringify(body)
       });
       if (!res.ok) {
-        setLog(`⚠️ YouTube 接続先の保存に失敗しました (HTTP ${res.status})`);
+        const errData = await res.json().catch(() => ({}));
+        if (errData.config_status) {
+          applyConfigStatus(errData.config_status, { triggerRefresh: false });
+        }
+        setLog(`⚠️ YouTube 接続先の保存に失敗しました: ${errData.error || `HTTP ${res.status}`}`);
         return;
       }
       if (inpYtHandle) delete inpYtHandle.dataset.edited;
@@ -982,6 +993,9 @@ if (btnTcSave) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data.config_status) {
+          applyConfigStatus(data.config_status, { triggerRefresh: false });
+        }
         setLog(`⚠️ ツイキャス設定の保存に失敗しました: ${data.error || `HTTP ${res.status}`}`);
         return;
       }

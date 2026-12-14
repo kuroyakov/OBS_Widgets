@@ -46,11 +46,16 @@ SECRET_MARKER = "SUPER_SECRET_CRED_VALUE_987654321"
 SECRET_TOKEN = "SECRET_TC_ACCESS_TOKEN_ABCDEF"
 
 
-def _http_request(port, method, path, headers=None):
+def _http_request(port, method, path, headers=None, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     resp = None
     try:
-        conn.request(method, path, headers=headers or {})
+        req_headers = dict(headers or {})
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=req_headers)
         resp = conn.getresponse()
         raw = resp.read()
         return resp.status, raw
@@ -187,6 +192,118 @@ class TestConfigStatusUnit(unittest.TestCase):
             {"status": "missing", "error_code": None, "line": None, "column": None},
         )
 
+    def test_read_error_and_chmod_recovery_without_cache_reset(self):
+        # 正常ファイルを作成
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "client_id": SECRET_MARKER,
+                    "twitcasting_client_secret": SECRET_TOKEN,
+                },
+                f,
+            )
+        st_stat = os.stat(self.cfg_path)
+        key = server_config._config_file_key()
+        self.assertIn(st_stat.st_mode, key)
+        self.assertIn(st_stat.st_ctime_ns, key)
+
+        # POSIX 非 root 環境では実ファイルの chmod 0o000 -> 0o600 でキャッシュ自動回復を検証
+        if os.name == "posix" and os.geteuid() != 0:
+            try:
+                os.chmod(self.cfg_path, 0o000)
+                buf_out, buf_err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    cfg = server_config.load_twitch_config()
+                    st = server_config.get_twitch_config_status()
+                self.assertEqual(cfg["client_id"], "")
+                self.assertEqual(
+                    st,
+                    {"status": "corrupt", "error_code": "read_error", "line": None, "column": None},
+                )
+                self._assert_no_leak(st, buf_out.getvalue(), buf_err.getvalue())
+
+                # chmod 修復のみ（内容・mtime・size・inode 不変、キャッシュ手動リセットなし）
+                os.chmod(self.cfg_path, 0o600)
+                st_after = server_config.get_twitch_config_status()
+                cfg_after = server_config.load_twitch_config()
+                self.assertEqual(
+                    st_after,
+                    {"status": "ok", "error_code": None, "line": None, "column": None},
+                )
+                self.assertEqual(cfg_after["client_id"], SECRET_MARKER)
+                self.assertEqual(cfg_after["twitcasting_client_secret"], SECRET_TOKEN)
+            finally:
+                if os.path.exists(self.cfg_path):
+                    os.chmod(self.cfg_path, 0o600)
+
+        # 環境非依存の read_error 経路（設定ファイルパスがディレクトリの場合）
+        os.remove(self.cfg_path)
+        os.mkdir(self.cfg_path)
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            cfg = server_config.load_twitch_config()
+            st = server_config.get_twitch_config_status()
+        self.assertEqual(cfg["client_id"], "")
+        self.assertEqual(
+            st,
+            {"status": "corrupt", "error_code": "read_error", "line": None, "column": None},
+        )
+        self._assert_no_leak(st, buf_out.getvalue(), buf_err.getvalue())
+        os.rmdir(self.cfg_path)
+
+    def test_save_twitch_config_aborts_when_corrupt_without_overwriting(self):
+        smart_quote_json = (
+            '{\n'
+            f'  "client_id": "{SECRET_MARKER}",\n'
+            f'  “twitcasting_client_secret”: “{SECRET_TOKEN}”\n'
+            '}\n'
+        )
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            f.write(smart_quote_json)
+
+        with self.assertRaises(server_config.ConfigCorruptError):
+            server_config.save_twitch_config({"current_ticker": "overwrite-attempt"})
+
+        # 破損ファイルが一切上書きされていないこと
+        with open(self.cfg_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), smart_quote_json)
+        self.assertEqual(server_config.get_twitch_config_status()["status"], "corrupt")
+        tmp_files = [n for n in os.listdir(self.tmpdir.name) if ".tmp." in n]
+        self.assertEqual(tmp_files, [])
+
+        # ファイル修復後はキャッシュ手動リセットなしで保存が成功すること
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"client_id": SECRET_MARKER}, f)
+        saved = server_config.save_twitch_config({"current_ticker": "after-fix"})
+        self.assertEqual(saved["client_id"], SECRET_MARKER)
+        self.assertEqual(saved["current_ticker"], "after-fix")
+        self.assertEqual(server_config.get_twitch_config_status()["status"], "ok")
+
+    def test_save_failure_logs_exception_type_name_only(self):
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"client_id": SECRET_MARKER}, f)
+
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                os,
+                "replace",
+                side_effect=PermissionError(f"denied {self.cfg_path} {SECRET_MARKER}"),
+            ),
+            contextlib.redirect_stdout(buf_out),
+            contextlib.redirect_stderr(buf_err),
+        ):
+            server_config.save_twitch_config({"current_ticker": "hello"})
+
+        out_text = buf_out.getvalue()
+        err_text = buf_err.getvalue()
+        self.assertIn("PermissionError", out_text)
+        for text in (out_text, err_text):
+            self.assertNotIn(self.cfg_path, text)
+            self.assertNotIn(self.tmpdir.name, text)
+            self.assertNotIn(SECRET_MARKER, text)
+            self.assertNotIn("denied", text)
+
 
 class TestConfigStatusHttp(unittest.TestCase):
     def setUp(self):
@@ -321,6 +438,55 @@ class TestConfigStatusHttp(unittest.TestCase):
             self.assertEqual(cs["line"], 2)
             self.assertIs(type(cs["column"]), int)
 
+    def test_lan_unauthenticated_missing_config_has_no_side_effects(self):
+        self.assertFalse(os.path.exists(self.cfg_path))
+        with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+            for path in (
+                "/api/config",
+                "/api/status",
+                "/api/twitcasting/poll?since=-1",
+                "/api/comment-viewer/status",
+            ):
+                status, raw = _http_request(self.port, "GET", path)
+                self.assertEqual(status, 200, path)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertEqual(data["config_status"], {"status": "missing"}, path)
+
+        # LAN 未認証 GET で twitch_config.json が自動生成されないこと
+        self.assertFalse(os.path.exists(self.cfg_path))
+        self.assertEqual(server_config.get_twitch_config_status()["status"], "missing")
+
+    def test_save_endpoints_return_409_when_config_corrupt_without_overwriting(self):
+        smart_quote_json = (
+            '{\n'
+            f'  "client_id": "{SECRET_MARKER}",\n'
+            f'  “twitcasting_client_secret”: “{SECRET_TOKEN}”\n'
+            '}\n'
+        )
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            f.write(smart_quote_json)
+
+        endpoints = [
+            ("/api/twitch/save-config", {"current_ticker": "overwrite-attempt"}),
+            ("/api/youtube/reconnect", {"youtube_handle": "@new_channel"}),
+            ("/api/twitcasting/reconnect", {"twitcasting_user_id": "new_tc_user"}),
+        ]
+        for path, body in endpoints:
+            status, raw = _http_request(self.port, "POST", path, body=body)
+            self.assertEqual(status, 409, path)
+            text = raw.decode("utf-8")
+            self.assertNotIn(SECRET_MARKER, text, path)
+            self.assertNotIn(SECRET_TOKEN, text, path)
+            self.assertNotIn(self.cfg_path, text, path)
+            self.assertNotIn(self.tmpdir.name, text, path)
+            data = json.loads(text)
+            self.assertEqual(data["code"], "config_corrupt", path)
+            self.assertEqual(data["config_status"]["status"], "corrupt", path)
+
+        # いずれの保存エンドポイントでも破損ファイルが上書きされていないこと
+        with open(self.cfg_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), smart_quote_json)
+
 
 class TestSettingsUiConfigStatusBehavior(unittest.TestCase):
     def test_settings_html_contains_banner_and_always_visible_disabled_tc_button(self):
@@ -392,6 +558,8 @@ const elements = {
   'config-error-banner': makeEl('config-error-banner'),
   'config-error-detail': makeEl('config-error-detail'),
   'hud-log': makeEl('hud-log'),
+  'sel-theme': makeEl('sel-theme'),
+  'inp-yt-handle': makeEl('inp-yt-handle'),
   'twitch-channel-section': makeEl('twitch-channel-section'),
   'lbl-twitch-auth-status': makeEl('lbl-twitch-auth-status'),
   'btn-twitch-auth': makeEl('btn-twitch-auth', { style: { display: 'none' } }),
@@ -413,6 +581,14 @@ const elements = {
 let mockMode = 'corrupt';
 const SECRET = 'SUPER_SECRET_CRED_VALUE_987654321';
 const FULL_PATH = path.join(process.cwd(), 'secret-dir', 'twitch_config.json');
+const fetchCounts = { config: 0, status: 0, twitcasting: 0, viewer: 0 };
+
+function resetFetchCounts() {
+  fetchCounts.config = 0;
+  fetchCounts.status = 0;
+  fetchCounts.twitcasting = 0;
+  fetchCounts.viewer = 0;
+}
 
 function makeResponse(obj, status = 200) {
   return {
@@ -424,6 +600,7 @@ function makeResponse(obj, status = 200) {
 
 function mockFetch(url) {
   if (url.includes('/api/config')) {
+    fetchCounts.config += 1;
     if (mockMode === 'corrupt') {
       return Promise.resolve(makeResponse({
         status: 'ok',
@@ -435,7 +612,10 @@ function mockFetch(url) {
           // 余計なフィールドがあっても DOM に絶対出ないことを検証
           raw_error: SECRET + ' ' + FULL_PATH,
         },
-        viewer_settings: {},
+        youtube_handle: '',
+        youtube_video_id: '',
+        twitcasting_user_id: '',
+        viewer_settings: { theme: 'default', tts_enabled: true },
       }));
     }
     if (mockMode === 'missing') {
@@ -455,10 +635,14 @@ function mockFetch(url) {
     return Promise.resolve(makeResponse({
       status: 'ok',
       config_status: { status: 'ok', error_code: null, line: null, column: null },
-      viewer_settings: {},
+      youtube_handle: '@saved_channel',
+      youtube_video_id: '',
+      twitcasting_user_id: 'saved_tc_user',
+      viewer_settings: { theme: 'comic', tts_enabled: false },
     }));
   }
   if (url.includes('/api/status')) {
+    fetchCounts.status += 1;
     return Promise.resolve(makeResponse({
       status: 'ok',
       configured: false,
@@ -469,16 +653,18 @@ function mockFetch(url) {
     }));
   }
   if (url.includes('/api/twitcasting/poll')) {
+    fetchCounts.twitcasting += 1;
     return Promise.resolve(makeResponse({
       status: 'unconfigured',
       has_client_credentials: mockMode === 'ok_ready',
-      twitcasting_user_id: '',
+      twitcasting_user_id: mockMode === 'ok_ready' ? 'saved_tc_user' : '',
       config_status: mockMode === 'corrupt'
         ? { status: 'corrupt', error_code: 'invalid_json', line: 3, column: 12 }
         : { status: mockMode === 'missing' ? 'missing' : 'ok', error_code: null, line: null, column: null },
     }));
   }
   if (url.includes('/api/comment-viewer/status')) {
+    fetchCounts.viewer += 1;
     return Promise.resolve(makeResponse({
       alive: false,
       config_status: mockMode === 'corrupt'
@@ -565,10 +751,11 @@ function assertNoLeak() {
   assert(elements['btn-tc-auth'].disabled === true, 'tc button disabled when creds unset');
   assert(elements['lbl-tc-auth-reason'].textContent.includes('未記入'), 'tc reason mentions unset');
 
-  // corrupt -> ok_ready への自動回復
+  // corrupt -> ok_ready への自動回復（pollViewerStatus 起点）
   mockMode = 'corrupt';
   await ctx.pollViewerStatus();
   assert(elements['config-error-banner'].classList.contains('visible'), 'banner visible again on corrupt');
+  resetFetchCounts();
   mockMode = 'ok_ready';
   await ctx.pollViewerStatus();
   await new Promise((r) => setTimeout(r, 20));
@@ -577,12 +764,56 @@ function assertNoLeak() {
   assert(elements['btn-tc-auth'].style.display !== 'none', 'tc button visible on recovery');
   assert(elements['btn-tc-auth'].disabled === false, 'tc button enabled on recovery');
   assert(elements['lbl-tc-auth-reason'].style.display === 'none', 'tc reason hidden on recovery');
+  assert(fetchCounts.viewer === 1, `viewer fetch count expected 1, got ${fetchCounts.viewer}`);
+  assert(fetchCounts.config === 1, `config fetch count expected 1, got ${fetchCounts.config}`);
+  assert(fetchCounts.status === 1, `status fetch count expected 1, got ${fetchCounts.status}`);
+  assert(fetchCounts.twitcasting === 1, `twitcasting fetch count expected 1, got ${fetchCounts.twitcasting}`);
+  assert(elements['sel-theme'].value === 'comic', 'form populated with ok_ready theme');
+  assert(elements['inp-yt-handle'].value === '@saved_channel', 'form populated with ok_ready yt handle');
+  assert(elements['inp-tc-user-id'].value === 'saved_tc_user', 'form populated with ok_ready tc user');
 
-  // invalid_encoding / root_not_object / LAN minimal の文言確認
+  // corrupt 時のフォーム空デフォルト反映を抑止すること
+  mockMode = 'corrupt';
+  await ctx.loadTwitchConfig();
+  assert(elements['config-error-banner'].classList.contains('visible'), 'banner visible on corrupt loadTwitchConfig');
+  assert(elements['sel-theme'].value === 'comic', 'corrupt must not overwrite theme with default');
+  assert(elements['inp-yt-handle'].value === '@saved_channel', 'corrupt must not overwrite yt handle with default');
+  assert(elements['inp-tc-user-id'].value === 'saved_tc_user', 'corrupt must not overwrite tc user with empty');
+
+  // 回復検知時の重複取得を避けること（各起点ごとに自身を再取得しない）
+  resetFetchCounts();
+  mockMode = 'ok_ready';
+  await ctx.pollTwitCastingStatus();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(fetchCounts.twitcasting === 1, `tc-triggered recovery must not duplicate tc poll: ${fetchCounts.twitcasting}`);
+  assert(fetchCounts.config === 1, `tc-triggered recovery fetches config once: ${fetchCounts.config}`);
+  assert(fetchCounts.status === 1, `tc-triggered recovery fetches status once: ${fetchCounts.status}`);
+
+  ctx.applyConfigStatus({ status: 'corrupt', error_code: 'invalid_json', line: 1, column: 1 }, { triggerRefresh: false });
+  resetFetchCounts();
+  mockMode = 'ok_ready';
+  await ctx.loadTwitchConfig();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(fetchCounts.config === 1, `config-triggered recovery must not duplicate config: ${fetchCounts.config}`);
+  assert(fetchCounts.status === 1, `config-triggered recovery fetches status once: ${fetchCounts.status}`);
+  assert(fetchCounts.twitcasting === 1, `config-triggered recovery fetches tc once: ${fetchCounts.twitcasting}`);
+
+  ctx.applyConfigStatus({ status: 'corrupt', error_code: 'invalid_json', line: 1, column: 1 }, { triggerRefresh: false });
+  resetFetchCounts();
+  mockMode = 'ok_ready';
+  await ctx.loadTwitchStatus();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(fetchCounts.status === 1, `status-triggered recovery must not duplicate status: ${fetchCounts.status}`);
+  assert(fetchCounts.config === 1, `status-triggered recovery fetches config once: ${fetchCounts.config}`);
+  assert(fetchCounts.twitcasting === 1, `status-triggered recovery fetches tc once: ${fetchCounts.twitcasting}`);
+
+  // invalid_encoding / root_not_object / read_error / LAN minimal の文言確認
   ctx.applyConfigStatus({ status: 'corrupt', error_code: 'invalid_encoding', line: null, column: null });
   assert(elements['config-error-detail'].textContent.includes('UTF-8'), 'invalid_encoding mentions UTF-8');
   ctx.applyConfigStatus({ status: 'corrupt', error_code: 'root_not_object', line: null, column: null });
   assert(elements['config-error-detail'].textContent.includes('オブジェクト'), 'root_not_object mentions object');
+  ctx.applyConfigStatus({ status: 'corrupt', error_code: 'read_error', line: null, column: null });
+  assert(elements['config-error-detail'].textContent.includes('読み取り'), 'read_error mentions read failure');
   ctx.applyConfigStatus({ status: 'ok', error_code: null, line: null, column: null }, { triggerRefresh: false });
   ctx.applyConfigStatus({ status: 'corrupt' }, { triggerRefresh: false });
   assert(elements['config-error-banner'].classList.contains('visible'), 'banner visible on LAN minimal corrupt');
