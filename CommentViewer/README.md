@@ -1,5 +1,7 @@
 # `CommentViewer/` — Twitch ＆ YouTube Live ＆ ツイキャス統合コメント＆アラートビュワー
 
+> **初めて導入する方へ**: まずは [セットアップ（配布パッケージ利用時）](#セットアップ配布パッケージ利用時) から読み始めてください。直前の「動作前提・構成イメージ」は全体概要のため、初回導入時は読み飛ばして問題ありません。
+
 Twitch（IRC チャット ＆ EventSub アラート）、YouTube Live（チャット・スパチャ・メンバーシップ）、ツイキャス / TwitCasting（公式 API v2 コメント）を 1 つの透過オーバーレイに統合表示し、**外国語コメントの日本語自動翻訳**・**VOICEVOX ずんだもん等による音声読み上げ**・**音声認識字幕ちゃん（`jimakuChan`）の翻訳言語 5 分間自動切替**を行うウィジェットです。
 
 ## 動作前提・構成イメージ
@@ -24,24 +26,59 @@ flowchart LR
 
 ## セットアップ（配布パッケージ利用時）
 
-> 配布 ZIP の展開・OBS ブラウザソース追加・OBS WebSocket・サーバー起動・LAN 経由 HTTPS の共通手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
+> **ツイキャス単体で利用する場合の最短ルート**:
+> 以下の順に進めてください（Twitch 用の記入・認可は不要です）。
+> 1. [0. Python を用意する（Windows 初回のみ）](#0-python-を用意するwindows-初回のみ)
+> 2. [1. 設定ファイル（`twitch_config.json`）を作成する](#1-設定ファイルtwitch_configjsonを作成する)（Twitch 項目は空欄または `YOUR_...` のまま作成）
+> 3. [2. ローカル統合サーバーを起動する](#2-ローカル統合サーバーを起動する)
+> 4. [3. OBS にブラウザソースを追加する](#3-obs-にブラウザソースを追加する)
+> 5. [5. 任意機能のセットアップ > ツイキャス（TwitCasting）連携](#ツイキャスtwitcasting連携)（※「4. 管理ページから Twitch 認可と動作確認を行う」は読み飛ばせます）
+
+> 配布 ZIP の展開・OBS ブラウザソース追加・OBS WebSocket・LAN 経由 HTTPS などの共通手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) も参照してください。
+
+### 0. Python を用意する（Windows 初回のみ）
+
+ローカル統合サーバー（`server.py`）の実行には **Python 3** が必要です（標準ライブラリのみで動作するため `pip install` は不要です）。macOS / Linux で `python3` が使える場合はこの手順を飛ばして「1. 設定ファイルを作成する」へ進んでください。
+
+1. [python.org のダウンロードページ](https://www.python.org/downloads/windows/) から Python を入手してインストールします。
+2. **配布ファイル（Python Install Manager の `.msix`）をダブルクリックしても開けない場合**は、PowerShell を開いてダウンロードしたフォルダへ移動し、以下を順に実行します。
+   ```powershell
+   # 1) ダウンロードした Python Install Manager (.msix) を登録
+   Add-AppxPackage .\python-manager-*.msix
+
+   # 2) Python 本体を導入し、パス・関連付けを設定
+   py install --configure -y
+   ```
+3. PowerShell（またはコマンドプロンプト）で `py --version` を実行し、`Python 3.x.x` と表示されれば導入完了です。
 
 ### 1. 設定ファイル（`twitch_config.json`）を作成する
 
-パッケージ直下の `twitch_config.example.json` を `twitch_config.json` にコピーし、以下を記入します。
+パッケージ直下の `twitch_config.example.json` を `twitch_config.json` にコピーし、利用するプラットフォームの項目を記入します（**メモ帳などで編集する際は、引用符に全角やスマートクォート `“ ”` を混ぜず、半角の直線 `"` だけを使用してください**）。
 
-- `client_id` / `client_secret`: [Twitch 開発者コンソール](https://dev.twitch.tv/console) で作成したアプリの値。
-  - アプリの **OAuth リダイレクト URL** には `http://localhost:8080/api/twitch/callback` を登録してください（ポートを変更している場合は `8080` を読み替え）。
-- `channel_name`: 自分の Twitch チャンネル名
-- `obs_password`: OBS WebSocket のパスワード（OBS の「ツール → WebSocket サーバー設定」で設定したもの。OBS 連携を使わない場合は空欄可）
+- **Twitch を使う場合**:
+  - `client_id` / `client_secret`: [Twitch 開発者コンソール](https://dev.twitch.tv/console) で作成したアプリの値。
+    - アプリの **OAuth リダイレクト URL** には `http://localhost:8080/api/twitch/callback` を登録してください（ポートを変更している場合は `8080` を読み替え）。
+  - `channel_name`: 自分の Twitch チャンネル名
+- **ツイキャス単体で使う場合**: Twitch 関連項目は空欄（またはテンプレートの `YOUR_...` のまま）にして、[ツイキャス（TwitCasting）連携](#ツイキャスtwitcasting連携) で `twitcasting_client_id` / `twitcasting_client_secret` を記入します。
+- `obs_password`: OBS WebSocket のパスワード（OBS の「ツール → WebSocket サーバー設定」で設定したもの。OBS 連携を使わない場合は空欄または `YOUR_OBS_PASSWORD` のまま可）
 
 ### 2. ローカル統合サーバーを起動する
 
-パッケージのルートフォルダで以下を実行します（`http://localhost:8080` で待ち受けます）。
+パッケージのルートフォルダでサーバーを起動します（`http://localhost:8080` で待ち受けます）。
 
-```bash
-python3 server.py
-```
+- **Windows（コマンド起動・推奨）**: PowerShell またはコマンドプロンプトでパッケージのルートフォルダを開き、以下を実行します（Windows では `python3` ではなく `py` または `python` を使います）。
+  ```powershell
+  py server.py
+  ```
+  （`py` が使えない環境では `python server.py` を実行してください。）
+- **Windows（ダブルクリック起動）**: エクスプローラーで `server.py` をダブルクリックしても起動できます（作業ディレクトリや `twitch_config.json` の参照はスクリプト位置基準で行われます）。
+  - `.py` ファイルが Python に関連付けられている必要があります。
+  - 開いた黒いコンソール窓を閉じるとサーバーが停止するため、配信中は開いたままにしてください（終了時は `Ctrl+C` または窓を閉じる）。
+  - 起動に失敗するとコンソール窓がすぐ閉じてエラー内容が読めないため、うまく起動しない場合は PowerShell / コマンドプロンプトから `py server.py` を実行してエラーを確認してください。
+- **macOS / Linux**:
+  ```bash
+  python3 server.py
+  ```
 
 ### 3. OBS にブラウザソースを追加する
 
@@ -63,14 +100,27 @@ python3 server.py
   - `twitch_config.json` の `youtube_handle`（または `youtube_video_id`）を設定します。
 - **YouTube 配信枠作成（API 連携）**:
   - Google Cloud Console で取得した OAuth クライアント JSON をパッケージ直下に `youtube_api_client_secret.json` として配置すると、管理ページから Google 認可・紐付け先ストリーム選択・枠作成（任意カテゴリ指定対応）を行えます（詳細手順は [../docs/youtube_live_setup.md](../docs/youtube_live_setup.md) を参照。ファイル未配置時は不活性のままです）。
-- **ツイキャス（TwitCasting）連携**:
-  1. [ツイキャス開発者ページ](https://twitcasting.tv/developer.php) でアプリを新規登録し、**Callback URL** に `http://localhost:8080/api/twitcasting/callback` を設定します（ポート変更時は `8080` を読み替え）。
-  2. Client ID / Client Secret を `twitch_config.json` の `twitcasting_client_id` / `twitcasting_client_secret` に記入し、`python3 server.py` を起動します。
-  3. 管理ページ（`http://localhost:8080/CommentViewer/settings.html`）で「🔵 ツイキャス（TwitCasting）接続設定」の **「🔑 ツイキャス認可 / 再認可」** を実行します（`twitcasting_user_id` は認可アカウントの `screen_id` が自動補完されます）。
-  4. アクセストークン有効期限は約 180 日（リフレッシュトークンなし）です。期限 14 日以内または失効時は管理ページに警告が出るため再認可してください。
-  5. ツイキャス単体配信でコメントログ（`logs/feed-YYYYMMDD.jsonl`）を残す場合は、`twitch_config.json` の `feed_log.record_off_stream_comments` を `true` に設定します（初回対応範囲外: コメント投稿・削除等の書込 API、WebHook/Realtime 受信、アイテム専用アラート、合言葉・保護配信）。
 - **音声認識字幕ちゃん連動 ＆ Chrome 内蔵翻訳ブリッジ**:
   - 同梱の `jimakuChan-auto-lang/` を Chrome に読み込み、拡張オプションへ API トークンを設定したうえで字幕ちゃんページを開いておきます（手順は [../jimakuChan-auto-lang/README.md](../jimakuChan-auto-lang/README.md) を参照）。
+
+#### ツイキャス（TwitCasting）連携
+
+1. [ツイキャス開発者ページ](https://twitcasting.tv/developer.php) でアプリを新規登録し、**Callback URL** に `http://localhost:8080/api/twitcasting/callback` を設定します（ポート変更時は `8080` を読み替え）。
+2. 発行された Client ID / Client Secret を `twitch_config.json` の `twitcasting_client_id` / `twitcasting_client_secret` に記入し、ローカル統合サーバーを起動（すでに起動中なら再起動）します。
+   - **重要（コメントログを残す場合）**: feed ログ（`logs/feed-YYYYMMDD.jsonl`）は既定で Twitch 配信マーカーに連動するため、**ツイキャス単体配信でコメントログを残す場合は `twitch_config.json` の `feed_log.record_off_stream_comments` を `true` に設定してください**。なお、`logs/` フォルダは最初の記録時に自動作成されるため、起動直後にフォルダが無くても異常ではありません。
+3. 管理ページ（`http://localhost:8080/CommentViewer/settings.html`）を開き、「🔵 ツイキャス（TwitCasting）接続設定」の **「🔑 ツイキャス認可 / 再認可」** を実行します（`twitcasting_user_id` は認可アカウントの `screen_id` が自動補完されます）。
+   - **認可ボタンが押せない（無効になっている）場合**:
+     - 「🔑 ツイキャス認可 / 再認可」ボタンは常時表示されますが、`twitch_config.json` が見つからない・読み込めない・`twitcasting_client_id` / `twitcasting_client_secret` が未記入の場合は無効状態となり、ボタンの下に押せない理由が表示されます。
+     - `twitch_config.json` に書式エラー（スマートクォート `“ ”` の混入、末尾カンマなど）がある場合は、管理ページ上部に **読込エラーバナー**（行・列番号付き）が表示されます。引用符は半角の直線 `"` のみを使用してください。
+     - 秘密情報（Client Secret 等）を画面に表示・共有せずに設定の読込状態だけを確認したい場合は、パッケージのルートフォルダで以下を実行します（`True` / `False` のみ出力され、値は表示されません）。
+       ```powershell
+       # Windows（macOS / Linux は py を python3 に読み替え）
+       py -c "import json; d=json.load(open('twitch_config.json', encoding='utf-8')); print({k: bool(str(d.get(k) or '').strip()) for k in ('twitcasting_client_id','twitcasting_client_secret')})"
+       ```
+       - 正常かつ記入済みなら `{'twitcasting_client_id': True, 'twitcasting_client_secret': True}` と表示されます。
+       - `False` が出る場合はキー未記入、`JSONDecodeError` が出る場合は書式エラー（スマートクォート混入等）です。
+4. アクセストークン有効期限は約 180 日（リフレッシュトークンなし）です。期限 14 日以内または失効時は管理ページに警告が出るため再認可してください。
+5. 初回対応範囲外: コメント投稿・削除等の書込 API、WebHook/Realtime 受信、アイテム専用アラート、合言葉・保護配信。
 
 ## 使い方・カスタマイズ
 
@@ -88,6 +138,8 @@ python3 server.py
   - macOS（python.org 版 Python）では `Install Certificates.command` を実行するか、`pip3 install certifi` または環境変数 `SSL_CERT_FILE` で CA バンドル（`.pem`）を指定してください（詳細は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#トラブル-tls-warning-や-certificate_verify_failed-が出る場合)）。
 - **コメントが出ない / EventSub アラートが来ない**:
   - `http://localhost:8080/CommentViewer/settings.html` で接続ステータスを確認し、Twitch 認可が完了しているか・`twitch_config.json` の `channel_name` が正しいか確認してください。
+- **サーバーログに `env-config.local.js` の `404` が毎回出る**:
+  - 正常な動作です。`shared/env-config.local.js` は個人用の上書き設定ファイル（任意配置）であり、ファイルが存在しない場合は既定値で動作するため、404 が出ていても問題ありません。
 - **読み上げが鳴らない**:
   - VOICEVOX Engine が起動しているか、管理ページの VOICEVOX 接続ステータスと **「VOICEVOX 読み上げ」** チェックを確認してください。
 
