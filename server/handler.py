@@ -2316,6 +2316,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             if get_all_launcher_status is None:
                 self.send_json({"error": "Not Found"}, 404)
                 return
+            if not self._can_write():
+                self.send_json({"error": "unauthorized: API token required"}, 401)
+                return
             config = load_twitch_config()
             self.send_json(get_all_launcher_status(config))
             return
@@ -2411,6 +2414,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/pngtuber/mic-assignment":
             if not _PNGTUBER_MIC_ASSIGNMENT_ENABLED or not callable(_get_pngtuber_mic_assignment):
                 self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._can_write():
+                self.send_json({"error": "unauthorized: API token required"}, 401)
                 return
             res = _get_pngtuber_mic_assignment()
             if isinstance(res, tuple) and len(res) == 2:

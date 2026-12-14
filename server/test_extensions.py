@@ -116,6 +116,36 @@ class TestExtensionsUnit(unittest.TestCase):
             self.assertIn("Clock", warn.getvalue())
             self.assertIn("BASE_DIR", warn.getvalue())
 
+    def test_discover_static_mounts_skips_python_packages_and_away_agent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = os.path.join(tmp, "base")
+            ext_dir = os.path.join(tmp, "ext")
+            os.makedirs(base_dir)
+            # 予約名 away_agent (__init__.py なしでも除外、大文字小文字違いも除外)
+            os.makedirs(os.path.join(ext_dir, "away_agent", "knowledge"))
+            with open(os.path.join(ext_dir, "away_agent", "knowledge", "doc.md"), "w", encoding="utf-8") as f:
+                f.write("# secret")
+            with open(os.path.join(ext_dir, "away_agent", "rag_index.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.makedirs(os.path.join(ext_dir, "Away_Agent"))
+            os.makedirs(os.path.join(ext_dir, "__pycache__"))
+            # 予約名以外の Python パッケージ (__init__.py あり → 除外)
+            os.makedirs(os.path.join(ext_dir, "custom_py_pkg", "data"))
+            with open(os.path.join(ext_dir, "custom_py_pkg", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(ext_dir, "custom_py_pkg", "data", "rag_index.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            # 通常の静的ウィジェットはマウントされる
+            os.makedirs(os.path.join(ext_dir, "DummyWidget"))
+            with open(os.path.join(ext_dir, "DummyWidget", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html>ok</html>")
+
+            warn = io.StringIO()
+            mounts = extensions.discover_static_mounts(base_dir, ext_dir, warn_stream=warn)
+
+            self.assertEqual(list(mounts.keys()), ["DummyWidget"])
+            self.assertEqual(warn.getvalue(), "")
+
     def test_discover_static_mounts_allows_empty_base_dir_and_blocks_real_collisions(self):
         with tempfile.TemporaryDirectory() as tmp:
             base_dir = os.path.join(tmp, "base")
@@ -403,6 +433,8 @@ print(json.dumps(results))
             os.makedirs(os.path.join(dummy_dir, "empty_dir"))
             os.makedirs(os.path.join(ext_dir, "Clock"))
             os.makedirs(os.path.join(ext_dir, "server_modules"))
+            os.makedirs(os.path.join(ext_dir, "away_agent", "knowledge"))
+            os.makedirs(os.path.join(ext_dir, "py_pkg"))
 
             with open(os.path.join(dummy_dir, "index.html"), "w", encoding="utf-8") as f:
                 f.write("<html>dummy-ext-index</html>")
@@ -422,6 +454,14 @@ print(json.dumps(results))
                 f.write("<html>EXT_CLOCK_SHOULD_NOT_WIN</html>")
             with open(os.path.join(ext_dir, "server_modules", "helper.py"), "w", encoding="utf-8") as f:
                 f.write("X = 1\n")
+            with open(os.path.join(ext_dir, "away_agent", "knowledge", "secret.md"), "w", encoding="utf-8") as f:
+                f.write("# secret knowledge\n")
+            with open(os.path.join(ext_dir, "away_agent", "rag_index.json"), "w", encoding="utf-8") as f:
+                f.write('{"chunks": ["secret"]}')
+            with open(os.path.join(ext_dir, "py_pkg", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(ext_dir, "py_pkg", "rag_index.json"), "w", encoding="utf-8") as f:
+                f.write('{"chunks": ["pkg-secret"]}')
 
             env = os.environ.copy()
             env["OBS_WIDGETS_EXTENSIONS_DIR"] = ext_dir
@@ -457,6 +497,9 @@ results = {
     "deny_hidden": req("/DummyWidget/.hidden"),
     "deny_dirlist": req("/DummyWidget/empty_dir/"),
     "deny_server_modules": req("/server_modules/helper.py"),
+    "deny_away_agent_md": req("/away_agent/knowledge/secret.md"),
+    "deny_away_agent_json": req("/away_agent/rag_index.json"),
+    "deny_py_pkg_json": req("/py_pkg/rag_index.json"),
     "local_env_js": req("/DummyWidget/env-config.local.js"),
     "clock_collision": req("/Clock/Date.html"),
 }
@@ -502,6 +545,9 @@ print(json.dumps(results))
             self.assertEqual(res["deny_hidden"][0], 403)
             self.assertEqual(res["deny_dirlist"][0], 403)
             self.assertEqual(res["deny_server_modules"][0], 403)
+            self.assertEqual(res["deny_away_agent_md"][0], 403)
+            self.assertEqual(res["deny_away_agent_json"][0], 403)
+            self.assertEqual(res["deny_py_pkg_json"][0], 403)
             self.assertEqual(res["local_env_js"][0], 200)
             self.assertTrue(res["remote_env_js_blocked"])
 
