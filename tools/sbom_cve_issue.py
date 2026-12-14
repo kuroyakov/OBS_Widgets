@@ -315,7 +315,10 @@ def main(
     run_url = build_workflow_run_url(environ)
     body = format_issue_body(findings, detected_at=detected_at, run_url=run_url)
 
-    if args.dry_run:
+    event_name = environ.get("GITHUB_EVENT_NAME", "").strip()
+    if args.dry_run or event_name in ("pull_request", "pull_request_target"):
+        if not args.dry_run and event_name in ("pull_request", "pull_request_target"):
+            print(f"DRY-RUN: skipping GitHub Issue creation/comment on event '{event_name}'.")
         print(body)
         return 0
 

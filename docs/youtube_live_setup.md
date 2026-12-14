@@ -49,7 +49,7 @@ Google Cloud Console の **「Google Auth Platform」** 画面構成に沿って
 
 1. **「Google Auth Platform」→「クライアント」**（または「API とサービス」→「認証情報」→「認証情報を作成」→「OAuth クライアント ID」）を開きます。
 2. **アプリケーションの種類** で **「デスクトップアプリ」** を選択します。
-   - 「デスクトップアプリ」では Google Cloud Console 側でのリダイレクト URI 登録は不要です（サーバー側は固定 URI `http://localhost:8080/api/youtube/callback` でループバック受信します。なおサーバー実装自体は `web` 形式 JSON も読み込み可能です）。
+   - 「デスクトップアプリ」では Google Cloud Console 側でのリダイレクト URI 登録は不要です（サーバー側は仕様上 `http://localhost:8080/api/youtube/callback` のポート `8080` 固定でループバック受信します。`OBS_WIDGETS_PORT` を `8080` 以外に変更している場合は YouTube OAuth 認可は非対応のため、既定ポート `8080` で起動してください。なおサーバー実装自体は `web` 形式 JSON も読み込み可能です）。
 3. 作成画面に表示される **「このクライアントを AI 搭載エージェントに使用する」のチェックボックスはチェックしません**（本機能はウィジェットサーバーが本人の認可で API を実行する通常の OAuth クライアントであり、AI エージェント／MCP 用途ではないためです）。
 4. 作成後にダウンロードするクライアント JSON には **`client_id` と `client_secret` の両方が含まれています**。
 

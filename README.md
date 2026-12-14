@@ -48,6 +48,7 @@ python3 server.py
   - サーバー側: 環境変数 `OBS_WIDGETS_PORT`（HTTP）と `OBS_WIDGETS_TLS_PORT`（HTTPS）で変更できます（例: `OBS_WIDGETS_PORT=18080 python3 server.py`）。不正値（非数値・`1〜65535` 範囲外・TLS 有効時の HTTP と TLS の重複）を指定した場合はエラーを出して起動を中止します。
   - `file://` で開くウィジェット: `shared/env-config.local.js` の `OBS_LOCAL_ENV` に `SERVER_PORT: 18080` を指定するとフォールバック接続先を合わせられます（サーバー経由 `http://localhost:<PORT>/...` で開く場合は設定不要です）。
   - Chrome 拡張 `jimakuChan-auto-lang`: `chrome://extensions` から対象拡張機能の「拡張機能のオプション」を開き、統合サーバーのポート番号を変更・保存してください（既定値 `8080`）。
+  - **ポート `8080` 固定の制約（YouTube OAuth 認可）**: YouTube Live 枠作成 API の Google OAuth 2.0 認可リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定です。`OBS_WIDGETS_PORT` を `8080` 以外に変更している場合は `/api/youtube/auth` / `/api/youtube/callback` による YouTube 認可は利用できないため、YouTube 認可を行う場合は既定ポート `8080` で起動してください。
   - **セキュリティ注意（TLS ポート `8443` / `/obs-ws` トンネル利用時）**:
     - TLS（ポート `8443`）および `/obs-ws` トンネルを利用する場合は、**OBS 側の「ツール → WebSocket サーバー設定」でパスワード認証を必ず有効にしてください**（設定したパスワードを `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` や `twitch_config.json` に記入します）。
     - ポート `8443` をルーターのポート開放等でインターネット側へ公開せず、信頼された自宅 LAN 内でのみ使用してください。

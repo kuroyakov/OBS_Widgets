@@ -241,6 +241,98 @@ class TestSbomCveIssue(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[1][2], "comment")
 
+    def test_dry_run_flag_does_not_call_gh(self):
+        called = False
+
+        def fake_runner(*args, **kwargs):
+            nonlocal called
+            called = True
+            return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="")
+
+        report = {
+            "SchemaVersion": 2,
+            "Results": [
+                {
+                    "Target": "sbom.cdx.json",
+                    "Vulnerabilities": [
+                        {
+                            "VulnerabilityID": "CVE-2021-23337",
+                            "Severity": "HIGH",
+                            "PkgName": "lodash",
+                            "InstalledVersion": "4.17.20",
+                            "FixedVersion": "4.17.21",
+                        }
+                    ],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "trivy.json"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = sbom_cve_issue.main(
+                    ["--report", str(report_path), "--dry-run"],
+                    env={"GITHUB_REPOSITORY": "kuroyakov/OBS_Widgets"},
+                    runner=fake_runner,
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(called)
+            self.assertIn("CVE-2021-23337", stdout.getvalue())
+
+    def test_pull_request_event_forces_dry_run_without_calling_gh(self):
+        called = False
+
+        def fake_runner(*args, **kwargs):
+            nonlocal called
+            called = True
+            return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="")
+
+        report = {
+            "SchemaVersion": 2,
+            "Results": [
+                {
+                    "Target": "sbom.cdx.json",
+                    "Vulnerabilities": [
+                        {
+                            "VulnerabilityID": "CVE-2021-23337",
+                            "Severity": "HIGH",
+                            "PkgName": "lodash",
+                            "InstalledVersion": "4.17.20",
+                            "FixedVersion": "4.17.21",
+                        }
+                    ],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "trivy.json"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+
+            for event_name in ("pull_request", "pull_request_target"):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    rc = sbom_cve_issue.main(
+                        ["--report", str(report_path)],
+                        env={
+                            "GITHUB_REPOSITORY": "kuroyakov/OBS_Widgets",
+                            "GITHUB_EVENT_NAME": event_name,
+                        },
+                        runner=fake_runner,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertFalse(called)
+                self.assertIn("DRY-RUN", stdout.getvalue())
+                self.assertIn("CVE-2021-23337", stdout.getvalue())
+
+    def test_sbom_scan_workflow_guards_issue_creation_on_pr(self):
+        workflow_path = TOOLS_DIR.parent / ".github" / "workflows" / "sbom-scan.yml"
+        text = workflow_path.read_text(encoding="utf-8")
+        self.assertIn("github.event_name == 'pull_request'", text)
+        self.assertIn("--dry-run", text)
+        self.assertIn("github.event_name != 'pull_request'", text)
+
 
 if __name__ == "__main__":
     unittest.main()

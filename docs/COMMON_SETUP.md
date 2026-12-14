@@ -97,6 +97,8 @@ OBS_WIDGETS_PORT=18080 python3 server.py
 
 ポートを変更した場合、Chrome 拡張（`jimakuChan-auto-lang`）のオプション画面や `shared/env-config.local.js` の `SERVER_PORT` にも同じポート番号を設定してください。
 
+> **注意（ポート `8080` 固定の制約）**: YouTube Live 枠作成 API の Google OAuth 2.0 認可（`/api/youtube/auth` / `/api/youtube/callback`）は仕様上リダイレクト URI が `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定です。`OBS_WIDGETS_PORT` を `8080` 以外に変更した場合は YouTube OAuth 認可を利用できないため、同機能を使う場合は既定ポート `8080` で起動してください。
+
 ### API トークン（`X-Widget-Token`）の確認方法
 
 Chrome 拡張機能や iPad（LAN 経由）からサーバー API を呼び出す際に必要となる認証トークンです（初回に `/api/auth/token` へアクセスした際、または認証付き API 利用時に生成され、`twitch_config.json` の `api_token` に保存されます）。
