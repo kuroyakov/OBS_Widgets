@@ -17,6 +17,8 @@ const dotVoicevox = document.getElementById('dot-voicevox');
 const dotTranslate = document.getElementById('dot-translate');
 const scopeWarningBox = document.getElementById('scope-warning-box');
 const btnOauthUpgrade = document.getElementById('btn-oauth-upgrade');
+const configErrorBanner = document.getElementById('config-error-banner');
+const configErrorDetail = document.getElementById('config-error-detail');
 const hudLog = document.getElementById('hud-log');
 
 const selTheme = document.getElementById('sel-theme');
@@ -47,6 +49,7 @@ const btnYtSave = document.getElementById('btn-yt-save');
 const twitCastingSection = document.getElementById('twitcasting-section');
 const lblTcStatus = document.getElementById('lbl-tc-status');
 const btnTcAuth = document.getElementById('btn-tc-auth');
+const lblTcAuthReason = document.getElementById('lbl-tc-auth-reason');
 const btnTcReconnect = document.getElementById('btn-tc-reconnect');
 const tcTokenWarning = document.getElementById('tc-token-warning');
 const lblTcTokenWarning = document.getElementById('lbl-tc-token-warning');
@@ -120,6 +123,117 @@ let currentSettings = {
 };
 
 let allUsers = [];
+
+let currentConfigStatus = {
+  status: 'ok',
+  error_code: null,
+  line: null,
+  column: null
+};
+let lastTwitCastingState = null;
+
+function formatConfigErrorDetail(st) {
+  const code = (st && typeof st.error_code === 'string') ? st.error_code : '';
+  const line = (st && Number.isInteger(st.line) && st.line > 0) ? st.line : null;
+  const col = (st && Number.isInteger(st.column) && st.column > 0) ? st.column : null;
+
+  if (code === 'invalid_json') {
+    const loc = (line !== null && col !== null) ? `（${line}行目 ${col}列目付近）` : '';
+    return `JSON 書式エラー${loc}。引用符（全角・スマートクォート “ ” など）やカンマ・括弧の抜けを確認して修正・保存してください（修復すると自動で消えます）。`;
+  }
+  if (code === 'invalid_encoding') {
+    return '文字コードエラー。twitch_config.json を UTF-8 で保存し直してください（修復すると自動で消えます）。';
+  }
+  if (code === 'root_not_object') {
+    return 'JSON のルートがオブジェクト（{ ... }）ではありません。ファイル全体が { で始まり } で終わる形式か確認してください（修復すると自動で消えます）。';
+  }
+  if (code === 'read_error') {
+    return 'ファイルの読み取りに失敗しました。ファイルの配置や読み取り権限を確認してください（修復すると自動で消えます）。';
+  }
+  return '設定ファイルが読めていません。twitch_config.json の引用符など JSON 書式を確認して修正・保存してください（修復すると自動で消えます）。';
+}
+
+function updateTwitCastingAuthButton() {
+  if (!btnTcAuth) return;
+  if (!lastTwitCastingState) return;
+
+  if (lastTwitCastingState.unavailable) {
+    btnTcAuth.disabled = true;
+    const reason = '認可ボタン無効: このサーバー構成ではツイキャス機能が無効です';
+    btnTcAuth.title = reason;
+    if (lblTcAuthReason) {
+      lblTcAuthReason.textContent = reason;
+      lblTcAuthReason.style.display = 'block';
+    }
+    return;
+  }
+
+  const hasClientCreds = Boolean(lastTwitCastingState.hasClientCreds);
+  const cfgState = currentConfigStatus.status;
+  if (hasClientCreds && cfgState !== 'corrupt') {
+    btnTcAuth.disabled = false;
+    btnTcAuth.title = '';
+    if (lblTcAuthReason) {
+      lblTcAuthReason.textContent = '';
+      lblTcAuthReason.style.display = 'none';
+    }
+    return;
+  }
+
+  btnTcAuth.disabled = true;
+  let reason;
+  if (cfgState === 'corrupt') {
+    reason = '認可ボタン無効: twitch_config.json を読み込めないため Client ID / Secret を取得できません（上部のエラー案内を確認してください）';
+  } else if (cfgState === 'missing') {
+    reason = '認可ボタン無効: twitch_config.json が見つかりません（作成して twitcasting_client_id / twitcasting_client_secret を記入してください）';
+  } else {
+    reason = '認可ボタン無効: twitch_config.json に twitcasting_client_id / twitcasting_client_secret が未記入です';
+  }
+  btnTcAuth.title = reason;
+  if (lblTcAuthReason) {
+    lblTcAuthReason.textContent = reason;
+    lblTcAuthReason.style.display = 'block';
+  }
+}
+
+function applyConfigStatus(st, { triggerRefresh = true } = {}) {
+  if (!st || typeof st !== 'object') return;
+  const rawStatus = st.status;
+  if (rawStatus !== 'ok' && rawStatus !== 'missing' && rawStatus !== 'corrupt') return;
+
+  const prevStatus = currentConfigStatus.status;
+  const hasDetail = Object.prototype.hasOwnProperty.call(st, 'error_code');
+  const next = {
+    status: rawStatus,
+    error_code: hasDetail
+      ? (typeof st.error_code === 'string' ? st.error_code : null)
+      : (rawStatus === prevStatus ? currentConfigStatus.error_code : null),
+    line: hasDetail
+      ? (Number.isInteger(st.line) && st.line > 0 ? st.line : null)
+      : (rawStatus === prevStatus ? currentConfigStatus.line : null),
+    column: hasDetail
+      ? (Number.isInteger(st.column) && st.column > 0 ? st.column : null)
+      : (rawStatus === prevStatus ? currentConfigStatus.column : null)
+  };
+  currentConfigStatus = next;
+
+  const isCorrupt = next.status === 'corrupt';
+  if (configErrorBanner) {
+    configErrorBanner.classList.toggle('visible', isCorrupt);
+  }
+  if (configErrorDetail) {
+    configErrorDetail.textContent = isCorrupt ? formatConfigErrorDetail(next) : '';
+  }
+
+  updateTwitCastingAuthButton();
+
+  if (prevStatus === 'corrupt' && next.status !== 'corrupt' && triggerRefresh) {
+    setLog('✅ twitch_config.json の読み込みが回復しました。設定を再取得します...');
+    loadTwitchConfig();
+    loadTwitchStatus();
+    pollTwitCastingStatus();
+  }
+}
 
 let controlChannel = null;
 let authChannel = null;
@@ -242,9 +356,13 @@ if (rngVolume) rngVolume.addEventListener('input', () => { if (lblVolume) lblVol
 
 async function loadTwitchConfig() {
   try {
-    const res = await fetch(`${API_BASE}/api/config`, { cache: 'no-store' });
+    const fetchFn = (typeof authFetch === 'function') ? authFetch : fetch;
+    const res = await fetchFn(`${API_BASE}/api/config`, { cache: 'no-store' });
     if (!res.ok) return;
     const cfg = await res.json();
+    if (cfg.config_status) {
+      applyConfigStatus(cfg.config_status);
+    }
     if (cfg.viewer_settings && typeof cfg.viewer_settings === 'object') {
       applySettingsToForm(cfg.viewer_settings);
     }
@@ -308,6 +426,9 @@ function updateCurrentTwitchChannelInfo(channelInfo, syncTitleInput = false) {
 
 function applyTwitchStatus(st) {
   if (!st || typeof st !== 'object') return;
+  if (st.config_status) {
+    applyConfigStatus(st.config_status);
+  }
   const configured = Boolean(st.configured);
   const tokenInfo = (st.token_info && typeof st.token_info === 'object') ? st.token_info : {};
   const hasScopeDetail = Array.isArray(tokenInfo.missing_scopes);
@@ -331,7 +452,9 @@ function applyTwitchStatus(st) {
 
   if (!configured) {
     if (lblTwitchAuthStatus) {
-      lblTwitchAuthStatus.textContent = '未設定（twitch_config.json に Client ID / Access Token を設定してください）';
+      lblTwitchAuthStatus.textContent = (currentConfigStatus.status === 'corrupt')
+        ? '⚠️ 設定ファイル (twitch_config.json) を読み込めていないため未設定扱いになっています（上部のエラー案内を確認してください）'
+        : '未設定（twitch_config.json に Client ID / Access Token を設定してください）';
     }
     if (btnTwitchAuth) btnTwitchAuth.style.display = 'none';
     if (twitchChannelControls) twitchChannelControls.style.display = 'none';
@@ -637,6 +760,9 @@ async function pollViewerStatus() {
     const res = await fetch(`${API_BASE}/api/comment-viewer/status`, { cache: 'no-store' });
     if (!res.ok) return;
     const st = await res.json();
+    if (st.config_status) {
+      applyConfigStatus(st.config_status);
+    }
     if (!st.alive) {
       setDot(dotIrc, '', '本体未起動 / 応答なし (不明・停止)');
       setDot(dotEventSub, '', '本体未起動 / 応答なし (不明・停止)');
@@ -685,13 +811,17 @@ async function pollTwitCastingStatus() {
     if (res.status === 404) {
       setDot(dotTwitCasting, '', 'このサーバー構成では無効です');
       if (lblTcStatus) lblTcStatus.textContent = 'このサーバー構成では無効です';
-      if (btnTcAuth) btnTcAuth.style.display = 'none';
+      lastTwitCastingState = { unavailable: true, hasClientCreds: false };
+      updateTwitCastingAuthButton();
       if (tcTokenWarning) tcTokenWarning.classList.remove('visible');
       if (tcSetupGuide) tcSetupGuide.style.display = 'none';
       return;
     }
     if (!res.ok) return;
     const data = await res.json();
+    if (data.config_status) {
+      applyConfigStatus(data.config_status);
+    }
     const status = data.status || 'unconfigured';
     const hasClientCreds = Boolean(data.has_client_credentials);
     const userId = data.twitcasting_user_id || '';
@@ -699,11 +829,10 @@ async function pollTwitCastingStatus() {
     if (inpTcUserId && document.activeElement !== inpTcUserId && !inpTcUserId.dataset.edited && userId) {
       inpTcUserId.value = userId;
     }
-    if (btnTcAuth) {
-      btnTcAuth.style.display = hasClientCreds ? 'inline-block' : 'none';
-    }
+    lastTwitCastingState = { unavailable: false, hasClientCreds };
+    updateTwitCastingAuthButton();
     if (tcSetupGuide) {
-      tcSetupGuide.style.display = hasClientCreds ? 'none' : 'block';
+      tcSetupGuide.style.display = (hasClientCreds && currentConfigStatus.status !== 'corrupt') ? 'none' : 'block';
     }
 
     if (status === 'live') {
@@ -722,11 +851,15 @@ async function pollTwitCastingStatus() {
       setDot(dotTwitCasting, '', '無効 (viewer_settings.twitcasting_enabled=false)');
       if (lblTcStatus) lblTcStatus.textContent = '無効';
     } else {
-      setDot(dotTwitCasting, '', '未設定');
+      setDot(dotTwitCasting, '', currentConfigStatus.status === 'corrupt' ? '設定ファイル読込エラー' : '未設定');
       if (lblTcStatus) {
-        lblTcStatus.textContent = hasClientCreds
-          ? '未認可（「🔑 ツイキャス認可 / 再認可」を実行してください）'
-          : '未設定（twitch_config.json に Client ID / Secret を記入）';
+        if (currentConfigStatus.status === 'corrupt') {
+          lblTcStatus.textContent = '⚠️ 設定ファイル読込エラー（twitch_config.json を修正してください）';
+        } else {
+          lblTcStatus.textContent = hasClientCreds
+            ? '未認可（「🔑 ツイキャス認可 / 再認可」を実行してください）'
+            : '未設定（twitch_config.json に Client ID / Secret を記入）';
+        }
       }
     }
 
@@ -834,6 +967,7 @@ if (inpTcUserId) {
 }
 if (btnTcAuth) {
   btnTcAuth.addEventListener('click', () => {
+    if (btnTcAuth.disabled) return;
     window.open(`${API_BASE}/api/twitcasting/auth`, '_blank', 'width=560,height=720');
   });
 }

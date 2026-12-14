@@ -228,32 +228,71 @@ DEFAULT_COMMENT_VIEWER_SETTINGS = {
 
 
 # load_twitch_config のキャッシュ (Issue #106 / 監査 P-02)。
-# ファイルの stat (mtime_ns, サイズ) が変わらなければ読み直さない。
+# ファイルの stat (パス, mtime_ns, サイズ, inode) が変わらなければ読み直さない。
 # save_twitch_config は os.replace でファイルを差し替えるため stat が変わり、
-# 次回の読み込みで自動的に再読込される（明示的な無効化は不要）。
+# 次回の読み込みで自動的に再読込される。
 # 返り値は呼び出し側が書き換える前提（save の current.update() 等）のため、
 # キャッシュ本体は返さず毎回ディープコピーを返す。
-_CONFIG_CACHE = {"key": None, "value": None}
+CONFIG_STATUS_OK = "ok"
+CONFIG_STATUS_MISSING = "missing"
+CONFIG_STATUS_CORRUPT = "corrupt"
+
+CONFIG_ERROR_INVALID_JSON = "invalid_json"
+CONFIG_ERROR_INVALID_ENCODING = "invalid_encoding"
+CONFIG_ERROR_ROOT_NOT_OBJECT = "root_not_object"
+CONFIG_ERROR_READ_ERROR = "read_error"
+
+_CONFIG_CACHE = {"key": None, "value": None, "status": None}
+
+
+def _make_config_status(status, error_code=None, line=None, column=None):
+    """設定ファイル読込状態の構造化辞書を生成する (Issue #148)。
+
+    設定値・ファイル本文・フルパス・例外生文字列を一切含めない。
+    line / column は正の整数のみ許可する。
+    """
+    safe_line = line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else None
+    safe_column = column if isinstance(column, int) and not isinstance(column, bool) and column > 0 else None
+    return {
+        "status": status,
+        "error_code": error_code,
+        "line": safe_line,
+        "column": safe_column,
+    }
 
 
 def _config_file_key():
     try:
         st = os.stat(CONFIG_FILE)
-        return (st.st_mtime_ns, st.st_size)
+        return (CONFIG_FILE, st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
-        return None
+        return (CONFIG_FILE, None, None, None)
+
+
+def _ensure_config_loaded_locked():
+    """_CONFIG_LOCK 保持下で最新の設定と読込状態をキャッシュへ反映する。"""
+    key = _config_file_key()
+    cached = _CONFIG_CACHE["value"]
+    cached_status = _CONFIG_CACHE.get("status")
+    if cached is not None and cached_status is not None and _CONFIG_CACHE["key"] == key:
+        return
+    fresh, status = _load_twitch_config_uncached_with_status()
+    _CONFIG_CACHE["key"] = key
+    _CONFIG_CACHE["value"] = fresh
+    _CONFIG_CACHE["status"] = status
 
 
 def load_twitch_config():
     with _CONFIG_LOCK:
-        key = _config_file_key()
-        cached = _CONFIG_CACHE["value"]
-        if cached is not None and _CONFIG_CACHE["key"] == key:
-            return copy.deepcopy(cached)
-        fresh = _load_twitch_config_uncached()
-        _CONFIG_CACHE["key"] = key
-        _CONFIG_CACHE["value"] = fresh
-        return copy.deepcopy(fresh)
+        _ensure_config_loaded_locked()
+        return copy.deepcopy(_CONFIG_CACHE["value"])
+
+
+def get_twitch_config_status():
+    """twitch_config.json の読込状態を構造化辞書で返す（防御コピー、自動回復対応）。"""
+    with _CONFIG_LOCK:
+        _ensure_config_loaded_locked()
+        return copy.deepcopy(_CONFIG_CACHE["status"])
 
 
 def _apply_category_preset_overrides():
@@ -318,12 +357,12 @@ def _backup_corrupt_config_file():
             backup = CONFIG_FILE + ".corrupt-" + time.strftime("%Y%m%d%H%M%S")
         with open(backup, "wb") as f:
             f.write(corrupt)
-        print(f"twitch_config.json を読み込めなかったため退避しました: {backup}")
+        print(f"twitch_config.json を読み込めなかったため退避しました: {os.path.basename(backup)}")
     except OSError as e:
-        print(f"Error backing up corrupt twitch_config.json: {e}")
+        print(f"Error backing up corrupt twitch_config.json: {type(e).__name__}")
 
 
-def _load_twitch_config_uncached():
+def _load_twitch_config_uncached_with_status():
     with _CONFIG_LOCK:
         base = {
             "client_id": "",
@@ -346,24 +385,50 @@ def _load_twitch_config_uncached():
             "pngtuber_source_name": "",
             "viewer_settings": DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
         }
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        base.update(loaded)
-                        if "viewer_settings" in loaded and isinstance(loaded["viewer_settings"], dict):
-                            merged_vs = DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
-                            merged_vs.update(loaded["viewer_settings"])
-                            base["viewer_settings"] = merged_vs
-                        _scrub_template_placeholders(base)
-                        return base
-                    print("Error loading twitch_config.json: root must be a JSON object")
-                    _backup_corrupt_config_file()
-            except Exception as e:
-                print(f"Error loading twitch_config.json: {e}")
-                _backup_corrupt_config_file()
-        return base
+        if not os.path.exists(CONFIG_FILE):
+            return base, _make_config_status(CONFIG_STATUS_MISSING)
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                base.update(loaded)
+                if "viewer_settings" in loaded and isinstance(loaded["viewer_settings"], dict):
+                    merged_vs = DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
+                    merged_vs.update(loaded["viewer_settings"])
+                    base["viewer_settings"] = merged_vs
+                _scrub_template_placeholders(base)
+                return base, _make_config_status(CONFIG_STATUS_OK)
+            print("Error loading twitch_config.json: root_not_object (root must be a JSON object)")
+            _backup_corrupt_config_file()
+            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_ROOT_NOT_OBJECT)
+        except FileNotFoundError:
+            return base, _make_config_status(CONFIG_STATUS_MISSING)
+        except UnicodeDecodeError:
+            print("Error loading twitch_config.json: invalid_encoding")
+            _backup_corrupt_config_file()
+            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_INVALID_ENCODING)
+        except json.JSONDecodeError as e:
+            status = _make_config_status(
+                CONFIG_STATUS_CORRUPT,
+                CONFIG_ERROR_INVALID_JSON,
+                line=e.lineno,
+                column=e.colno,
+            )
+            print(
+                f"Error loading twitch_config.json: invalid_json"
+                f" (line {status['line']}, column {status['column']})"
+            )
+            _backup_corrupt_config_file()
+            return base, status
+        except Exception:
+            print("Error loading twitch_config.json: read_error")
+            _backup_corrupt_config_file()
+            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_READ_ERROR)
+
+
+def _load_twitch_config_uncached():
+    cfg, _ = _load_twitch_config_uncached_with_status()
+    return cfg
 
 
 # HTTP API (/api/twitch/save-config) からクライアントが保存できる設定キーのホワイトリスト (Issue #49)。
@@ -429,6 +494,7 @@ def save_twitch_config(data, allow_empty_keys=(), allow_api_token=False, allowed
             if os.name == "posix":
                 os.chmod(tmp_file, 0o600)
             os.replace(tmp_file, CONFIG_FILE)
+            _CONFIG_CACHE["key"] = None
         except Exception as e:
             print(f"Error saving twitch_config.json: {e}")
             try:
@@ -444,11 +510,14 @@ def get_or_create_api_token():
 
     トークンは Git 管理外の twitch_config.json にのみ保持し、HTTP では
     localhost 限定の発行エンドポイント以外で返さない。
+    設定ファイル破損時は破損ファイルを自動上書きしない (Issue #148)。
     """
     with _CONFIG_LOCK:
         token = load_twitch_config().get("api_token", "")
         if token:
             return token
+        if get_twitch_config_status().get("status") == CONFIG_STATUS_CORRUPT:
+            return ""
         token = secrets.token_urlsafe(24)
         save_twitch_config({"api_token": token}, allow_api_token=True)
         return token
