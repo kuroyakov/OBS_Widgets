@@ -51,7 +51,9 @@ from .config import (
     OBS_WS_UPSTREAM_HOST,
     OBS_WS_UPSTREAM_PORT,
     CLIENT_WRITABLE_CONFIG_KEYS,
+    ConfigCorruptError,
     load_twitch_config,
+    get_twitch_config_status,
     save_twitch_config,
     get_or_create_api_token,
     read_env_local_obs_password,
@@ -1149,8 +1151,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         return ip == "::1" or ip.startswith("127.")
 
     def _has_valid_api_token(self):
-        expected = get_or_create_api_token()
         provided = self.headers.get("X-Widget-Token", "")
+        if not provided:
+            return False
+        expected = get_or_create_api_token()
         return bool(expected) and hmac.compare_digest(provided, expected)
 
     def _is_cross_origin_without_token(self):
@@ -1232,6 +1236,24 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         if self._is_null_origin() or not self._can_write():
             return ""
         return config.get("obs_password", "") or read_env_local_obs_password()
+
+    def _visible_config_status(self):
+        """twitch_config.json の読込状態を返す。LAN 未認証時は最小限 ({status}) に絞る (Issue #148)。"""
+        st = get_twitch_config_status()
+        if self._can_write():
+            return st
+        return {"status": st.get("status", "ok")}
+
+    def _send_config_corrupt_error(self):
+        """設定ファイル破損による保存抑止を HTTP 409 で返す (Issue #148)。"""
+        self.send_json(
+            {
+                "error": "設定ファイル (twitch_config.json) が破損しているため保存できません。ファイルを修正してから再試行してください。",
+                "code": "config_corrupt",
+                "config_status": self._visible_config_status(),
+            },
+            409,
+        )
 
     def _is_valid_obs_ws_origin(self):
         """/obs-ws トンネル接続時の Origin を厳密に検証する (Issue #52 / #98)。
@@ -1608,6 +1630,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             }
             payload = {
                 "status": "ok",
+                "config_status": self._visible_config_status(),
                 "configured": bool(config.get("client_id") and config.get("access_token")),
                 "channel_name": config.get("channel_name", ""),
                 "youtube_handle": config.get("youtube_handle", "@your_channel"),
@@ -1727,6 +1750,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
             self.send_json({
                 "status": "ok",
+                "config_status": self._visible_config_status(),
                 "configured": configured,
                 "tls_store_ok": tls_store_ok,
                 "tls_store": resp_tls_store,
@@ -2168,6 +2192,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             except Exception:
                 since_seq = 0
             res = _TWITCASTING_MANAGER.touch_client_poll(since_seq)
+            res = dict(res)
+            res["config_status"] = self._visible_config_status()
             self.send_json(res)
             return
 
@@ -2184,10 +2210,19 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 """, 403)
                 return
             config = load_twitch_config()
+            config_status = get_twitch_config_status()
             client_id = str(config.get("twitcasting_client_id") or "").strip()
             client_secret = str(config.get("twitcasting_client_secret") or "").strip()
             if not client_id or not client_secret:
-                self.send_html("""
+                if config_status.get("status") == "corrupt":
+                    self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ 設定ファイル (twitch_config.json) を読み込めませんでした</h3>
+                <p style="color:#cbd5e1;"><code>twitch_config.json</code> の引用符（全角・スマートクォート）や JSON 書式を確認・修正してからやり直してください。</p>
+                </body></html>
+                """, 400)
+                else:
+                    self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ ツイキャスの Client ID / Client Secret が未設定です</h3>
                 <p style="color:#cbd5e1;"><code>twitch_config.json</code> に <code>twitcasting_client_id</code> と <code>twitcasting_client_secret</code> を記入してからやり直してください。</p>
@@ -2290,7 +2325,16 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     save_payload["twitcasting_user_id"] = _validate_twitcasting_user_id_safe(verified_screen_id)
                 except ValueError:
                     pass
-            save_twitch_config(save_payload)
+            try:
+                save_twitch_config(save_payload)
+            except ConfigCorruptError:
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ 設定ファイル (twitch_config.json) が破損しているため保存できません</h3>
+                <p style="color:#cbd5e1;"><code>twitch_config.json</code> を修正してから再度認可を実行してください。</p>
+                </body></html>
+                """, 409)
+                return
             if _TWITCASTING_MANAGER is not None:
                 _TWITCASTING_MANAGER.force_reconnect()
 
@@ -2617,7 +2661,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/comment-viewer/status":
-            self.send_json(_get_comment_viewer_status_snapshot())
+            snap = dict(_get_comment_viewer_status_snapshot())
+            snap["config_status"] = self._visible_config_status()
+            self.send_json(snap)
             return
 
         if parsed.path == "/api/away-state":
@@ -3258,7 +3304,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     except ValueError as exc:
                         self.send_json({"error": str(exc)}, 400)
                         return
-            config = save_twitch_config(req_data, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+            try:
+                config = save_twitch_config(req_data, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+            except ConfigCorruptError:
+                self._send_config_corrupt_error()
+                return
             if isinstance(vs_in, dict):
                 global _viewer_settings_seq
                 with _comment_viewer_status_lock:
@@ -3487,7 +3537,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             if "youtube_video_id" in req_data:
                 save_payload["youtube_video_id"] = str(req_data["youtube_video_id"]).strip()
             if save_payload:
-                save_twitch_config(save_payload)
+                try:
+                    save_twitch_config(save_payload)
+                except ConfigCorruptError:
+                    self._send_config_corrupt_error()
+                    return
             YOUTUBE_MANAGER.force_reconnect()
             self.send_json({"status": "reconnecting", **save_payload})
             return
@@ -3516,7 +3570,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         self.send_json({"error": str(exc)}, 400)
                         return
             if save_payload:
-                save_twitch_config(save_payload, allow_empty_keys=("twitcasting_user_id",))
+                try:
+                    save_twitch_config(save_payload, allow_empty_keys=("twitcasting_user_id",))
+                except ConfigCorruptError:
+                    self._send_config_corrupt_error()
+                    return
             _TWITCASTING_MANAGER.force_reconnect()
             self.send_json({"status": "reconnecting", **save_payload})
             return
