@@ -46,7 +46,7 @@
 | `GET /api/voicevox/speakers` (`/api/voicevox/status`) | ローカル VOICEVOX Engine の話者・スタイル一覧 |
 | `GET /api/subtitle/lang` / `POST /api/subtitle/lang` | 字幕連動用の翻訳言語とタイマー状態の取得・更新 |
 | `GET /api/youtube/poll?since=<seq>` | YouTube Live チャット＆スパチャの差分取得 |
-| `GET /api/youtube/auth` / `GET /api/youtube/callback` | Google OAuth 2.0 認可フロー（localhost 専用。状態は `youtube_api_state.json` に保存） |
+| `GET /api/youtube/auth` / `GET /api/youtube/callback` | Google OAuth 2.0 認可フロー（localhost 専用。リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback` のポート `8080` 固定のため、`OBS_WIDGETS_PORT` 変更時は非対応。状態は `youtube_api_state.json` に保存） |
 | `GET /api/youtube/live/status` | YouTube 枠作成 API の認可・選択中ストリーム・直近枠状態・標準カテゴリ一覧 (`categories`) 取得（`Origin` + `_can_write` 保護、秘密値非露出） |
 | `GET /api/youtube/live/streams` | 認可済みチャンネルの既存ストリーム一覧取得（`liveStreams.list?mine=true`、非秘密メタ情報のみ、`Origin` + `_can_write` 保護） |
 | `POST /api/youtube/live/stream` | 配信枠に紐づける既存ストリーム ID・タイトルの選択保存（`Origin` + `_can_write` 保護） |

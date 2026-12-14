@@ -41,8 +41,12 @@ jobs:
           severity: "HIGH,CRITICAL"
           exit-code: "0"
 
+      - name: Report CVEs to GitHub Issues (PR dry-run)
+        if: success() && github.event_name == 'pull_request'
+        run: python3 tools/sbom_cve_issue.py --report /tmp/trivy-results.json --dry-run
+
       - name: Report CVEs to GitHub Issues
-        if: success()
+        if: success() && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/sbom_cve_issue.py --report /tmp/trivy-results.json

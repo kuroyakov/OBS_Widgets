@@ -828,7 +828,7 @@ def main():
         "--package",
         action="append",
         choices=sorted(PACKAGE_SPECS.keys()),
-        help="対象パッケージ名 (複数指定可、省略時は全10パッケージ)",
+        help=f"対象パッケージ名 (複数指定可、省略時は全{len(PACKAGE_SPECS)}パッケージ)",
     )
     parser.add_argument(
         "--zip",
