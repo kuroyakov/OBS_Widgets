@@ -83,7 +83,7 @@ OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `
    ```bash
    python3 server.py
    ```
-   （Windows では `py server.py` または `python server.py` を使用してください。`server.py` のダブルクリック起動や Windows 向け Python 導入手順の詳細は [CommentViewer/README.md](../CommentViewer/README.md#0-python-を用意するwindows-初回のみ) を参照してください。）
+   （Windows では `py server.py` または `python server.py` を使用してください。Python が未導入の場合は [python.org](https://www.python.org/downloads/windows/) から Python 3 を導入してください（`.msix` が開けない場合は PowerShell で `Add-AppxPackage .\python-manager-*.msix` と `py install --configure -y` を実行）。なお、`.py` が Python に関連付けられていれば `server.py` のダブルクリック起動も可能です。）
 3. `http://localhost:8080` で待ち受けが開始されれば起動完了です。ウィジェット利用中はターミナルを閉じずに起動したままにしてください（終了は `Ctrl+C`）。
 
 ### 待ち受けポートを変更する場合

@@ -40,7 +40,7 @@ python3 server.py
 
 ### 設定
 
-- Twitch / YouTube / ツイキャス連携: `twitch_config.example.json` を `twitch_config.json` にコピーして編集します（ご自身の Twitch アプリの Client ID / Secret が必要です）。認可後、`CommentViewer/settings.html` から Twitch のタイトル・カテゴリ確認・検索・変更やツイキャス認可も行えます。
+- Twitch / YouTube / ツイキャス連携: `twitch_config.example.json` を `twitch_config.json` にコピーして編集します（利用するプラットフォームの Client ID / Secret 等を記入してください。ツイキャス単体利用時は Twitch 用の記入・認可は不要です）。設定後、`CommentViewer/settings.html` から各プラットフォームの認可や Twitch のタイトル・カテゴリ確認・検索・変更を行えます。
 - YouTube 枠作成（API 連携・任意）: `CommentViewer/settings.html` から配信枠（任意でカテゴリ指定可）を作成して OBS/Aitum 送信開始で自動開始したい場合は、`youtube_api_client_secret.json` を配置して認可します（手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。
 - PngTuber: サーバー起動後にブラウザで設定ページ（`http://localhost:8080/PngTuber/settings.html`）を開いて、画像（4枚1組）・しきい値・対象マイクを設定できます（`pngtuber_config.json` に自動保存されます。手動編集する場合は `pngtuber_config.example.json` をコピーして使います。動作前提や詳細は [PngTuber/README.md](PngTuber/README.md) を参照）。
 - OBS WebSocket のパスワード等は `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーして設定します。

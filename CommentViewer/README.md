@@ -29,7 +29,7 @@ flowchart LR
 > **ツイキャス単体で利用する場合の最短ルート**:
 > 以下の順に進めてください（Twitch 用の記入・認可は不要です）。
 > 1. [0. Python を用意する（Windows 初回のみ）](#0-python-を用意するwindows-初回のみ)
-> 2. [1. 設定ファイル（`twitch_config.json`）を作成する](#1-設定ファイルtwitch_configjsonを作成する)（Twitch 項目は空欄のまま作成）
+> 2. [1. 設定ファイル（`twitch_config.json`）を作成する](#1-設定ファイルtwitch_configjsonを作成する)（Twitch 項目は空欄または `YOUR_...` のまま作成）
 > 3. [2. ローカル統合サーバーを起動する](#2-ローカル統合サーバーを起動する)
 > 4. [3. OBS にブラウザソースを追加する](#3-obs-にブラウザソースを追加する)
 > 5. [5. 任意機能のセットアップ > ツイキャス（TwitCasting）連携](#ツイキャスtwitcasting連携)（※「4. 管理ページから Twitch 認可と動作確認を行う」は読み飛ばせます）
@@ -59,8 +59,8 @@ flowchart LR
   - `client_id` / `client_secret`: [Twitch 開発者コンソール](https://dev.twitch.tv/console) で作成したアプリの値。
     - アプリの **OAuth リダイレクト URL** には `http://localhost:8080/api/twitch/callback` を登録してください（ポートを変更している場合は `8080` を読み替え）。
   - `channel_name`: 自分の Twitch チャンネル名
-- **ツイキャス単体で使う場合**: Twitch 関連項目は空欄のままにして、[ツイキャス（TwitCasting）連携](#ツイキャスtwitcasting連携) で `twitcasting_client_id` / `twitcasting_client_secret` を記入します。
-- `obs_password`: OBS WebSocket のパスワード（OBS の「ツール → WebSocket サーバー設定」で設定したもの。OBS 連携を使わない場合は空欄可）
+- **ツイキャス単体で使う場合**: Twitch 関連項目は空欄（またはテンプレートの `YOUR_...` のまま）にして、[ツイキャス（TwitCasting）連携](#ツイキャスtwitcasting連携) で `twitcasting_client_id` / `twitcasting_client_secret` を記入します。
+- `obs_password`: OBS WebSocket のパスワード（OBS の「ツール → WebSocket サーバー設定」で設定したもの。OBS 連携を使わない場合は空欄または `YOUR_OBS_PASSWORD` のまま可）
 
 ### 2. ローカル統合サーバーを起動する
 
@@ -100,6 +100,9 @@ flowchart LR
   - `twitch_config.json` の `youtube_handle`（または `youtube_video_id`）を設定します。
 - **YouTube 配信枠作成（API 連携）**:
   - Google Cloud Console で取得した OAuth クライアント JSON をパッケージ直下に `youtube_api_client_secret.json` として配置すると、管理ページから Google 認可・紐付け先ストリーム選択・枠作成（任意カテゴリ指定対応）を行えます（詳細手順は [../docs/youtube_live_setup.md](../docs/youtube_live_setup.md) を参照。ファイル未配置時は不活性のままです）。
+- **音声認識字幕ちゃん連動 ＆ Chrome 内蔵翻訳ブリッジ**:
+  - 同梱の `jimakuChan-auto-lang/` を Chrome に読み込み、拡張オプションへ API トークンを設定したうえで字幕ちゃんページを開いておきます（手順は [../jimakuChan-auto-lang/README.md](../jimakuChan-auto-lang/README.md) を参照）。
+
 #### ツイキャス（TwitCasting）連携
 
 1. [ツイキャス開発者ページ](https://twitcasting.tv/developer.php) でアプリを新規登録し、**Callback URL** に `http://localhost:8080/api/twitcasting/callback` を設定します（ポート変更時は `8080` を読み替え）。
@@ -112,14 +115,12 @@ flowchart LR
      - 秘密情報（Client Secret 等）を画面に表示・共有せずに設定の読込状態だけを確認したい場合は、パッケージのルートフォルダで以下を実行します（`True` / `False` のみ出力され、値は表示されません）。
        ```powershell
        # Windows（macOS / Linux は py を python3 に読み替え）
-       py -c "import json; d=json.load(open('twitch_config.json', encoding='utf-8')); print({k: bool(d.get(k)) for k in ('twitcasting_client_id','twitcasting_client_secret')})"
+       py -c "import json; d=json.load(open('twitch_config.json', encoding='utf-8')); print({k: bool(str(d.get(k) or '').strip()) for k in ('twitcasting_client_id','twitcasting_client_secret')})"
        ```
        - 正常かつ記入済みなら `{'twitcasting_client_id': True, 'twitcasting_client_secret': True}` と表示されます。
        - `False` が出る場合はキー未記入、`JSONDecodeError` が出る場合は書式エラー（スマートクォート混入等）です。
 4. アクセストークン有効期限は約 180 日（リフレッシュトークンなし）です。期限 14 日以内または失効時は管理ページに警告が出るため再認可してください。
 5. 初回対応範囲外: コメント投稿・削除等の書込 API、WebHook/Realtime 受信、アイテム専用アラート、合言葉・保護配信。
-- **音声認識字幕ちゃん連動 ＆ Chrome 内蔵翻訳ブリッジ**:
-  - 同梱の `jimakuChan-auto-lang/` を Chrome に読み込み、拡張オプションへ API トークンを設定したうえで字幕ちゃんページを開いておきます（手順は [../jimakuChan-auto-lang/README.md](../jimakuChan-auto-lang/README.md) を参照）。
 
 ## 使い方・カスタマイズ
 
