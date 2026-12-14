@@ -242,6 +242,45 @@ class TestSecurityCorsOriginHardening(unittest.TestCase):
                 self.assertIn(status, (401, 403), f"GET {ep} from {origin} without token should be denied")
                 self.assertNotIn("access-control-allow-origin", hdrs)
 
+    def test_launcher_status_requires_local_or_token(self):
+        status_mock = mock.Mock(return_value={"voicevox": {"running": True}})
+        with mock.patch.object(server_handler, "get_all_launcher_status", status_mock):
+            # ローカル接続（越境 Origin なし）はトークンなしで 200
+            st_local, _, body_local = _raw_http_request(self.port, "GET", "/api/launcher/status")
+            self.assertEqual(st_local, 200)
+            self.assertEqual(json.loads(body_local), {"voicevox": {"running": True}})
+            status_mock.assert_called_once()
+            status_mock.reset_mock()
+
+            # 越境 Origin かつトークンなし -> 401（get_all_launcher_status は呼ばれない）
+            st_cross, hdrs_cross, _ = _raw_http_request(
+                self.port, "GET", "/api/launcher/status", headers={"Origin": "https://sayonari.github.io"}
+            )
+            self.assertEqual(st_cross, 401)
+            self.assertNotIn("access-control-allow-origin", hdrs_cross)
+            status_mock.assert_not_called()
+
+            with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+                # 非ローカル + トークンなし -> 401
+                st_no_tok, _, _ = _raw_http_request(self.port, "GET", "/api/launcher/status")
+                self.assertEqual(st_no_tok, 401)
+                status_mock.assert_not_called()
+
+                # 非ローカル + 不正トークン -> 401
+                st_bad_tok, _, _ = _raw_http_request(
+                    self.port, "GET", "/api/launcher/status", headers={"X-Widget-Token": "wrong-token"}
+                )
+                self.assertEqual(st_bad_tok, 401)
+                status_mock.assert_not_called()
+
+                # 非ローカル + 有効トークン -> 200
+                st_ok, _, body_ok = _raw_http_request(
+                    self.port, "GET", "/api/launcher/status", headers={"X-Widget-Token": "secret-api-token"}
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(json.loads(body_ok), {"voicevox": {"running": True}})
+                status_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -318,48 +318,79 @@ class TestPngTuberMicAssignmentWriteGuard(unittest.TestCase):
         with mock.patch.object(server_handler, "_PNGTUBER_MIC_ASSIGNMENT_ENABLED", True), \
              mock.patch.object(server_handler, "_get_pngtuber_mic_assignment", get_mock), \
              mock.patch.object(server_handler, "_update_pngtuber_mic_assignment", update_mock), \
-             mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False), \
              mock.patch.object(server_handler, "get_or_create_api_token", return_value=fake_token), \
              mock.patch.object(server_config, "get_or_create_api_token", return_value=fake_token):
-            # 読み取り専用 GET はトークンなしで許可
+            # ローカル接続からの GET はトークンなしで許可
             status, body = _http_request(f"{self.base_url}/api/pngtuber/mic-assignment")
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body.decode("utf-8")), {"mode": "mode_a"})
             get_mock.assert_called_once_with()
+            get_mock.reset_mock()
 
-            # トークンなし POST -> 401（委譲されない）
+            # 越境 Origin かつトークンなし GET -> 401（ローカル接続でも遮断、委譲されない）
             status, _ = _http_request(
                 f"{self.base_url}/api/pngtuber/mic-assignment",
-                method="POST",
-                body=json.dumps({"mode": "mode_b"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Origin": "https://evil.example"},
             )
             self.assertEqual(status, 401)
-            update_mock.assert_not_called()
+            get_mock.assert_not_called()
 
-            # 不正なトークン付き POST -> 401（委譲されない）
-            status, _ = _http_request(
-                f"{self.base_url}/api/pngtuber/mic-assignment",
-                method="POST",
-                body=json.dumps({"mode": "mode_b"}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Widget-Token": "wrong-token"},
-            )
-            self.assertEqual(status, 401)
-            update_mock.assert_not_called()
+            with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+                # 非ローカル + トークンなし GET -> 401（委譲されない）
+                status, _ = _http_request(f"{self.base_url}/api/pngtuber/mic-assignment")
+                self.assertEqual(status, 401)
+                get_mock.assert_not_called()
 
-            # 有効なトークン付き POST -> 200（委譲される）
-            status, body = _http_request(
-                f"{self.base_url}/api/pngtuber/mic-assignment",
-                method="POST",
-                body=json.dumps({"mode": "mode_b"}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Widget-Token": fake_token},
-            )
-            self.assertEqual(status, 200)
-            self.assertEqual(
-                json.loads(body.decode("utf-8")),
-                {"status": "ok", "received": {"mode": "mode_b"}},
-            )
-            update_mock.assert_called_once_with({"mode": "mode_b"})
+                # 非ローカル + 不正トークン GET -> 401（委譲されない）
+                status, _ = _http_request(
+                    f"{self.base_url}/api/pngtuber/mic-assignment",
+                    headers={"X-Widget-Token": "wrong-token"},
+                )
+                self.assertEqual(status, 401)
+                get_mock.assert_not_called()
+
+                # 非ローカル + 有効トークン GET -> 200（委譲される）
+                status, body = _http_request(
+                    f"{self.base_url}/api/pngtuber/mic-assignment",
+                    headers={"X-Widget-Token": fake_token},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body.decode("utf-8")), {"mode": "mode_a"})
+                get_mock.assert_called_once_with()
+
+                # トークンなし POST -> 401（委譲されない）
+                status, _ = _http_request(
+                    f"{self.base_url}/api/pngtuber/mic-assignment",
+                    method="POST",
+                    body=json.dumps({"mode": "mode_b"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(status, 401)
+                update_mock.assert_not_called()
+
+                # 不正なトークン付き POST -> 401（委譲されない）
+                status, _ = _http_request(
+                    f"{self.base_url}/api/pngtuber/mic-assignment",
+                    method="POST",
+                    body=json.dumps({"mode": "mode_b"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Widget-Token": "wrong-token"},
+                )
+                self.assertEqual(status, 401)
+                update_mock.assert_not_called()
+
+                # 有効なトークン付き POST -> 200（委譲される）
+                status, body = _http_request(
+                    f"{self.base_url}/api/pngtuber/mic-assignment",
+                    method="POST",
+                    body=json.dumps({"mode": "mode_b"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Widget-Token": fake_token},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    json.loads(body.decode("utf-8")),
+                    {"status": "ok", "received": {"mode": "mode_b"}},
+                )
+                update_mock.assert_called_once_with({"mode": "mode_b"})
 
     def test_post_write_guard_applies_even_when_extension_disabled(self):
         fake_token = "dummy-test-widget-token"

@@ -26,6 +26,8 @@ _RESERVED_STATIC_NAMES = frozenset({
     "certs",
     "logs",
     "tools",
+    "away_agent",
+    "__pycache__",
     SERVER_MODULES_SUBDIR,
 })
 
@@ -92,7 +94,8 @@ def discover_static_mounts(base_dir, extensions_dir, *, warn_stream=None):
     BASE_DIR 側に同名のファイルまたは中身のある（再帰的にファイルが1つ以上ある）
     ディレクトリが存在する場合は BASE_DIR 側を優先し、起動時に警告ログを出す。
     BASE_DIR 側に空ディレクトリだけが残存している場合は衝突とせず、情報ログを出して
-    拡張側をマウントする。ドット始まりや予約名 (server_modules 等) はマウント対象外とする。
+    拡張側をマウントする。ドット始まり・予約名 (server_modules, away_agent 等)・
+    Python パッケージ (直下に __init__.py を持つディレクトリ) はマウント対象外とする。
     """
     if not extensions_dir or not os.path.isdir(extensions_dir):
         return {}
@@ -107,10 +110,12 @@ def discover_static_mounts(base_dir, extensions_dir, *, warn_stream=None):
         )
         return {}
     for name in entries:
-        if name.startswith(".") or name in _RESERVED_STATIC_NAMES:
+        if name.startswith(".") or name.lower() in _RESERVED_STATIC_NAMES:
             continue
         ext_entry = os.path.join(extensions_dir, name)
         if not os.path.isdir(ext_entry):
+            continue
+        if os.path.isfile(os.path.join(ext_entry, "__init__.py")):
             continue
         base_entry = os.path.join(base_dir, name)
         if os.path.exists(base_entry):
