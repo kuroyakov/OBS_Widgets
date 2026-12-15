@@ -27,8 +27,8 @@ flowchart LR
    - この時点で既定のお知らせテキストが右から左へスクロール表示されます。
 3. **OBS シーン連動を使う場合（任意）**:
    - OBS Studio で WebSocket サーバーを有効にします（[docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#3-obs-websocket-の有効化とパスワード設定)）。
-   - `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に OBS WebSocket のパスワードを記入します。
-   - OBS のシーン名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`）と異なる場合は、同ファイルの `OBS_SCENE_NAMES` で自分のシーン名に合わせて上書きしてください。
+   - 設定したパスワードは `data/twitch_config.json` の `obs_password` に保存します（`/api/config` 経由で自動反映されます。旧 `shared/env-config.local.js` の手動編集は不要です）。
+   - OBS のシーン名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`）と異なる場合は、`data/twitch_config.json`（または設定 API）の `obs_scene_names` で自分のシーン名に合わせて上書きしてください。
 
 ## 使い方・カスタマイズ
 
@@ -44,8 +44,8 @@ flowchart LR
 - **`js/info.js` の `defaultText` を書き換えたのに表示が変わらない**:
   - 初回表示時に `localStorage`（キー `stream_ticker_message_v1`）へ文面が保存されているためです。OBS ブラウザソースのキャッシュをクリアするか、ブラウザの DevTools で `localStorage.removeItem('stream_ticker_message_v1')` を実行してから再読み込みしてください。
 - **シーンを切り替えても定型文が変わらない**:
-  - OBS WebSocket サーバーが有効（ポート `4455`）で、`shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` が一致しているか確認してください。
-  - 実際の OBS シーン名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`）と異なる場合は、`shared/env-config.local.js` の `OBS_SCENE_NAMES` に設定してください。
+  - OBS WebSocket サーバーが有効（ポート `4455`）で、`data/twitch_config.json` の `obs_password` が一致しているか確認してください。
+  - 実際の OBS シーン名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`）と異なる場合は、`data/twitch_config.json` の `obs_scene_names` に設定してください。
 
 ---
 

@@ -8,8 +8,11 @@ ehthumbs.db
 Thumbs.db
 
 # Secrets & Local Configurations
+data/
 certs/
 extensions/
+*.migrated
+*.migrated-*
 twitch_config.json
 twitch_config.json.corrupt*
 comment_viewer_users.json

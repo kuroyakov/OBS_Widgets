@@ -531,7 +531,7 @@
         keepOpt.value = '';
         keepOpt.textContent = serverLabel
           ? `現在の設定を維持 (${serverLabel})`
-          : 'images/ から既存の画像を選択...';
+          : 'data/pngtuber_images/ から既存の画像を選択...';
         ui.selectEl.appendChild(keepOpt);
       }
 
@@ -539,7 +539,7 @@
         const emptyOpt = document.createElement('option');
         emptyOpt.value = '';
         emptyOpt.disabled = true;
-        emptyOpt.textContent = '(PngTuber/images/ に既存ファイルがありません)';
+        emptyOpt.textContent = '(data/pngtuber_images/ に既存ファイルがありません)';
         ui.selectEl.appendChild(emptyOpt);
       } else {
         for (const relPath of state.availableImages) {
@@ -700,7 +700,7 @@
           await fetchConfig(false, gen);
         }
       }
-      showBanner('設定を pngtuber_config.json に保存しました（サーバーへ自動反映されます）。', 'ok', 4500);
+      showBanner('設定を data/pngtuber_config.json に保存しました（サーバーへ自動反映されます）。', 'ok', 4500);
     } catch (e) {
       showBanner(`保存エラー: ${e.message}`, 'error');
     } finally {

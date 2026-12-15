@@ -24,7 +24,7 @@ flowchart LR
 
 1. 配布 ZIP（`chatcanvas-vX.Y.Z.zip`）を任意のフォルダへ展開します。
 2. OBS Studio の **「ツール → WebSocket サーバー設定」** を開き、WebSocket サーバーを有効にします（既定ポート `4455`、パスワード設定を推奨）。
-3. 展開したフォルダ内の `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に OBS 側で設定したパスワードを記入します（パスワード未設定のまま同一 PC のみで利用する場合は省略可能です）。
+3. 設定したパスワードを `data/twitch_config.json` の `obs_password` に保存します（`/api/config` 経由で自動反映されます。パスワード未設定のまま同一 PC のみで利用する場合は省略可能です）。
 4. 展開したフォルダ直下でローカル統合サーバーを起動します。
    ```bash
    python3 server.py
@@ -38,8 +38,8 @@ flowchart LR
 
 ### iPad 等から LAN 経由で操作する場合（任意構成）
 
-1. OBS 側の WebSocket サーバー設定で **パスワード認証を有効** にし、`shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` に同じパスワードを記入します。
-2. [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) に従い、パッケージ直下へ `certs/tls-cert.pem` と `certs/tls-key.pem` を配置します。
+1. OBS 側の WebSocket サーバー設定で **パスワード認証を有効** にし、`data/twitch_config.json` の `obs_password` に同じパスワードを保存します。
+2. [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) に従い、`data/certs/tls-cert.pem` と `data/certs/tls-key.pem` を配置します。
 3. `python3 server.py` を起動（または再起動）し、iPad のブラウザで `https://<ホスト名>.local:8443/ChatCanvas/pad.html` を開きます。
 4. 初回アクセス時にツールバーの **🔑 ボタン**（または自動表示されるモーダル）から API トークンを入力します。API トークンは配信 PC 側のブラウザで `http://localhost:8080/api/auth/token` を開くと確認できます。
 
@@ -59,13 +59,13 @@ flowchart LR
 
 - **ソース一覧が出ない**:
   - ツールバーの接続ステータス表示が「接続完了」になっているか確認してください。
-  - OBS Studio の「ツール → WebSocket サーバー設定」で WebSocket サーバーが有効（ポート `4455`）になっているか、`shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` が一致しているか確認してください。
+  - OBS Studio の「ツール → WebSocket サーバー設定」で WebSocket サーバーが有効（ポート `4455`）になっているか、`data/twitch_config.json` の `obs_password` が一致しているか確認してください。
   - 既定で **`🎯 映像のみ`** フィルタが有効になっているため、対象ソースが除外されていないか確認してください（ボタンを押すと全ソース表示に切替可）。
 - **キャプチャできない / 共有ボタンが押せない**:
   - 対象ソースが OBS 上で非表示・最小化・未出力になっていないか、`python3 server.py` が起動中か確認してください。
   - 既定の **「見せる」** モードでは、矩形が 0 個の間は誤公開防止のため共有ボタンが無効になります。プレビュー上で見せたい領域を 1 個以上ドラッグ選択してください。
 - **iPad から繋がらない**:
-  - 展開したフォルダ直下に `certs/tls-cert.pem` と `certs/tls-key.pem` が配置され、`python3 server.py` の起動ログにポート `8443`（HTTPS）の待ち受けが表示されているか確認してください。
+  - `data/certs/tls-cert.pem` と `data/certs/tls-key.pem` が配置され、`python3 server.py` の起動ログにポート `8443`（HTTPS）の待ち受けが表示されているか確認してください。
   - アクセス先 URL が `https://<ホスト名>.local:8443/ChatCanvas/pad.html` になっているか、同一 LAN 内かつファイアウォールでポート `8443` が遮断されていないか確認してください。
   - `401`（認証エラー）になる場合は、配信 PC の `http://localhost:8080/api/auth/token` で最新の `api_token` を確認して 🔑 ボタンから再入力し、OBS 側でパスワード認証が有効になっているか確認してください。
 

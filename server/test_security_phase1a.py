@@ -248,7 +248,10 @@ class TestSecurityPhase1aHttp(unittest.TestCase):
         before_cfg = self._read_config_file()
         for bad_payload in (
             {"obs_ws_host": "evil.example"},
-            {"obs_ws_port": 9999},
+            {"obs_ws_port": 0},
+            {"obs_ws_port": 70000},
+            {"obs_ws_port": "4455"},
+            {"obs_ws_port": True},
             {"api_token": "attacker-token"},
             {"unknown_key": "value"},
             {"current_ticker": "ok", "obs_ws_host": "evil.example"},

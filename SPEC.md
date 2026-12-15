@@ -19,21 +19,25 @@
 ## 2. サーバーの責務と不変条件
 
 - 静的配信: URL の第 1 セグメントでウィジェットを識別し、対応ディレクトリから配信します。
-- 機密保護: 設定ファイル（`twitch_config.json`、`youtube_api_client_secret.json`、
-  `youtube_api_state.json` および `.corrupt*` / `.tmp.*` 等）や証明書への直接 HTTP アクセスは
+- 設定・状態・ログの正本: 設定ファイル・状態ファイル・ログ・証明書・PNGTuber 画像の正本はすべて
+  `data/` 配下（環境変数 `OBS_WIDGETS_DATA_DIR` で上書き可）に集約します。旧ルート直下のファイルや
+  `certs/`・`logs/`・`PngTuber/images/` のみが存在する場合は初回に `data/` へ移行し、旧側は
+  `.migrated` として退避して併存させません。更新時は `data/` を持ち運ぶことで設定を引き継げます。
+- 機密保護: `data/` 配下全体および設定ファイル（`twitch_config.json`、`youtube_api_client_secret.json`、
+  `youtube_api_state.json` および `.corrupt*` / `.tmp.*` / `.migrated*` 等）や証明書への直接 HTTP アクセスは
   `403 Forbidden` を返します。
 - 状態変更系 POST は、同一オリジン（localhost）または有効なウィジェットトークン（`X-Widget-Token`、`shared/api-token.js` の仕組み）を要求します。`Origin: null` およびトークンなしの越境 `Origin` からの状態変更 POST・認証必須 GET・機密情報（`obs_password` 等）の取得は `403` / 空値で遮断します。
 - CORS（`Access-Control-Allow-Origin`）は `Origin` が存在し同一オリジンの場合のみ反射します（`Origin` なし時の `*` 反射および越境 `Origin` への反射は行いません）。`GET /api/auth/token` はローカル接続かつ `Origin` なしまたは同一オリジンの場合にのみ返却します。
 - 既知の信頼境界（字幕ちゃん連携）: `jimakuChan-auto-lang` は外部サイト（`sayonari.github.io` / `www.sayonari.com`）上で動作するため、`background.js`（トークン付与）と `content.js`（Isolated World の OBS WS 接続）により `api_token` と `obs_password` をページコンテキスト（MAIN world）から隔離しています。一方、字幕ちゃんページ自体が侵害された場合、ページ上の発話テキスト（`OBS_WIDGETS_JIMAKU_UTTERANCE`）自体は偽装され得る点が既知の信頼境界として残ります。
-- PngTuber の入力は設定ファイル（`pngtuber_config.json`）のみです。実行時の
+- PngTuber の入力は設定ファイル（`data/pngtuber_config.json`）のみです。アバター画像は
+  `data/pngtuber_images/` を正本とし、`/api/pngtuber/image/<slot>` 経由で配信します。実行時の
   マイク割当変更のような運用操作は、外部ツールが設定ファイル自体を書き換える
   ことで行い、サーバーはファイルの変更を自動検出して反映します。
-- ログ: サーバーイベントは `logs/event-YYYYMMDD.jsonl`（14 日保持）、
-  コメント・アラート履歴は `logs/feed-YYYYMMDD.jsonl` に記録します。どちらも git 管理外です。
-  履歴ログは既定で配信中のみ記録しますが、`twitch_config.json` の
+- ログ: サーバーイベントは `data/logs/event-YYYYMMDD.jsonl`（14 日保持）、
+  コメント・アラート履歴は `data/logs/feed-YYYYMMDD.jsonl` に記録します。どちらも git 管理外です。
+  履歴ログは既定で配信中のみ記録しますが、`data/twitch_config.json` の
   `feed_log.record_off_stream_comments` を `true` にした場合のみ、配信外のコメントを
-  `"off_stream": true` 付きで記録します（この設定は設定ファイルの直接編集のみで切り替え、
-  `POST /api/twitch/save-config` からは変更できません）。
+  `"off_stream": true` 付きで記録します（`POST /api/twitch/save-config` の書き込み対象外）。
 
 ## 3. 主要 API 契約（本体）
 
@@ -42,11 +46,11 @@
 | `GET /api/config` | ローカル設定値（OBS 接続先・チャンネル名・表示設定）の軽量返却 |
 | `GET /api/status` (`/api/twitch/status`) | Twitch 認証状態・現在のチャンネル情報・カテゴリプリセット・表示設定の一括取得（`?refresh=1` は `can_write` 時のみ検証キャッシュをバイパス） |
 | `GET /api/twitch/categories` | Twitch Helix `search/categories` によるカテゴリ候補検索（`id`/`name` のみ返却、`Origin` + `_can_write` 保護） |
-| `GET /api/twitch/auth` / `GET /api/twitch/callback` | Twitch OAuth 認可フロー（トークンは `twitch_config.json` に保存） |
+| `GET /api/twitch/auth` / `GET /api/twitch/callback` | Twitch OAuth 認可フロー（トークンは `data/twitch_config.json` に保存） |
 | `GET /api/voicevox/speakers` (`/api/voicevox/status`) | ローカル VOICEVOX Engine の話者・スタイル一覧 |
 | `GET /api/subtitle/lang` / `POST /api/subtitle/lang` | 字幕連動用の翻訳言語とタイマー状態の取得・更新 |
 | `GET /api/youtube/poll?since=<seq>` | YouTube Live チャット＆スパチャの差分取得 |
-| `GET /api/youtube/auth` / `GET /api/youtube/callback` | Google OAuth 2.0 認可フロー（localhost 専用。リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback` のポート `8080` 固定のため、`OBS_WIDGETS_PORT` 変更時は非対応。状態は `youtube_api_state.json` に保存） |
+| `GET /api/youtube/auth` / `GET /api/youtube/callback` | Google OAuth 2.0 認可フロー（localhost 専用。リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback` のポート `8080` 固定のため、`OBS_WIDGETS_PORT` 変更時は非対応。状態は `data/youtube_api_state.json` に保存） |
 | `GET /api/youtube/live/status` | YouTube 枠作成 API の認可・選択中ストリーム・直近枠状態・標準カテゴリ一覧 (`categories`) 取得（`Origin` + `_can_write` 保護、秘密値非露出） |
 | `GET /api/youtube/live/streams` | 認可済みチャンネルの既存ストリーム一覧取得（`liveStreams.list?mine=true`、非秘密メタ情報のみ、`Origin` + `_can_write` 保護） |
 | `POST /api/youtube/live/stream` | 配信枠に紐づける既存ストリーム ID・タイトルの選択保存（`Origin` + `_can_write` 保護） |
@@ -55,7 +59,7 @@
 | `GET /api/pngtuber/level` | PNGTuber 向け音声レベルの単発取得 |
 | `GET /api/pngtuber/config` | PNGTuber の解決済み設定（画像 URL・しきい値・瞬き設定） |
 | `GET /api/pngtuber/image/<slot>` | 設定で指定されたローカル画像の配信（許可スロットのみ） |
-| `POST /api/twitch/save-config` | `twitch_config.json` への設定マージ保存 |
+| `POST /api/twitch/save-config` | `data/twitch_config.json` への設定マージ保存（OBS 共通設定を含むホワイトリスト検証付き） |
 | `POST /api/twitch/set-category` (`/api/twitch/set-title`) | Twitch Helix API による配信カテゴリ・タイトル更新（公開側コア API、`Origin` + `_can_write` 保護、成功時に `/api/status` キャッシュ無効化） |
 | `POST /api/twitch/eventsub/subscribe` | EventSub WebSocket セッションへのイベント購読登録 |
 | `POST /api/translate` | サーバーサイド翻訳（Google Translate GTX + MyMemory フォールバック） |
@@ -82,17 +86,17 @@
   マウントされます。本体側に同名のファイル、または中身のあるディレクトリが存在する
   場合は本体側が優先され、拡張側は無効化されます（起動時に警告を出します）。
   本体側に空ディレクトリしか無い場合は衝突とみなさず、拡張側をマウントします。
-  ドット始まりの名前と予約名（`server_modules` 等）はマウント対象外です。
+  ドット始まりの名前と予約名（`server_modules`、`data` 等）はマウント対象外です。
 - **任意モジュール**: 本体 `server/` パッケージに同名モジュールが無い場合に限り、
   `server_modules/<name>.py` が読み込まれます。拡張モジュールは本体モジュールを
   絶対 import（`from server.X import ...`）で参照できます。
-- 拡張側の設定ファイルは本体側の解決規則（`server.config` の `BASE_DIR`）に従い、
+- 拡張側の設定ファイルは本体側の解決規則（`server.config` の `DATA_DIR` / `resolve_data_file`）に従い、
   拡張ディレクトリには置きません。
 
 ## 5. クライアント共通契約（shared/）
 
-- `shared/env-config.js`: 環境定数の既定値。個別環境の上書きは git 管理外の
-  `shared/env-config.local.js` で行います。
+- `shared/env-config.js`: 環境定数の既定値と `GET /api/config`（正本 `data/twitch_config.json`）からの
+  自動反映。旧 `shared/env-config.local.js` は移行元としてのみ扱い、手動編集は不要です。
 - `shared/api-token.js`: 状態変更系 API 用トークンの付与。
 - `shared/page-ready.js`: ページの読み込み完了をサーバーへ知らせる合図。
   サーバーはこの合図を 200 で受け流し、拡張モジュールが順次再読み込み等に利用できます。

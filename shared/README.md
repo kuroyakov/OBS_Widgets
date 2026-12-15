@@ -14,5 +14,5 @@ shared/
 ## 主なメリット
 
 1. **固定IPハードコードの撤廃**: `WS_HOST` が `location.hostname || 'localhost'` を自動解決するため、Mac ローカル（OBS ブラウザソース）から開いても iPad Safari（LAN 経由）から開いても、Mac の IP アドレス変更に影響されずそのまま接続できます。
-2. **OBS パスワード・シーン名の一元管理**: パスワードやシーン名を変更したい場合、[env-config.js](env-config.js) の1箇所を書き換えるだけで全 Widget に反映されます。
+2. **OBS パスワード・シーン名の一元管理**: 設定の正本はサーバー側の `data/twitch_config.json` に集約されており、[env-config.js](env-config.js) が `GET /api/config` から取得して全 Widget へ自動反映します。
 3. **ゾンビ接続・メモリリーク防止**: [obs-client.js](obs-client.js) の `createManagedObsClient()` が再接続時の `removeAllListeners()`・`disconnect()` および単一タイマー排他制御を保証します。

@@ -23,9 +23,11 @@ import time
 
 from server.config import (
     BASE_DIR,
+    DATA_DIR,
     OBS_WS_UPSTREAM_HOST,
     OBS_WS_UPSTREAM_PORT,
     load_twitch_config,
+    migrate_legacy_file,
     read_env_local_obs_password,
 )
 from server.obs_ws import (
@@ -35,7 +37,16 @@ from server.obs_ws import (
 )
 from server.voice_command import load_voice_command_config
 
-STATE_FILE = os.path.join(BASE_DIR, "subtitle_mute_link_state.json")
+STATE_FILE = os.path.join(DATA_DIR, "subtitle_mute_link_state.json")
+_DEFAULT_STATE_FILE = STATE_FILE
+_LEGACY_STATE_FILE = os.path.join(BASE_DIR, "subtitle_mute_link_state.json")
+
+
+def _resolve_state_path(state_path=None):
+    target = state_path or STATE_FILE
+    if target == _DEFAULT_STATE_FILE:
+        migrate_legacy_file(_LEGACY_STATE_FILE, target)
+    return target
 
 DEFAULT_RECONNECT_INTERVAL_SEC = 2.0
 DEFAULT_POLL_SLICE_SEC = 0.5
@@ -157,7 +168,7 @@ def load_hidden_state(state_path=None):
     各要素のキーは (canvas_uuid, scene_name, scene_item_id) で一意化される。
     canvas_uuid のない旧記録は None（メインキャンバス扱い）として読み込まれる。
     """
-    target = state_path or STATE_FILE
+    target = _resolve_state_path(state_path)
     if not os.path.exists(target):
         return []
     try:
@@ -211,7 +222,7 @@ def load_hidden_state(state_path=None):
 
 def save_hidden_state(hidden_items, state_path=None):
     """状態ファイルをアトミック書き込みで保存する。"""
-    target = state_path or STATE_FILE
+    target = _resolve_state_path(state_path)
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)

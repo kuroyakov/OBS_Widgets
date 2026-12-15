@@ -13,9 +13,11 @@ import tempfile
 import threading
 import time
 
-from .config import BASE_DIR
+from .config import BASE_DIR, DATA_DIR, migrate_legacy_file
 
-USERS_FILE = os.path.join(BASE_DIR, "comment_viewer_users.json")
+USERS_FILE = os.path.join(DATA_DIR, "comment_viewer_users.json")
+_DEFAULT_USERS_FILE = USERS_FILE
+_LEGACY_USERS_FILE = os.path.join(BASE_DIR, "comment_viewer_users.json")
 VALID_PLATFORMS = ("twitch", "youtube", "twitcasting")
 _MAX_SEEN_MESSAGE_IDS = 500
 _MAX_CALL_NAME_LEN = 200
@@ -135,7 +137,10 @@ def _safe_int(value: object, default: int = 0) -> int:
 
 
 def _resolve_users_file(users_file: str | None) -> str:
-    return USERS_FILE if users_file is None else users_file
+    path = USERS_FILE if users_file is None else users_file
+    if path == _DEFAULT_USERS_FILE:
+        migrate_legacy_file(_LEGACY_USERS_FILE, path)
+    return path
 
 
 def list_users(users_file: str | None = None) -> list[dict]:

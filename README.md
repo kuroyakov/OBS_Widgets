@@ -40,17 +40,17 @@ python3 server.py
 
 ### 設定
 
-- Twitch / YouTube / ツイキャス連携: `twitch_config.example.json` を `twitch_config.json` にコピーして編集します（利用するプラットフォームの Client ID / Secret 等を記入してください。ツイキャス単体利用時は Twitch 用の記入・認可は不要です）。設定後、`CommentViewer/settings.html` から各プラットフォームの認可や Twitch のタイトル・カテゴリ確認・検索・変更を行えます。
-- YouTube 枠作成（API 連携・任意）: `CommentViewer/settings.html` から配信枠（任意でカテゴリ指定可）を作成して OBS/Aitum 送信開始で自動開始したい場合は、`youtube_api_client_secret.json` を配置して認可します（手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。
-- PngTuber: サーバー起動後にブラウザで設定ページ（`http://localhost:8080/PngTuber/settings.html`）を開いて、画像（4枚1組）・しきい値・対象マイクを設定できます（`pngtuber_config.json` に自動保存されます。手動編集する場合は `pngtuber_config.example.json` をコピーして使います。動作前提や詳細は [PngTuber/README.md](PngTuber/README.md) を参照）。
-- OBS WebSocket のパスワード等は `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーして設定します。
+- Twitch / YouTube / ツイキャス連携: `twitch_config.example.json` を `data/twitch_config.json` にコピーして編集します（利用するプラットフォームの Client ID / Secret 等を記入してください。ツイキャス単体利用時は Twitch 用の記入・認可は不要です）。設定後、`CommentViewer/settings.html` から各プラットフォームの認可や Twitch のタイトル・カテゴリ確認・検索・変更を行えます。
+- YouTube 枠作成（API 連携・任意）: `CommentViewer/settings.html` から配信枠（任意でカテゴリ指定可）を作成して OBS/Aitum 送信開始で自動開始したい場合は、`data/youtube_api_client_secret.json` を配置して認可します（手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。
+- PngTuber: サーバー起動後にブラウザで設定ページ（`http://localhost:8080/PngTuber/settings.html`）を開いて、画像（4枚1組）・しきい値・対象マイクを設定できます（`data/pngtuber_config.json` と `data/pngtuber_images/` に自動保存されます。手動編集する場合は `pngtuber_config.example.json` を `data/pngtuber_config.json` にコピーして使います。動作前提や詳細は [PngTuber/README.md](PngTuber/README.md) を参照）。
+- OBS 共通設定（パスワード・ポート・シーン名・ソース名・フィルタ名等）: 正本は `data/twitch_config.json` に一元保存され、各ウィジェットへ `GET /api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要。既存ファイルは初回起動時に `data/twitch_config.json` へ自動移行されます）。
 - **待ち受けポートの変更（既定 `8080` / TLS `8443` と競合する場合）**:
   - サーバー側: 環境変数 `OBS_WIDGETS_PORT`（HTTP）と `OBS_WIDGETS_TLS_PORT`（HTTPS）で変更できます（例: `OBS_WIDGETS_PORT=18080 python3 server.py`）。不正値（非数値・`1〜65535` 範囲外・TLS 有効時の HTTP と TLS の重複）を指定した場合はエラーを出して起動を中止します。
-  - `file://` で開くウィジェット: `shared/env-config.local.js` の `OBS_LOCAL_ENV` に `SERVER_PORT: 18080` を指定するとフォールバック接続先を合わせられます（サーバー経由 `http://localhost:<PORT>/...` で開く場合は設定不要です）。
+  - サーバー経由（`http://localhost:<PORT>/...`）で開くウィジェットは接続先ポートを自動追従するため追加設定は不要です（`file://` 直接起動時のみ既定 `8080` へ接続します）。
   - Chrome 拡張 `jimakuChan-auto-lang`: `chrome://extensions` から対象拡張機能の「拡張機能のオプション」を開き、統合サーバーのポート番号を変更・保存してください（既定値 `8080`）。
   - **ポート `8080` 固定の制約（YouTube OAuth 認可）**: YouTube Live 枠作成 API の Google OAuth 2.0 認可リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定です。`OBS_WIDGETS_PORT` を `8080` 以外に変更している場合は `/api/youtube/auth` / `/api/youtube/callback` による YouTube 認可は利用できないため、YouTube 認可を行う場合は既定ポート `8080` で起動してください。
   - **セキュリティ注意（TLS ポート `8443` / `/obs-ws` トンネル利用時）**:
-    - TLS（ポート `8443`）および `/obs-ws` トンネルを利用する場合は、**OBS 側の「ツール → WebSocket サーバー設定」でパスワード認証を必ず有効にしてください**（設定したパスワードを `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` や `twitch_config.json` に記入します）。
+    - TLS（ポート `8443`）および `/obs-ws` トンネルを利用する場合は、**OBS 側の「ツール → WebSocket サーバー設定」でパスワード認証を必ず有効にしてください**（設定したパスワードを `data/twitch_config.json` の `obs_password` または設定 API 経由で保存します）。
     - ポート `8443` をルーターのポート開放等でインターネット側へ公開せず、信頼された自宅 LAN 内でのみ使用してください。
 
 - **TLS 証明書ストアの警告 (`CERTIFICATE_VERIFY_FAILED` / `tls_store_ok: false`) が出る場合**:

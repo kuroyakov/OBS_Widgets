@@ -41,7 +41,17 @@ except Exception:
     pass
 
 try:
-    from server.config import PORT, BASE_DIR, TLS_PORT, TLS_CERT_FILE, TLS_KEY_FILE, SSL_CONTEXT_INFO
+    from server.config import (
+        PORT,
+        BASE_DIR,
+        TLS_PORT,
+        TLS_CERT_FILE,
+        TLS_KEY_FILE,
+        SSL_CONTEXT_INFO,
+        ensure_tls_certs_migrated,
+        migrate_env_local_to_config,
+        _apply_category_preset_overrides,
+    )
 except ValueError as e:
     print(f"[config] 起動エラー: {e}", file=sys.stderr, flush=True)
     sys.exit(1)
@@ -250,6 +260,7 @@ def _start_tls_server_if_configured():
     の可用性を優先してエラーを表示した上で HTTP のみで継続する
     (HTTP を閉じるかどうかは #94 フェーズ4で判断する)。
     """
+    ensure_tls_certs_migrated()
     if not (os.path.isfile(TLS_CERT_FILE) and os.path.isfile(TLS_KEY_FILE)):
         return None
     httpd_tls = None
@@ -348,6 +359,10 @@ def _warn_if_tls_store_unavailable(tls_info=None, stream=None):
 
 def run():
     os.chdir(BASE_DIR)
+
+    ensure_tls_certs_migrated()
+    migrate_env_local_to_config()
+    _apply_category_preset_overrides()
 
     _warn_if_tls_store_unavailable()
 

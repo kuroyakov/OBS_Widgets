@@ -10,7 +10,7 @@ Twitch チャット（`wss://irc-ws.chat.twitch.tv:443`）へ匿名接続で直�
 ```mermaid
 flowchart LR
   TwitchIRC["Twitch IRC<br/>(wss://irc-ws.chat.twitch.tv:443)"] -->|匿名接続・スタンプ抽出| StampAlert["StampAlert_Twitch/stamp-alert.html<br/>(OBS ブラウザソース)"]
-  EnvConfig["shared/env-config.local.js<br/>(TWITCH_CHANNEL)"] -->|チャンネル名読込| StampAlert
+  EnvConfig["server.py (/api/config)<br/>または ?channel="] -->|チャンネル名読込| StampAlert
 ```
 
 ## セットアップ（配布パッケージ利用時）
@@ -19,15 +19,9 @@ flowchart LR
 
 1. **配布 ZIP を展開する**:
    - 展開後の `StampAlert_Twitch/` と `shared/` のフォルダ構成を保ったまま任意の場所へ置きます。
-2. **対象の Twitch チャンネルを設定する（推奨: 設定ファイル方式）**:
-   - パッケージ直下の `shared/env-config.example.local.js` をコピーして `shared/env-config.local.js` を作成します。
-   - `TWITCH_CHANNEL` に自分の Twitch チャンネル名（英小文字・数字・`_`）を記入します。
-     ```javascript
-     window.OBS_LOCAL_ENV = {
-       TWITCH_CHANNEL: 'your_channel'
-     };
-     ```
-   - ※ URL パラメータ（`?channel=your_channel`）も最優先で認識しますが、OBS ブラウザソースの「ローカルファイル」チェック ON では `?channel=...` を付けられないため、OBS 利用時は上記の設定ファイル方式を推奨します。
+2. **対象の Twitch チャンネルを設定する**:
+   - **ローカル統合サーバー併用時（推奨）**: `data/twitch_config.json` の `channel_name` に自分の Twitch チャンネル名（英小文字・数字・`_`）を設定すると、`/api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要です）。
+   - **サーバーを使わず単体で利用する場合**: URL パラメータ `?channel=your_channel` を指定してください（OBS で「ローカルファイル」ではなく `http://localhost:8080/StampAlert_Twitch/stamp-alert.html` を開く場合は `data/twitch_config.json` の設定が自動反映されます）。
 3. **OBS ブラウザソースを追加する**:
    - OBS で「ブラウザ」ソースを追加し、**「ローカルファイル」** にチェックを入れて `StampAlert_Twitch/stamp-alert.html` を指定します。
    - **幅 / 高さ**: `1920` × `1080`（配信キャンバスの解像度）を設定します。
@@ -55,7 +49,7 @@ flowchart LR
 - **右上に黒いモニター枠が出たまま消えない**:
   - 初期状態では動作確認用に表示されます。OBS ブラウザソースの「対話 (操作)」で `H` キーを押すか、カスタム CSS に `#monitor-panel { display: none; }` を入れてください。
 - **「チャンネル名が不正です」または別のチャンネルに接続される**:
-  - `shared/env-config.local.js` の `TWITCH_CHANNEL` が正しく設定されているか（英小文字・数字・`_`、1〜25 文字）確認してください。
+  - `data/twitch_config.json` の `channel_name`（または URL パラメータ `?channel=`）が正しく設定されているか（英小文字・数字・`_`、1〜25 文字）確認してください。
   - `shared/` フォルダを移動・削除すると設定ファイルが読み込まれません。
 - **スタンプが表示されない**:
   - テスト発射（`T` キー / クリック）で表示されるか確認し、表示される場合はチャンネル名と接続状態を確認してください。1 メッセージあたり最大 20 個、画面上は同時最大 40 個まで表示されます。
@@ -78,5 +72,5 @@ StampAlert_Twitch/
 
 ### 動作の仕組み
 
-- `../shared/env-config.local.js` と `../shared/env-config.js` を読み込み、チャンネル名を `URL パラメータ (?channel=)` → `OBS_LOCAL_ENV.TWITCH_CHANNEL` → `server.py (/api/config)` の優先順で解決します。
+- `../shared/env-config.js` を読み込み、チャンネル名を `URL パラメータ (?channel=)` → `server.py (/api/config / 正本 data/twitch_config.json)` の順で解決します（互換のため旧 `OBS_LOCAL_ENV.TWITCH_CHANNEL` もフォールバック対応）。
 - Twitch IRC (`wss://irc-ws.chat.twitch.tv:443`) へ匿名アカウント (`justinfan...`) で接続し、`PRIVMSG` の `emotes` タグから Twitch CDN のスタンプ画像 URL を抽出してプリロード後にアニメーション描画します。

@@ -24,7 +24,7 @@ flowchart LR
 
 1. **OBS WebSocket を有効にし、パスワードを設定する**:
    - OBS Studio の「ツール → WebSocket サーバー設定」で WebSocket サーバーを有効にします（既定ポート `4455`）。
-   - パッケージ直下の `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に OBS 側のパスワードを記入します（OBS 側で認証を無効にしている場合は省略可）。
+   - サーバー利用時は `data/twitch_config.json` の `obs_password` に OBS 側のパスワードを保存すると `/api/config` 経由で自動反映されます（OBS 側で認証を無効にしている場合は省略可）。
 2. **OBS に表示用ブラウザソース（`viewer.html`）を追加する**:
    - OBS で「ブラウザ」ソースを追加し、ソース名を **`KeyboardVisualizer`**（任意ですが外部連携時の既定名）にします。
    - **「ローカルファイル」** にチェックを入れ、`KeyboardVisualizer/viewer.html` を指定します。
@@ -49,12 +49,12 @@ flowchart LR
     - BGM ソース名: 既定 `BGM`
     - フィルタ名: 既定 `Fade Out` / `Fade In`（Move Value フィルタ等）
     - 無音監視対象オーディオソース名: 既定 `Desktop Audio`
-  - 自分の OBS の名前が異なる場合は、`shared/env-config.local.js` の `OBS_MEDIA_SOURCES.bgm`、`OBS_FILTER_NAMES.bgmFadeOut` / `bgmFadeIn`、`OBS_AUDIO_SOURCES.desktop` で上書きできます。
+  - 自分の OBS の名前が異なる場合は、`data/twitch_config.json`（または設定 API）の `obs_media_sources.bgm`、`obs_filter_names.bgmFadeOut` / `bgmFadeIn`、`obs_audio_sources.desktop` で上書きできます（`/api/config` 経由で自動反映）。
 
 ## トラブル切り分け
 
 - **Chrome 側（`keyboard.html`）では光るが OBS 側（`viewer.html`）が光らない**:
-  - Chrome と OBS ブラウザソースは別プロセスのため、OBS WebSocket 経由で連携しています。両方の OBS 接続状態と、`shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` を確認してください。
+  - Chrome と OBS ブラウザソースは別プロセスのため、OBS WebSocket 経由で連携しています。両方の OBS 接続状態と、`data/twitch_config.json` の `obs_password` を確認してください。
 - **MIDI キーボードが認識されない**:
   - Chrome で開いているか確認し（Safari / Firefox では Web MIDI が制限される場合があります）、MIDI 権限がブロックされていないか確認してください。
 - **BGM 自動ダッキングが動かない**:

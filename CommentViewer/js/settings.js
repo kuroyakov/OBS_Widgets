@@ -142,7 +142,7 @@ function formatConfigErrorDetail(st) {
     return `JSON 書式エラー${loc}。引用符（全角・スマートクォート “ ” など）やカンマ・括弧の抜けを確認して修正・保存してください（修復すると自動で消えます）。`;
   }
   if (code === 'invalid_encoding') {
-    return '文字コードエラー。twitch_config.json を UTF-8 で保存し直してください（修復すると自動で消えます）。';
+    return '文字コードエラー。data/twitch_config.json を UTF-8 で保存し直してください（修復すると自動で消えます）。';
   }
   if (code === 'root_not_object') {
     return 'JSON のルートがオブジェクト（{ ... }）ではありません。ファイル全体が { で始まり } で終わる形式か確認してください（修復すると自動で消えます）。';
@@ -150,7 +150,7 @@ function formatConfigErrorDetail(st) {
   if (code === 'read_error') {
     return 'ファイルの読み取りに失敗しました。ファイルの配置や読み取り権限を確認してください（修復すると自動で消えます）。';
   }
-  return '設定ファイルが読めていません。twitch_config.json の引用符など JSON 書式を確認して修正・保存してください（修復すると自動で消えます）。';
+  return '設定ファイルが読めていません。data/twitch_config.json の引用符など JSON 書式を確認して修正・保存してください（修復すると自動で消えます）。';
 }
 
 function updateTwitCastingAuthButton() {
@@ -183,11 +183,11 @@ function updateTwitCastingAuthButton() {
   btnTcAuth.disabled = true;
   let reason;
   if (cfgState === 'corrupt') {
-    reason = '認可ボタン無効: twitch_config.json を読み込めないため Client ID / Secret を取得できません（上部のエラー案内を確認してください）';
+    reason = '認可ボタン無効: data/twitch_config.json を読み込めないため Client ID / Secret を取得できません（上部のエラー案内を確認してください）';
   } else if (cfgState === 'missing') {
-    reason = '認可ボタン無効: twitch_config.json が見つかりません（作成して twitcasting_client_id / twitcasting_client_secret を記入してください）';
+    reason = '認可ボタン無効: data/twitch_config.json が見つかりません（作成して twitcasting_client_id / twitcasting_client_secret を記入してください）';
   } else {
-    reason = '認可ボタン無効: twitch_config.json に twitcasting_client_id / twitcasting_client_secret が未記入です';
+    reason = '認可ボタン無効: data/twitch_config.json に twitcasting_client_id / twitcasting_client_secret が未記入です';
   }
   btnTcAuth.title = reason;
   if (lblTcAuthReason) {
@@ -228,7 +228,7 @@ function applyConfigStatus(st, { triggerRefresh = true, source = null } = {}) {
   updateTwitCastingAuthButton();
 
   if (prevStatus === 'corrupt' && next.status !== 'corrupt' && triggerRefresh) {
-    setLog('✅ twitch_config.json の読み込みが回復しました。設定を再取得します...');
+    setLog('✅ data/twitch_config.json の読み込みが回復しました。設定を再取得します...');
     if (source !== 'config') loadTwitchConfig();
     if (source !== 'twitch_status') loadTwitchStatus();
     if (source !== 'twitcasting') pollTwitCastingStatus();
@@ -460,8 +460,8 @@ function applyTwitchStatus(st) {
   if (!configured) {
     if (lblTwitchAuthStatus) {
       lblTwitchAuthStatus.textContent = (currentConfigStatus.status === 'corrupt')
-        ? '⚠️ 設定ファイル (twitch_config.json) を読み込めていないため未設定扱いになっています（上部のエラー案内を確認してください）'
-        : '未設定（twitch_config.json に Client ID / Access Token を設定してください）';
+        ? '⚠️ 設定ファイル (data/twitch_config.json) を読み込めていないため未設定扱いになっています（上部のエラー案内を確認してください）'
+        : '未設定（data/twitch_config.json に Client ID / Access Token を設定してください）';
     }
     if (btnTwitchAuth) btnTwitchAuth.style.display = 'none';
     if (twitchChannelControls) twitchChannelControls.style.display = 'none';
@@ -861,11 +861,11 @@ async function pollTwitCastingStatus() {
       setDot(dotTwitCasting, '', currentConfigStatus.status === 'corrupt' ? '設定ファイル読込エラー' : '未設定');
       if (lblTcStatus) {
         if (currentConfigStatus.status === 'corrupt') {
-          lblTcStatus.textContent = '⚠️ 設定ファイル読込エラー（twitch_config.json を修正してください）';
+          lblTcStatus.textContent = '⚠️ 設定ファイル読込エラー（data/twitch_config.json を修正してください）';
         } else {
           lblTcStatus.textContent = hasClientCreds
             ? '未認可（「🔑 ツイキャス認可 / 再認可」を実行してください）'
-            : '未設定（twitch_config.json に Client ID / Secret を記入）';
+            : '未設定（data/twitch_config.json に Client ID / Secret を記入）';
         }
       }
     }
