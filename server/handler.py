@@ -1136,6 +1136,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         try:
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if getattr(self, "close_connection", False):
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
         except (BrokenPipeError, ConnectionResetError):
@@ -3102,6 +3104,48 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         except Exception:
             req_data = {}
             json_valid = False
+
+        # 0-SHUTDOWN. 認証付きサーバー終了 API (Issue #156):
+        #   Windows (pythonw.exe) では SIGTERM による安全終了ができないため、
+        #   localhost 発信かつ有効な X-Widget-Token を持つリクエストに限定して
+        #   非同期でサーバーを安全停止する。ボディは空または {} を許容する。
+        if parsed.path == "/api/server/shutdown":
+            if self._is_null_origin() or self._is_cross_origin_without_token():
+                self.close_connection = True
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            if not self._client_is_local():
+                self.close_connection = True
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            if not self._has_valid_api_token():
+                self.close_connection = True
+                self.send_json({"error": "unauthorized: API token required"}, 401)
+                return
+            shutdown_cb = getattr(self.server, "request_shutdown", None)
+            if not callable(shutdown_cb):
+                self.close_connection = True
+                self.send_json({"error": "Shutdown handler unavailable"}, 503)
+                return
+            try:
+                shutdown_thread = threading.Thread(
+                    target=shutdown_cb, name="server-shutdown", daemon=True
+                )
+            except Exception:
+                self.close_connection = True
+                self.send_json({"error": "Failed to schedule shutdown"}, 500)
+                return
+            self.close_connection = True
+            self.send_json({"status": "shutting_down"}, 200)
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            try:
+                shutdown_thread.start()
+            except Exception:
+                pass
+            return
 
         # 0-OBS. OBS WebSocket 接続テスト API (Issue #154):
         #   localhost または有効な API トークンのみ許可。LAN 未認証や不正 Origin は 403。

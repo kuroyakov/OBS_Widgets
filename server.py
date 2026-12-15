@@ -20,6 +20,7 @@ OBS Widgets 統合ローカルWebサーバー エントリポイント
   pngtuber_audio は任意で、不在の構成 (配布用) では関連 API が無効になる
 """
 
+import ctypes
 import errno
 import os
 import signal
@@ -31,14 +32,163 @@ import time
 import threading
 from http.server import ThreadingHTTPServer
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_ENV_DATA_DIR = "OBS_WIDGETS_DATA_DIR"
+_WSAEADDRINUSE = 10048
+_WSAEACCES = 10013
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_STILL_ACTIVE = 259
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN32_KERNEL32 = None
+_WIN32_KERNEL32_LOCK = threading.Lock()
+
+
+def _ensure_base_dir_in_sys_path(base_dir=None, sys_path=None):
+    """Embeddable Python (._pth 未編集) でも server/ を import できるよう BASE_DIR を補完する (Issue #156)。"""
+    target = _SCRIPT_DIR if base_dir is None else os.path.abspath(base_dir)
+    paths = sys.path if sys_path is None else sys_path
+    try:
+        norm_target = os.path.normcase(os.path.abspath(target))
+    except OSError:
+        norm_target = target
+    for entry in paths:
+        if not entry:
+            continue
+        try:
+            if os.path.normcase(os.path.abspath(entry)) == norm_target:
+                return False
+        except OSError:
+            if entry == target:
+                return False
+    paths.insert(0, target)
+    return True
+
+
+class _NullTextStream:
+    """ログファイル・devnull ともに開けない場合の最終フォールバックストリーム。"""
+
+    encoding = "utf-8"
+
+    def write(self, s):
+        return len(s) if isinstance(s, str) else 0
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        return None
+
+    def close(self):
+        return None
+
+    def isatty(self):
+        return False
+
+    def writable(self):
+        return True
+
+
+class _SafeTextStream:
+    """書込・flush 時の OSError でサーバー起動やリクエスト処理を止めないログストリームラッパー。"""
+
+    def __init__(self, stream, path=None):
+        self._stream = stream
+        self.name = path or getattr(stream, "name", "<log>")
+        self.encoding = getattr(stream, "encoding", "utf-8")
+
+    def write(self, s):
+        try:
+            return self._stream.write(s)
+        except OSError:
+            return 0
+
+    def writelines(self, lines):
+        try:
+            self._stream.writelines(lines)
+        except OSError:
+            return None
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except OSError:
+            return None
+
+    def close(self):
+        try:
+            self._stream.close()
+        except OSError:
+            return None
+
+    def isatty(self):
+        return False
+
+    def writable(self):
+        return True
+
+
+def _resolve_server_log_dir(base_dir=None, environ=None):
+    """server/config.py の resolve_data_dir と同等の規則で data/logs パスを解決する。"""
+    root = _SCRIPT_DIR if base_dir is None else base_dir
+    env = os.environ if environ is None else environ
+    raw = env.get(_ENV_DATA_DIR)
+    data_dir = os.path.join(root, "data")
+    if raw is not None:
+        stripped = str(raw).strip()
+        if stripped:
+            expanded = os.path.expanduser(stripped)
+            if os.path.isabs(expanded):
+                data_dir = os.path.normpath(expanded)
+            else:
+                data_dir = os.path.normpath(os.path.join(root, expanded))
+    return os.path.join(data_dir, "logs")
+
+
+def _redirect_stdio_if_needed(log_dir=None, filename="server.log"):
+    """pythonw.exe 等で stdout/stderr が None の場合に data/logs 配下へリダイレクトする (Issue #156)。
+
+    stdout・stderr がともに有効な場合は何もしない（Mac/Linux やコンソール起動の既存挙動を維持）。
+    ログファイルの作成・オープンに失敗しても os.devnull または無害シンクへフォールバックし、起動を止めない。
+    """
+    need_stdout = sys.stdout is None
+    need_stderr = sys.stderr is None
+    if not need_stdout and not need_stderr:
+        return None
+
+    target_log_dir = _resolve_server_log_dir() if log_dir is None else log_dir
+    log_path = os.path.join(target_log_dir, filename)
+    stream = None
+    try:
+        os.makedirs(target_log_dir, exist_ok=True)
+        raw_stream = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        stream = _SafeTextStream(raw_stream, path=log_path)
+    except Exception:
+        try:
+            devnull_stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
+            stream = _SafeTextStream(devnull_stream, path=os.devnull)
+        except Exception:
+            stream = _NullTextStream()
+
+    if need_stdout:
+        sys.stdout = stream
+    if need_stderr:
+        sys.stderr = stream
+    return stream
+
+
 # OBS (obs_mothership.lua の os.execute) から子プロセスとして起動された際、
 # OBS本体の開いているソケット (port 4455 等) のファイルディスクリプタを継承してしまい
 # OBS再起動時やiPadからのWebSocket接続時にポート競合を起こすのを防ぐため、
-# 標準入出力(0,1,2)以外の継承FDを起動直後にすべてクローズする。
-try:
-    os.closerange(3, 4096)
-except Exception:
-    pass
+# POSIX 環境では標準入出力(0,1,2)以外の継承FDを起動直後にすべてクローズする。
+if os.name == "posix":
+    try:
+        os.closerange(3, 4096)
+    except Exception:
+        pass
+
+_ensure_base_dir_in_sys_path()
+_redirect_stdio_if_needed()
 
 try:
     from server.config import (
@@ -85,9 +235,46 @@ def _stop_optional_modules():
             pass
 
 
+class PortInUseError(RuntimeError):
+    """指定ポートがすでに別プロセスに使用されていることを示す起動エラー (Issue #156)。"""
+
+    def __init__(self, port, host, original_error):
+        self.port = port
+        self.host = host
+        self.original_error = original_error
+        super().__init__(
+            f"ポート {port} ({host}) はすでに使用されています。"
+            f"OBS_Widgets サーバーが二重起動していないか確認するか、"
+            f"環境変数 OBS_WIDGETS_PORT で別ポートを指定してください: {original_error}"
+        )
+
+
+def _is_addr_in_use_error(exc):
+    """OSError がポート使用中（アドレス競合）を示すか判定する（POSIX / Windows 両対応）。"""
+    if not isinstance(exc, OSError):
+        return False
+    err_no = getattr(exc, "errno", None)
+    win_err = getattr(exc, "winerror", None)
+    if err_no == errno.EADDRINUSE:
+        return True
+    if os.name == "nt":
+        if win_err in (_WSAEADDRINUSE, _WSAEACCES):
+            return True
+        if err_no in (_WSAEADDRINUSE, _WSAEACCES):
+            return True
+        wsa_in_use = getattr(errno, "WSAEADDRINUSE", None)
+        wsa_acces = getattr(errno, "WSAEACCES", None)
+        if err_no is not None and err_no in (wsa_in_use, wsa_acces):
+            return True
+    return False
+
+
 class ResilientThreadingHTTPServer(ThreadingHTTPServer):
     """IPv4 (0.0.0.0) のフォールバック用マルチスレッドHTTPサーバー"""
-    allow_reuse_address = True
+    # POSIX では TIME_WAIT からの即時再バインド用に SO_REUSEADDR を有効にする。
+    # Windows では SO_REUSEADDR が別プロセスによる二重バインドを許してしまうため
+    # 無効化し、server_bind() で SO_EXCLUSIVEADDRUSE を設定する (Issue #156)。
+    allow_reuse_address = (os.name != "nt")
     daemon_threads = True
 
     # 同時処理数の上限 (Issue #95)。半開き接続などによるスレッド占有で
@@ -99,6 +286,17 @@ class ResilientThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         self._request_slots = threading.Semaphore(self.MAX_CONCURRENT_REQUESTS)
         super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.allow_reuse_address = False
+            excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if excl_opt is not None:
+                try:
+                    self.socket.setsockopt(socket.SOL_SOCKET, excl_opt, 1)
+                except OSError:
+                    pass
+        super().server_bind()
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
@@ -166,7 +364,7 @@ class LoopbackV6ThreadingHTTPServer(ResilientThreadingHTTPServer):
         super().server_bind()
 
 
-def _create_server_on_port(port):
+def _create_server_on_port(port, *, retries=5, retry_interval=0.5):
     """指定ポートでサーバーを生成する。
 
     DualStack (tcp46) を基本とし、IPv6 自体が使えない環境でのみ IPv4 (tcp4) へ
@@ -176,16 +374,17 @@ def _create_server_on_port(port):
     リトライし、最終的にエラーとして呼び出し元へ返す。
     """
     last_err = None
-    for attempt in range(5):
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
         # 1. Dual-Stack (IPv6 + IPv4 両対応) でバインド試行
         try:
             return DualStackThreadingHTTPServer(("::", port), UnifiedWidgetHandler)
         except OSError as e:
             last_err = e
-            if e.errno == errno.EADDRINUSE:
+            if _is_addr_in_use_error(e):
                 # 使用中はフォールバックせずリトライ（双子防止）
-                if attempt < 4:
-                    time.sleep(0.5)
+                if attempt < attempts - 1:
+                    time.sleep(retry_interval)
                     continue
                 break
             # 2. IPv6 自体が使えない環境の場合は IPv4 でバインド試行
@@ -193,14 +392,14 @@ def _create_server_on_port(port):
                 return ResilientThreadingHTTPServer(("0.0.0.0", port), UnifiedWidgetHandler)
             except OSError as e2:
                 last_err = e2
-                if e2.errno == errno.EADDRINUSE and attempt < 4:
-                    time.sleep(0.5)
+                if _is_addr_in_use_error(e2) and attempt < attempts - 1:
+                    time.sleep(retry_interval)
                     continue
                 break
     raise last_err
 
 
-def _create_loopback_server(host, port):
+def _create_loopback_server(host, port, *, retries=5, retry_interval=0.5):
     """ループバックアドレス (127.0.0.1 / ::1) 専用のサーバーを生成する (Issue #117)。
 
     使用中の場合は双子サーバー防止のためフォールバックせずリトライし、
@@ -210,30 +409,42 @@ def _create_loopback_server(host, port):
         LoopbackV6ThreadingHTTPServer if ":" in host else ResilientThreadingHTTPServer
     )
     last_err = None
-    for attempt in range(5):
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
         try:
             return server_class((host, port), UnifiedWidgetHandler)
         except OSError as e:
             last_err = e
-            if e.errno == errno.EADDRINUSE and attempt < 4:
-                time.sleep(0.5)
+            if _is_addr_in_use_error(e) and attempt < attempts - 1:
+                time.sleep(retry_interval)
                 continue
             raise
     raise last_err
 
 
 def _start_http_loopback_servers():
-    """HTTP リスナーをループバック限定で起動する (Issue #94 フェーズ4 / #117)。
+    """HTTP リスナーをループバック限定で起動する (Issue #94 フェーズ4 / #117 / #156)。
 
-    平文 HTTP は Mac の中だけに閉じ、LAN を渡る通信は TLS (8443) に寄せる。
+    平文 HTTP はローカル環境の中に閉じ、LAN を渡る通信は TLS (8443) に寄せる。
     127.0.0.1 と ::1 の2本立てとし、片方が使えない環境 (IPv6 無効など) でも
-    残った方で継続する。両方とも生成できなければ例外として起動を止める。
+    残った方で継続する。ただしポート使用中 (EADDRINUSE / WSAEADDRINUSE / WSAEACCES)
+    を検出した場合は二重起動防止のため既に確保したリスナーも閉じて PortInUseError を送出する。
+    両方とも生成できなければ例外として起動を止める。
     """
     servers = []
     errors = []
     for host in ("127.0.0.1", "::1"):
         try:
             servers.append(_create_loopback_server(host, PORT))
+        except OSError as e:
+            if _is_addr_in_use_error(e):
+                for srv in servers:
+                    try:
+                        srv.server_close()
+                    except Exception:
+                        pass
+                raise PortInUseError(PORT, host, e) from e
+            errors.append((host, e))
         except Exception as e:
             errors.append((host, e))
     if not servers:
@@ -288,7 +499,83 @@ def _start_tls_server_if_configured():
     return httpd_tls
 
 
-def _process_name(pid):
+def _get_win32_kernel32():
+    """Windows の kernel32.dll ハンドルを初期化して返す（64bit HANDLE 向けに型定義済み）。"""
+    global _WIN32_KERNEL32
+    with _WIN32_KERNEL32_LOCK:
+        if _WIN32_KERNEL32 is not None:
+            return _WIN32_KERNEL32
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return None
+        k32 = win_dll("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        if hasattr(k32, "QueryFullProcessImageNameW"):
+            k32.QueryFullProcessImageNameW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        _WIN32_KERNEL32 = k32
+        return _WIN32_KERNEL32
+
+
+def _is_process_alive_posix(pid):
+    """POSIX でのプロセス生存確認（既存動作を維持）。"""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_process_alive_windows(pid, *, kernel32=None, get_last_error=None):
+    """Windows で ctypes (OpenProcess + GetExitCodeProcess) によりプロセス生存確認を行う (Issue #156)。
+
+    os.kill(pid, 0) は Windows で生存確認にならずシグナル送出・例外の原因となるため使用しない。
+    ERROR_ACCESS_DENIED (5) は対象プロセスが実在する（特権プロセス等）ことを意味するため True を返す。
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    k32 = _get_win32_kernel32() if kernel32 is None else kernel32
+    if k32 is None:
+        return False
+    last_err_fn = ctypes.get_last_error if get_last_error is None else get_last_error
+    handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return last_err_fn() == _WIN_ERROR_ACCESS_DENIED
+    try:
+        exit_code = ctypes.c_uint32(0)
+        ok = k32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        if not ok:
+            return last_err_fn() == _WIN_ERROR_ACCESS_DENIED
+        return exit_code.value == _WIN_STILL_ACTIVE
+    finally:
+        try:
+            k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _is_process_alive(pid):
+    """OS に応じた方法で指定 PID のプロセス生存を確認する。"""
+    if os.name == "nt":
+        return _is_process_alive_windows(pid)
+    return _is_process_alive_posix(pid)
+
+
+def _process_name_posix(pid):
     """ps でプロセス名を引く。引けない場合は空文字（判定をスキップする）"""
     try:
         out = subprocess.run(
@@ -300,7 +587,50 @@ def _process_name(pid):
         return ""
 
 
-def _owner_watchdog(httpd, owner_pid):
+def _process_name_windows(pid, *, kernel32=None):
+    """QueryFullProcessImageNameW でプロセス実行パスを引く。引けない場合は空文字。"""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return ""
+    k32 = _get_win32_kernel32() if kernel32 is None else kernel32
+    if k32 is None or not hasattr(k32, "QueryFullProcessImageNameW"):
+        return ""
+    handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buf_len = ctypes.c_uint32(1024)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        ok = k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))
+        if ok:
+            return buf.value.strip()
+        return ""
+    except Exception:
+        return ""
+    finally:
+        try:
+            k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _process_name(pid):
+    """OS に応じた方法でプロセス名（Windows は実行ファイルパス）を引く。"""
+    if os.name == "nt":
+        return _process_name_windows(pid)
+    return _process_name_posix(pid)
+
+
+def _parse_owner_pid(raw_value):
+    """OBS_WIDGETS_OWNER_PID の環境変数値を正の整数 PID として検証する。"""
+    cleaned = str(raw_value or "").strip()
+    if cleaned.isascii() and cleaned.isdigit():
+        pid = int(cleaned)
+        if pid > 0:
+            return pid
+    return None
+
+
+def _owner_watchdog(httpd, owner_pid, *, poll_interval=2.0, exit_fn=os._exit):
     """オーナー（OBS）の生存を監視し、消滅したらサーバーを終了させる。
 
     OBS の正常終了・クラッシュ・強制終了のいずれでも、終了イベント経由の
@@ -310,11 +640,9 @@ def _owner_watchdog(httpd, owner_pid):
     owner_name = ""
     tick = 0
     while True:
-        time.sleep(2)
+        time.sleep(poll_interval)
         tick += 1
-        try:
-            os.kill(owner_pid, 0)
-        except OSError:
+        if not _is_process_alive(owner_pid):
             break
         if tick % 5 == 1:
             name = _process_name(owner_pid)
@@ -329,7 +657,7 @@ def _owner_watchdog(httpd, owner_pid):
         httpd.shutdown()
     except Exception:
         pass
-    os._exit(0)
+    exit_fn(0)
 
 
 def _warn_if_tls_store_unavailable(tls_info=None, stream=None):
@@ -358,6 +686,7 @@ def _warn_if_tls_store_unavailable(tls_info=None, stream=None):
 
 
 def run():
+    _redirect_stdio_if_needed()
     os.chdir(BASE_DIR)
 
     ensure_tls_certs_migrated()
@@ -368,21 +697,44 @@ def run():
 
     # メインサーバー (port 8080)。互換用サブリスナー (旧 port 8000) は Issue #76 で廃止。
     # Issue #117 でループバック限定化し、LAN 向けは TLS (8443) のみになった
-    http_servers = _start_http_loopback_servers()
+    try:
+        http_servers = _start_http_loopback_servers()
+    except PortInUseError as e:
+        print(f"[server] 起動エラー: {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
     httpd = http_servers[0]
 
     # TLS (Issue #94 フェーズ1)。証明書が置かれている場合のみ HTTPS を併用する
     httpd_tls = _start_tls_server_if_configured()
 
+    # 認証付きシャットダウン API (POST /api/server/shutdown, Issue #156) 用の
+    # 冪等な停止コールバックを各ループバックリスナーへ登録する。
+    shutdown_lock = threading.Lock()
+    shutdown_requested = {"done": False}
+
+    def _request_shutdown():
+        with shutdown_lock:
+            if shutdown_requested["done"]:
+                return False
+            shutdown_requested["done"] = True
+        print("Shutdown requested via authenticated API. Stopping Unified Server...", flush=True)
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+        return True
+
+    for srv in http_servers:
+        srv.request_shutdown = _request_shutdown
+
     # 読み込み済みの任意常駐モジュールを起動する (Issue #37)
     start_optional_modules()
 
-    # OBS (obs_mothership.lua) から起動された場合は、OBS の PID が
+    # OBS (obs_mothership.lua / obs_widgets_launcher.lua) から起動された場合は、OBS の PID が
     # OBS_WIDGETS_OWNER_PID で渡される。オーナーの消滅を監視して自動終了する。
     # 手動起動 (start_server.command) では未設定のため監視しない。
-    owner_pid_raw = os.environ.get("OBS_WIDGETS_OWNER_PID", "").strip()
-    if owner_pid_raw.isdigit() and int(owner_pid_raw) > 0:
-        owner_pid = int(owner_pid_raw)
+    owner_pid = _parse_owner_pid(os.environ.get("OBS_WIDGETS_OWNER_PID", ""))
+    if owner_pid is not None:
         watchdog = threading.Thread(
             target=_owner_watchdog, args=(httpd, owner_pid), daemon=True
         )
@@ -398,20 +750,41 @@ def run():
         except Exception:
             pass
 
+    cleanup_lock = threading.Lock()
+    cleanup_done = {"done": False}
+
+    def _cleanup_servers():
+        with cleanup_lock:
+            if cleanup_done["done"]:
+                return
+            cleanup_done["done"] = True
+        _stop_optional_modules()
+        if httpd_tls is not None:
+            try:
+                httpd_tls.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd_tls.server_close()
+            except Exception:
+                pass
+        for srv in http_servers:
+            if srv is not httpd:
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+
     try:
         httpd.serve_forever()
     except (KeyboardInterrupt, SystemExit):
-        print("\nStopping Unified Server...")
-        _stop_optional_modules()
-        if httpd_tls is not None:
-            httpd_tls.shutdown()
-            httpd_tls.server_close()
-        for srv in http_servers:
-            try:
-                srv.shutdown()
-            except Exception:
-                pass
-            srv.server_close()
+        print("\nStopping Unified Server...", flush=True)
+    finally:
+        _cleanup_servers()
 
 
 if __name__ == "__main__":
