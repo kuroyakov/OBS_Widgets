@@ -13,6 +13,8 @@ import sys
 import copy
 import json
 import secrets
+import shutil
+import tempfile
 import threading
 import time
 
@@ -197,8 +199,17 @@ def migrate_legacy_dir(legacy_dir, target_dir):
             return "noop"
         target_has_files = _dir_has_any_file(target_dir)
         if not target_has_files:
+            norm_target = os.path.normpath(os.path.abspath(target_dir))
+            parent_dir = os.path.dirname(norm_target)
+            target_basename = os.path.basename(norm_target) or "target"
+            staging_dir = None
+            empty_backup_dir = None
             try:
-                os.makedirs(target_dir, exist_ok=True)
+                os.makedirs(parent_dir, exist_ok=True)
+                staging_dir = tempfile.mkdtemp(
+                    prefix=f".{target_basename}.migrate.tmp.",
+                    dir=parent_dir,
+                )
                 for root, _dirs, files in os.walk(legacy_dir):
                     rel_root = os.path.relpath(root, legacy_dir)
                     for fname in files:
@@ -206,12 +217,31 @@ def migrate_legacy_dir(legacy_dir, target_dir):
                         if not os.path.isfile(src_file):
                             continue
                         dst_file = (
-                            os.path.join(target_dir, fname)
+                            os.path.join(staging_dir, fname)
                             if rel_root == "."
-                            else os.path.join(target_dir, rel_root, fname)
+                            else os.path.join(staging_dir, rel_root, fname)
                         )
                         _atomic_copy_file(src_file, dst_file)
+
+                if os.path.isdir(norm_target) and not os.path.islink(norm_target):
+                    empty_backup_dir = f"{staging_dir}.empty"
+                    os.rename(norm_target, empty_backup_dir)
+                try:
+                    os.rename(staging_dir, norm_target)
+                    staging_dir = None
+                except Exception:
+                    if empty_backup_dir is not None and os.path.isdir(empty_backup_dir):
+                        try:
+                            os.rename(empty_backup_dir, norm_target)
+                            empty_backup_dir = None
+                        except OSError:
+                            pass
+                    raise
+                if empty_backup_dir is not None:
+                    shutil.rmtree(empty_backup_dir, ignore_errors=True)
             except Exception as exc:
+                if staging_dir is not None and os.path.exists(staging_dir):
+                    shutil.rmtree(staging_dir, ignore_errors=True)
                 print(
                     f"[data-migration] ディレクトリ移行に失敗したため旧ディレクトリを保持します"
                     f" ({os.path.basename(legacy_dir)}: {type(exc).__name__})",
@@ -295,10 +325,16 @@ def ensure_tls_certs_migrated():
         migrate_legacy_dir(LEGACY_TLS_CERTS_DIR, TLS_CERTS_DIR)
 
 
-def is_tls_configured(cert_file=None, key_file=None):
+def is_tls_configured(cert_file=None, key_file=None, *, migrate=True):
     """証明書と秘密鍵の両方が存在し、TLS リスナーが有効になる構成かを返す。"""
     if cert_file is None and key_file is None:
-        ensure_tls_certs_migrated()
+        if migrate:
+            ensure_tls_certs_migrated()
+        elif TLS_CERT_FILE == _DEFAULT_TLS_CERT_FILE and TLS_KEY_FILE == _DEFAULT_TLS_KEY_FILE:
+            legacy_cert = os.path.join(LEGACY_TLS_CERTS_DIR, os.path.basename(TLS_CERT_FILE))
+            legacy_key = os.path.join(LEGACY_TLS_CERTS_DIR, os.path.basename(TLS_KEY_FILE))
+            if os.path.isfile(legacy_cert) and os.path.isfile(legacy_key):
+                return True
     resolved_cert = TLS_CERT_FILE if cert_file is None else cert_file
     resolved_key = TLS_KEY_FILE if key_file is None else key_file
     return os.path.isfile(resolved_cert) and os.path.isfile(resolved_key)
@@ -336,7 +372,7 @@ def resolve_ports(environ=None, tls_enabled=None):
     return port, tls_port
 
 
-PORT, TLS_PORT = resolve_ports()
+PORT, TLS_PORT = resolve_ports(tls_enabled=is_tls_configured(migrate=False))
 
 # OBS WebSocket トンネル (Issue #115)。HTTPS で開いたページからは平文 ws:// へ
 # 接続できない (混合コンテンツ) ため、TLS リスナーにだけ WebSocket トンネルの
@@ -891,7 +927,13 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
 })
 
 
-def save_twitch_config(data, allow_empty_keys=(), allow_api_token=False, allowed_keys=None):
+def save_twitch_config(
+    data,
+    allow_empty_keys=(),
+    allow_api_token=False,
+    allowed_keys=None,
+    raise_on_error=False,
+):
     if not isinstance(data, dict):
         return load_twitch_config()
 
@@ -943,6 +985,8 @@ def save_twitch_config(data, allow_empty_keys=(), allow_api_token=False, allowed
                     os.remove(tmp_file)
             except Exception:
                 pass
+            if raise_on_error:
+                raise
         return current
 
 
@@ -1360,14 +1404,23 @@ def migrate_env_local_to_config(env_file=None):
                     merged_map.update(existing_map)
                     try:
                         validated_map = validate_obs_name_map(merged_map, field)
-                    except ValueError:
-                        continue
+                    except ValueError as exc:
+                        print(
+                            f"[data-migration] env-config.local.js の {field} が検証エラーのため"
+                            f"移行を中断し元ファイルを保持します ({exc})",
+                            file=sys.stderr,
+                        )
+                        return "error"
                     if validated_map != existing_map:
                         updates[field] = validated_map
 
             if updates:
                 try:
-                    save_twitch_config(updates, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+                    save_twitch_config(
+                        updates,
+                        allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS,
+                        raise_on_error=True,
+                    )
                 except Exception as exc:
                     print(
                         f"[data-migration] env-config.local.js からの設定保存に失敗したため元ファイルを保持します"
@@ -1398,5 +1451,6 @@ def migrate_env_local_to_config(env_file=None):
                 return "error"
 
 
-# カテゴリプリセットの上書き適用（load_twitch_config 一式の定義後に実行）
-_apply_category_preset_overrides()
+# 注: server.config の import だけで旧ファイル移行が発火しないよう、
+# カテゴリプリセットの上書き適用 (_apply_category_preset_overrides) は
+# サーバー起動処理 (server.py の run()) から明示的に呼び出す。

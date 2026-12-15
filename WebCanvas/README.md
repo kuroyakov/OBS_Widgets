@@ -5,7 +5,7 @@ iPad の Safari やブラウザから OBS の映像ソースをキャプチャ�
 ## 動作前提・構成イメージ
 
 - **必須環境**: OBS Studio 28+（**obs-websocket 有効化が必須**）
-- **iPad など別端末から描く場合（推奨）**: Python 3（同梱の `python3 server.py`、標準ライブラリのみ）＋ HTTPS 証明書（`certs/tls-cert.pem` / `certs/tls-key.pem`）
+- **iPad など別端末から描く場合（推奨）**: Python 3（同梱の `python3 server.py`、標準ライブラリのみ）＋ HTTPS 証明書（`data/certs/tls-cert.pem` / `data/certs/tls-key.pem`）
 - **同一 PC 内のみで利用する場合**: Python サーバー不要（ローカルファイルで完結可）
 
 ```mermaid
@@ -22,13 +22,13 @@ flowchart LR
 
 1. OBS Studio の **「ツール → WebSocket サーバー設定」** で WebSocket サーバーを有効にします（既定ポート `4455`）。
    - **セキュリティ注意**: iPad 等から LAN 経由（HTTPS ポート `8443` / `/obs-ws` トンネル）で利用する場合は、**OBS 側でパスワード認証を必ず有効**にし、ポート `8443` をインターネット側へ公開せず自宅 LAN 内のみで使用してください。
-2. パッケージ直下の `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に OBS 側のパスワードを記入します。
+2. 設定したパスワードを `data/twitch_config.json` の `obs_password` に保存します（`/api/config` 経由で自動反映されます。旧 `shared/env-config.local.js` の手動編集は不要です）。
 
 ### 2. 利用パターンに合わせて起動・配置する
 
 #### パターン A: iPad など別端末から描画する場合（推奨）
 
-1. [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) に従い、パッケージ直下へ `certs/tls-cert.pem` と `certs/tls-key.pem` を配置します（`mkcert` 推奨）。
+1. [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) に従い、`data/certs/tls-cert.pem` と `data/certs/tls-key.pem` を配置します（`mkcert` 推奨）。
 2. パッケージ直下で `python3 server.py`（macOS では `WebCanvas/start.command` でも可）を起動します。
 3. OBS で **ブラウザソース** を追加し、以下を設定します（「ローカルファイル」は OFF）。
    - **URL**: `http://localhost:8080/WebCanvas/overlay.html`
@@ -55,8 +55,8 @@ flowchart LR
 ## トラブル切り分け
 
 - **iPad から開けない / OBS に接続できない**:
-  - `certs/tls-cert.pem` と `certs/tls-key.pem` が配置され、`python3 server.py` の起動ログにポート `8443` の待ち受けが出ているか確認してください。
-  - アクセス URL が `https://...:8443/WebCanvas/pad.html` であること、および OBS 側でパスワード認証が有効かつ `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` と一致していることを確認してください。
+  - `data/certs/tls-cert.pem` と `data/certs/tls-key.pem` が配置され、`python3 server.py` の起動ログにポート `8443` の待ち受けが出ているか確認してください。
+  - アクセス URL が `https://...:8443/WebCanvas/pad.html` であること、および OBS 側でパスワード認証が有効かつ `data/twitch_config.json` の `obs_password` と一致していることを確認してください。
 - **認証エラーになる**:
   - 配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開き、最新の `api_token` を 🔑 ボタンから再入力してください。
 - **対象の映像ソースがプルダウンに出ない**:

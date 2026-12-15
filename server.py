@@ -50,6 +50,7 @@ try:
         SSL_CONTEXT_INFO,
         ensure_tls_certs_migrated,
         migrate_env_local_to_config,
+        _apply_category_preset_overrides,
     )
 except ValueError as e:
     print(f"[config] 起動エラー: {e}", file=sys.stderr, flush=True)
@@ -361,6 +362,7 @@ def run():
 
     ensure_tls_certs_migrated()
     migrate_env_local_to_config()
+    _apply_category_preset_overrides()
 
     _warn_if_tls_store_unavailable()
 

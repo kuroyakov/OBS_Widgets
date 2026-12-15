@@ -15,6 +15,7 @@ Issue #153: 設定保存先の一本化と data/ 集約の回帰テスト。
 
 import contextlib
 import http.client
+import io
 import json
 import os
 import shutil
@@ -445,6 +446,10 @@ class TestStaticProtectionAndObsConfigHttp(unittest.TestCase):
             "/data/",
             "/twitch_config.json.migrated",
             "/shared/env-config.local.js.migrated",
+            "/shared/env-config.local.js.migrated-20261215010203",
+            "/PngTuber/images.migrated/a.png",
+            "/PngTuber/images.migrated-20261215010203/a.png",
+            "/PngTuber/images.migrated-20261215010203-1/sub/a.png",
         ):
             for method in ("GET", "HEAD"):
                 status, _, body = _http_request(self.port, method, path)
@@ -652,6 +657,225 @@ const code = fs.readFileSync('shared/env-config.js', 'utf8');
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stdout}\n{proc.stderr}")
+
+
+class TestAuditRound1Regressions(unittest.TestCase):
+    def test_migrate_legacy_dir_mid_failure_cleans_staging_and_retries_without_loss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir = os.path.join(tmp, "PngTuber", "images")
+            target_dir = os.path.join(tmp, "data", "pngtuber_images")
+            os.makedirs(os.path.join(legacy_dir, "sub"), exist_ok=True)
+            with open(os.path.join(legacy_dir, "a.png"), "wb") as f:
+                f.write(_MINIMAL_PNG)
+            with open(os.path.join(legacy_dir, "sub", "b.png"), "wb") as f:
+                f.write(_MINIMAL_PNG + b"extra")
+
+            orig_copy = server_config._atomic_copy_file
+            call_count = {"n": 0}
+
+            def fail_on_second(src, dst):
+                call_count["n"] += 1
+                if call_count["n"] == 2:
+                    raise OSError("simulated disk full")
+                return orig_copy(src, dst)
+
+            stderr_buf = io.StringIO()
+            with mock.patch.object(server_config, "_atomic_copy_file", side_effect=fail_on_second), \
+                    contextlib.redirect_stderr(stderr_buf):
+                res1 = server_config.migrate_legacy_dir(legacy_dir, target_dir)
+
+            self.assertEqual(res1, "error")
+            self.assertFalse(os.path.exists(target_dir))
+            self.assertTrue(os.path.isdir(legacy_dir))
+            self.assertFalse(os.path.exists(legacy_dir + ".migrated"))
+            # ステージング一時ディレクトリが残留していないこと
+            data_parent = os.path.join(tmp, "data")
+            if os.path.isdir(data_parent):
+                leftovers = [name for name in os.listdir(data_parent) if ".migrate.tmp." in name]
+                self.assertEqual(leftovers, [])
+
+            # 障害解消後の再実行で全ファイル欠損なく移行されること
+            res2 = server_config.migrate_legacy_dir(legacy_dir, target_dir)
+            self.assertEqual(res2, "migrated")
+            self.assertFalse(os.path.exists(legacy_dir))
+            self.assertTrue(os.path.isdir(legacy_dir + ".migrated"))
+            with open(os.path.join(target_dir, "a.png"), "rb") as f:
+                self.assertEqual(f.read(), _MINIMAL_PNG)
+            with open(os.path.join(target_dir, "sub", "b.png"), "rb") as f:
+                self.assertEqual(f.read(), _MINIMAL_PNG + b"extra")
+
+    def test_migrate_legacy_dir_handles_existing_empty_target_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir = os.path.join(tmp, "logs")
+            target_dir = os.path.join(tmp, "data", "logs")
+            os.makedirs(legacy_dir, exist_ok=True)
+            os.makedirs(os.path.join(target_dir, "empty_sub"), exist_ok=True)
+            with open(os.path.join(legacy_dir, "event-20261215.jsonl"), "w", encoding="utf-8") as f:
+                f.write('{"event":"ok"}\n')
+
+            res = server_config.migrate_legacy_dir(legacy_dir, target_dir)
+            self.assertEqual(res, "migrated")
+            self.assertFalse(os.path.exists(legacy_dir))
+            self.assertTrue(os.path.isdir(legacy_dir + ".migrated"))
+            self.assertTrue(os.path.isfile(os.path.join(target_dir, "event-20261215.jsonl")))
+            leftovers = [
+                name for name in os.listdir(os.path.join(tmp, "data"))
+                if ".migrate.tmp." in name or ".empty" in name
+            ]
+            self.assertEqual(leftovers, [])
+
+    def test_save_twitch_config_raise_on_error_and_env_migration_preserves_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "data", "twitch_config.json")
+            env_js = os.path.join(tmp, "env-config.local.js")
+            with open(env_js, "w", encoding="utf-8") as f:
+                f.write("window.OBS_LOCAL_ENV = { OBS_DEFAULT_PASSWORD: 'keep-pw' };\n")
+
+            orig_cfg = server_config.CONFIG_FILE
+            orig_cache = dict(server_config._CONFIG_CACHE)
+            try:
+                server_config.CONFIG_FILE = cfg_path
+                server_config._CONFIG_CACHE.update({"key": None, "value": None, "status": None})
+
+                # 既定 (raise_on_error=False) は従来互換で例外を送出しない
+                with mock.patch.object(os, "replace", side_effect=OSError("disk full")):
+                    server_config.save_twitch_config({"obs_password": "pw"})
+
+                # raise_on_error=True は例外を送出する
+                with mock.patch.object(os, "replace", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        server_config.save_twitch_config(
+                            {"obs_password": "pw"}, raise_on_error=True
+                        )
+
+                # migrate_env_local_to_config は保存失敗時に error を返し元ファイルを保持する
+                stderr_buf = io.StringIO()
+                with mock.patch.object(os, "replace", side_effect=OSError("disk full")), \
+                        contextlib.redirect_stderr(stderr_buf):
+                    res = server_config.migrate_env_local_to_config(env_file=env_js)
+
+                self.assertEqual(res, "error")
+                self.assertTrue(os.path.isfile(env_js))
+                self.assertFalse(os.path.exists(env_js + ".migrated"))
+                self.assertIn("保持", stderr_buf.getvalue())
+            finally:
+                server_config.CONFIG_FILE = orig_cfg
+                server_config._CONFIG_CACHE.clear()
+                server_config._CONFIG_CACHE.update(orig_cache)
+
+    def test_migrate_env_local_validation_error_logs_stderr_and_preserves_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "data", "twitch_config.json")
+            os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump({"channel_name": "orig_ch"}, f)
+
+            env_js = os.path.join(tmp, "env-config.local.js")
+            with open(env_js, "w", encoding="utf-8") as f:
+                f.write(
+                    "window.OBS_LOCAL_ENV = {\n"
+                    "  OBS_DEFAULT_PASSWORD: 'should-not-partial-save',\n"
+                    "  OBS_SCENE_NAMES: { __proto__: 'bad', starting: 'Start' },\n"
+                    "};\n"
+                )
+
+            orig_cfg = server_config.CONFIG_FILE
+            orig_cache = dict(server_config._CONFIG_CACHE)
+            try:
+                server_config.CONFIG_FILE = cfg_path
+                server_config._CONFIG_CACHE.update({"key": None, "value": None, "status": None})
+
+                stderr_buf = io.StringIO()
+                with contextlib.redirect_stderr(stderr_buf):
+                    res = server_config.migrate_env_local_to_config(env_file=env_js)
+
+                self.assertEqual(res, "error")
+                self.assertIn("obs_scene_names", stderr_buf.getvalue())
+                self.assertIn("予約キー", stderr_buf.getvalue())
+                self.assertTrue(os.path.isfile(env_js))
+                self.assertFalse(os.path.exists(env_js + ".migrated"))
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertEqual(saved, {"channel_name": "orig_ch"})
+            finally:
+                server_config.CONFIG_FILE = orig_cfg
+                server_config._CONFIG_CACHE.clear()
+                server_config._CONFIG_CACHE.update(orig_cache)
+
+    def test_static_403_blocks_migrated_dirs_and_timestamped_migrated_paths(self):
+        handler = server_handler.UnifiedWidgetHandler.__new__(server_handler.UnifiedWidgetHandler)
+        handler.client_address = ("127.0.0.1", 50000)
+
+        blocked_paths = [
+            "/PngTuber/images.migrated/a.png",
+            "/PngTuber/images.migrated-20261215010203/a.png",
+            "/PngTuber/images.migrated-20261215010203-1/sub/a.png",
+            "/shared/env-config.local.js.migrated",
+            "/shared/env-config.local.js.migrated-20261215010203",
+            "/shared/env-config.local.js.migrated-20261215010203-1",
+            "/PngTuber/foo.png.migrated-20261215010203",
+        ]
+        for p in blocked_paths:
+            with self.subTest(path=p):
+                self.assertTrue(handler._is_static_blocked(p))
+                self.assertFalse(handler._is_static_request_allowed(p))
+
+        # 通常パスは遮断されないこと
+        for allowed in ("/PngTuber/index.html", "/shared/env-config.js"):
+            with self.subTest(allowed=allowed):
+                self.assertFalse(handler._is_static_blocked(allowed))
+
+    def test_importing_server_config_does_not_trigger_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(
+                os.path.join(REPO_ROOT, "server"),
+                os.path.join(tmp, "server"),
+                ignore=shutil.ignore_patterns("__pycache__", "test_*.py"),
+            )
+            legacy_cfg = os.path.join(tmp, "twitch_config.json")
+            with open(legacy_cfg, "w", encoding="utf-8") as f:
+                json.dump({"channel_name": "import_test_ch"}, f)
+            legacy_certs = os.path.join(tmp, "certs")
+            os.makedirs(legacy_certs, exist_ok=True)
+            with open(os.path.join(legacy_certs, "tls-cert.pem"), "w", encoding="utf-8") as f:
+                f.write("cert")
+            with open(os.path.join(legacy_certs, "tls-key.pem"), "w", encoding="utf-8") as f:
+                f.write("key")
+
+            # import のみでは移行が発火しないこと
+            proc_import = subprocess.run(
+                [sys.executable, "-c", "import server.config"],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_import.returncode, 0, proc_import.stderr)
+            self.assertTrue(os.path.isfile(legacy_cfg))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "data", "twitch_config.json")))
+            self.assertTrue(os.path.isdir(legacy_certs))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "data", "certs")))
+
+            # 明示的な利用経路 (load_twitch_config / ensure_tls_certs_migrated) では移行されること
+            proc_use = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import server.config as c; c.ensure_tls_certs_migrated(); "
+                    "assert c.load_twitch_config()['channel_name'] == 'import_test_ch'",
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_use.returncode, 0, proc_use.stderr)
+            self.assertFalse(os.path.exists(legacy_cfg))
+            self.assertTrue(os.path.isfile(legacy_cfg + ".migrated"))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "data", "twitch_config.json")))
+            self.assertFalse(os.path.exists(legacy_certs))
+            self.assertTrue(os.path.isdir(legacy_certs + ".migrated"))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "data", "certs", "tls-cert.pem")))
 
 
 if __name__ == "__main__":

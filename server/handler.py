@@ -1012,6 +1012,12 @@ _BLOCKED_STATIC_EXTENSIONS = (
     ".migrated",
 )
 
+
+def _is_migrated_segment(segment):
+    """移行退避済みファイル・ディレクトリ (.migrated / .migrated-*) を判定する。"""
+    lower = segment.lower()
+    return lower.endswith(".migrated") or ".migrated-" in lower
+
 # /obs-ws トンネル保護設定 (Issue #52)
 OBS_WS_MAX_TUNNELS = 6
 OBS_WS_IDLE_TIMEOUT = 300
@@ -1414,6 +1420,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             or basename.startswith(_BLOCKED_STATIC_FILENAME_PREFIXES)
             or (path_segments and path_segments[0] in ("server", "server_modules", "certs", "logs", "tools", "data"))
             or lower_path.endswith((".py", ".pyc", ".command", ".sh", ".lua", ".pem", ".key", ".jsonl", ".migrated"))
+            or any(_is_migrated_segment(seg) for seg in path_segments)
             or any(seg.startswith(".") and seg != ".well-known" for seg in path_segments)
         ):
             return True
@@ -1452,6 +1459,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 seg.startswith(".")
                 or seg.endswith((" ", "."))
                 or ":" in seg
+                or _is_migrated_segment(seg)
                 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in seg)
             ):
                 return False
@@ -1489,6 +1497,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 or seg.startswith(".")
                 or seg.endswith((" ", "."))
                 or ":" in seg
+                or _is_migrated_segment(seg)
                 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in seg)
             ):
                 return False

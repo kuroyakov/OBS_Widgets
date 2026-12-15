@@ -281,7 +281,7 @@
   </header>
 
   <div id="config-error-banner" class="config-error-banner" role="alert" aria-live="polite">
-    <div id="config-error-title" class="config-error-banner-title">⚠️ 設定ファイル (twitch_config.json) を読み込めませんでした</div>
+    <div id="config-error-title" class="config-error-banner-title">⚠️ 設定ファイル (data/twitch_config.json) を読み込めませんでした</div>
     <div id="config-error-detail" class="config-error-banner-detail"></div>
   </div>
 
@@ -383,7 +383,7 @@
           <div id="lbl-tc-token-warning"></div>
         </div>
         <div id="tc-setup-guide" class="yt-live-guide" style="display:none;">
-          <code>twitch_config.json</code> に <code>twitcasting_client_id</code> / <code>twitcasting_client_secret</code> を記入してサーバーを再起動し、「🔑 ツイキャス認可 / 再認可」を実行してください（手順: <code>CommentViewer/README.md</code>）。
+          <code>data/twitch_config.json</code> に <code>twitcasting_client_id</code> / <code>twitcasting_client_secret</code> を記入してサーバーを再起動し、「🔑 ツイキャス認可 / 再認可」を実行してください（手順: <code>CommentViewer/README.md</code>）。
         </div>
         <div class="row">
           <input type="text" id="inp-tc-user-id" placeholder="ツイキャス screen_id または user_id（認可時に自動補完）">
@@ -403,7 +403,7 @@
         </div>
 
         <div id="yt-live-setup-guide" class="yt-live-guide" style="display:none;">
-          Google Cloud Console からダウンロードしたクライアント JSON を <code>youtube_api_client_secret.json</code> としてリポジトリ直下に配置し、サーバーを再起動すると枠作成機能が使えます（手順: <code>docs/youtube_live_setup.md</code>）。
+          Google Cloud Console からダウンロードしたクライアント JSON を <code>data/youtube_api_client_secret.json</code> として配置し、サーバーを再起動すると枠作成機能が使えます（手順: <code>docs/youtube_live_setup.md</code>）。
         </div>
 
         <div id="yt-live-error-box" class="yt-live-error">

@@ -242,7 +242,7 @@
         },
         {
           "name": "obs_widgets:stdlib:shutil",
-          "value": "tools/e2e_smoke.py"
+          "value": "server/config.py, tools/e2e_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:socket",
@@ -258,7 +258,7 @@
         },
         {
           "name": "obs_widgets:stdlib:tempfile",
-          "value": "server/comment_viewer_users.py, tools/build_package.py, tools/e2e_smoke.py, tools/sbom_cve_issue.py"
+          "value": "server/comment_viewer_users.py, server/config.py, tools/build_package.py, tools/e2e_smoke.py, tools/sbom_cve_issue.py"
         },
         {
           "name": "obs_widgets:stdlib:urllib",
