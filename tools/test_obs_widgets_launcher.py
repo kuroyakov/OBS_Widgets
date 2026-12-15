@@ -7,14 +7,16 @@
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 from pathlib import Path
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -23,6 +25,8 @@ import unittest
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 LAUNCHER_PATH = REPO_ROOT / "obs_widgets_launcher.lua"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 def _strip_lua_comments_and_strings(source: str) -> str:
@@ -316,6 +320,10 @@ class TestObsWidgetsLauncherPlatformContracts(unittest.TestCase):
         self.assertIn('"-K"', curl_body)
         self.assertIn("write_curl_header_config", curl_body)
         self.assertIn("cleanup_cfg()", curl_body)
+        # LuaJIT (Lua 5.1) の io.popen:close() は非 0 終了でも true を返すため、終了コードマーカーと 100-599 検証が必須
+        self.assertIn("__OBS_CURL_EXIT__:", curl_body)
+        self.assertIn("exit_code ~= 0", curl_body)
+        self.assertIn("status_code < 100 or status_code > 599", curl_body)
 
         cfg_body = _extract_lua_function_body(self.source, "write_curl_header_config")
         self.assertIn("umask 077", cfg_body)
@@ -323,6 +331,7 @@ class TestObsWidgetsLauncherPlatformContracts(unittest.TestCase):
         self.assertIn('header = "', cfg_body)
         self.assertIn(r'[\r\n]', cfg_body)
         self.assertIn("os.remove", cfg_body)
+        self.assertIn("file_exists(cfg_path)", cfg_body)
 
     def test_windows_ffi_cdef_defense_and_symbol_verification(self):
         self.assertIn("OW_STARTUPINFOW", self.source)
@@ -429,7 +438,10 @@ class TestObsWidgetsLauncherLifecycleAndGuards(unittest.TestCase):
         cfg_body = _extract_lua_function_body(self.source, "is_obs_widgets_config_response")
         self.assertIn("expected_port", cfg_body)
         self.assertIn('sub(1, 1) ~= "{"', cfg_body)
+        self.assertIn('sub(-1) ~= "}"', cfg_body)
         self.assertIn("tonumber(port_str) ~= expected_port", cfg_body)
+        self.assertIn("obs_ws_port", cfg_body)
+        self.assertIn("enabled_widgets", cfg_body)
 
         health_body = _extract_lua_function_body(self.source, "check_server_health")
         self.assertIn("is_obs_widgets_config_response(body, port)", health_body)
@@ -646,6 +658,208 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=3)
+
+    @staticmethod
+    def _parse_lua_curl_output(raw: str, popen_close_ok: bool = True):
+        """obs_widgets_launcher.lua の curl_request 出力パースと終了コード判定を忠実に再現する。"""
+        m_exit = re.match(r"^(.*)\n__OBS_CURL_EXIT__:(\d+)$", raw, re.DOTALL)
+        if m_exit:
+            payload, exit_str = m_exit.group(1), m_exit.group(2)
+        else:
+            m_exit_only = re.match(r"^__OBS_CURL_EXIT__:(\d+)$", raw)
+            if m_exit_only:
+                payload, exit_str = "", m_exit_only.group(1)
+            else:
+                payload, exit_str = "", None
+        exit_code = int(exit_str) if exit_str is not None else None
+        if not popen_close_ok or exit_code is None or exit_code != 0:
+            return False, None, None, f"[ERR-10] curl 通信に失敗しました (exit={exit_code})"
+
+        m_http = re.match(r"^(.*)\n(\d{3})$", payload, re.DOTALL)
+        if m_http:
+            resp_body, code_str = m_http.group(1), m_http.group(2)
+        else:
+            m_http_only = re.match(r"^(\d{3})$", payload)
+            if m_http_only:
+                resp_body, code_str = "", m_http_only.group(1)
+            else:
+                resp_body, code_str = "", None
+        status_code = int(code_str) if code_str is not None else None
+        if status_code is None or status_code < 100 or status_code > 599:
+            return False, None, None, "[ERR-10] curl 応答から有効な HTTP ステータスコードを取得できませんでした"
+        return True, status_code, resp_body, None
+
+    @staticmethod
+    def _is_obs_widgets_config_response(body: str, expected_port: int | None):
+        """obs_widgets_launcher.lua の is_obs_widgets_config_response を忠実に再現する。"""
+        if not isinstance(body, str) or not body:
+            return False
+        trimmed = body.strip()
+        if not (trimmed.startswith("{") and trimmed.endswith("}")):
+            return False
+        if not re.search(r'"status"\s*:\s*"ok"', trimmed):
+            return False
+        m_port = re.search(r'"server_port"\s*:\s*(\d+)', trimmed)
+        if m_port:
+            if expected_port is not None and int(m_port.group(1)) != expected_port:
+                return False
+            return True
+        has_obs_ws_port = re.search(r'"obs_ws_port"\s*:\s*\d+', trimmed) is not None
+        has_enabled_widgets = re.search(r'"enabled_widgets"\s*:\s*\{', trimmed) is not None
+        return has_obs_ws_port and has_enabled_widgets
+
+    def _run_lua_style_check_server_health(self, curl_bin: str, port: int):
+        """obs_widgets_launcher.lua の curl_request + check_server_health を実 HTTP で実行する。"""
+        fd, cfg_path = tempfile.mkstemp(prefix="obs_widgets_health_test_")
+        try:
+            os.chmod(cfg_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write('header = "Connection: close"\n')
+            cmd = (
+                f"{curl_bin} -sS --noproxy '*' --connect-timeout 1 --max-time 2 "
+                f"-w '\\n%{{http_code}}' -X 'GET' -K '{cfg_path}' "
+                f"'http://127.0.0.1:{port}/api/config' 2>/dev/null; "
+                "printf '\\n__OBS_CURL_EXIT__:%d' $?"
+            )
+            proc = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=5)
+        finally:
+            if os.path.exists(cfg_path):
+                os.remove(cfg_path)
+
+        # LuaJIT (Lua 5.1) の io.popen:close() は常に true を返す挙動を再現
+        ok, code, body, err = self._parse_lua_curl_output(proc.stdout, popen_close_ok=True)
+        if not ok:
+            return "down", err, proc.stdout
+        if code == 200 and self._is_obs_widgets_config_response(body, port):
+            return "running", None, proc.stdout
+        return "conflict", f"HTTP {code}（OBS_Widgets 以外の応答）", proc.stdout
+
+    def test_check_server_health_three_branches_with_real_http(self):
+        """空きポート=down / 既存 OBS_Widgets=running / 別アプリ=conflict の 3 分岐を実 HTTP + curl で検証する。"""
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            self.skipTest("curl is not available in this environment")
+
+        # 1. 空きポート -> down（LuaJIT で p:close() == true でも HTTP 000 を conflict 扱いしないこと）
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            unused_port = s.getsockname()[1]
+        status_down, detail_down, raw_down = self._run_lua_style_check_server_health(curl_bin, unused_port)
+        self.assertEqual(status_down, "down", f"Expected down for unused port, got {status_down}: {raw_down!r}")
+        self.assertIn("[ERR-10]", detail_down or "")
+        self.assertIn("__OBS_CURL_EXIT__:", raw_down)
+        self.assertNotIn("__OBS_CURL_EXIT__:0", raw_down)
+
+        # 2a. 既存サーバー（server/handler.py の実 UnifiedWidgetHandler） -> running
+        from server.handler import UnifiedWidgetHandler
+
+        real_srv = ThreadingHTTPServer(("127.0.0.1", 0), UnifiedWidgetHandler)
+        real_port = real_srv.server_port
+        real_thread = threading.Thread(target=real_srv.serve_forever, daemon=True)
+        real_thread.start()
+        try:
+            status_real, detail_real, raw_real = self._run_lua_style_check_server_health(curl_bin, real_port)
+            self.assertEqual(
+                status_real,
+                "running",
+                f"Expected running for real UnifiedWidgetHandler /api/config, got {status_real} ({detail_real}): {raw_real[:200]!r}",
+            )
+            self.assertIsNone(detail_real)
+            self.assertIn('"server_port":', raw_real)
+        finally:
+            real_srv.shutdown()
+            real_srv.server_close()
+            real_thread.join(timeout=3)
+
+        # 2b. 旧版/派生 OBS_Widgets サーバー（server_port なしの /api/config 実応答サンプル） -> running
+        legacy_sample = {
+            "status": "ok",
+            "config_status": {"status": "ok", "error_code": None, "line": None, "column": None},
+            "configured": False,
+            "channel_name": "",
+            "obs_ws_port": 4455,
+            "enabled_widgets": {"comment_viewer": True, "ticker": True},
+            "controller_enabled": False,
+            "viewer_settings": {"theme": "dark"},
+            "lan_ips": [],
+            "local_hostname": "",
+        }
+
+        class _LegacyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                body = json.dumps(legacy_sample).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        legacy_srv = HTTPServer(("127.0.0.1", 0), _LegacyHandler)
+        legacy_port = legacy_srv.server_port
+        legacy_thread = threading.Thread(target=legacy_srv.serve_forever, daemon=True)
+        legacy_thread.start()
+        try:
+            status_legacy, detail_legacy, _ = self._run_lua_style_check_server_health(curl_bin, legacy_port)
+            self.assertEqual(status_legacy, "running", f"Expected running for legacy /api/config: {detail_legacy}")
+        finally:
+            legacy_srv.shutdown()
+            legacy_srv.server_close()
+            legacy_thread.join(timeout=3)
+
+        # 3. 別アプリ（HTML 200 / 汎用 JSON 200 / 404 / server_port 不一致） -> conflict
+        conflict_cases = [
+            ("html_200", 200, "text/html", "<html><body>Other App</body></html>"),
+            ("generic_json_200", 200, "application/json", json.dumps({"status": "ok"})),
+            ("not_found_404", 404, "text/plain", "Not Found"),
+            (
+                "wrong_port_200",
+                200,
+                "application/json",
+                json.dumps({"status": "ok", "server_port": 9999, "obs_ws_port": 4455}),
+            ),
+        ]
+        for label, resp_code, content_type, resp_text in conflict_cases:
+            with self.subTest(case=label):
+                payload_bytes = resp_text.encode("utf-8")
+
+                class _OtherAppHandler(BaseHTTPRequestHandler):
+                    def log_message(self, format, *args):
+                        return
+
+                    def do_GET(self):
+                        self.send_response(resp_code)
+                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Length", str(len(payload_bytes)))
+                        self.end_headers()
+                        self.wfile.write(payload_bytes)
+
+                other_srv = HTTPServer(("127.0.0.1", 0), _OtherAppHandler)
+                other_port = other_srv.server_port
+                other_thread = threading.Thread(target=other_srv.serve_forever, daemon=True)
+                other_thread.start()
+                try:
+                    status_other, detail_other, _ = self._run_lua_style_check_server_health(curl_bin, other_port)
+                    self.assertEqual(
+                        status_other,
+                        "conflict",
+                        f"Expected conflict for {label}, got {status_other} ({detail_other})",
+                    )
+                    self.assertIn(f"HTTP {resp_code}", detail_other or "")
+                finally:
+                    other_srv.shutdown()
+                    other_srv.server_close()
+                    other_thread.join(timeout=3)
+
+    def test_parse_curl_output_rejects_http_000_even_if_exit_zero(self):
+        """万一 curl が exit 0 で HTTP 000 を返しても通信失敗 (down 側) として扱うこと。"""
+        ok, code, body, err = self._parse_lua_curl_output("\n000\n__OBS_CURL_EXIT__:0", popen_close_ok=True)
+        self.assertFalse(ok)
+        self.assertIsNone(code)
+        self.assertIsNone(body)
+        self.assertIn("[ERR-10]", err or "")
 
 
 if __name__ == "__main__":

@@ -847,6 +847,9 @@ local function winhttp_request(method, port, path, headers, body)
 
     local code = tonumber(status_code[0])
     cleanup()
+    if not code or code < 100 or code > 599 then
+        return false, nil, nil, "[ERR-10] WinHTTP 応答から有効な HTTP ステータスコードを取得できませんでした"
+    end
     return true, code, table.concat(chunks), nil
 end
 
@@ -1033,13 +1036,13 @@ local function write_curl_header_config(headers)
     end
 
     -- umask 077 + mktemp で 0600 の一時設定ファイルを作成し、X-Widget-Token 等をコマンドライン引数 (ps) へ露出させない
-    local p = io.popen('umask 077 && mktemp "${TMPDIR:-/tmp}/obs_widgets_curl.XXXXXX" 2>/dev/null', "r")
+    local p = io.popen('d="${TMPDIR:-/tmp}"; umask 077 && mktemp "${d%/}/obs_widgets_curl.XXXXXX" 2>/dev/null', "r")
     if not p then
         return nil, "[ERR-10] curl ヘッダー一時ファイルの作成に失敗しました"
     end
     local cfg_path = trim(p:read("*a") or "")
     local ok = execute_ok(p:close())
-    if not ok or cfg_path == "" then
+    if not ok or cfg_path == "" or not file_exists(cfg_path) then
         return nil, "[ERR-10] curl ヘッダー一時ファイルの確保に失敗しました"
     end
 
@@ -1084,7 +1087,7 @@ local function curl_request(method, port, path, headers, body)
         "--max-time",
         "2",
         "-w",
-        shell_quote("\n%{http_code}"),
+        shell_quote("\\n%{http_code}"),
         "-X",
         shell_quote(method),
     }
@@ -1103,7 +1106,9 @@ local function curl_request(method, port, path, headers, body)
     parts[#parts + 1] = shell_quote(url)
     parts[#parts + 1] = "2>/dev/null"
 
-    local cmd = table.concat(parts, " ")
+    -- LuaJIT (Lua 5.1) の io.popen:close() は子プロセスが非 0 終了しても true を返すため、
+    -- シェル側で curl の終了コードを末尾マーカーとして明示出力し確実に検出する。
+    local cmd = table.concat(parts, " ") .. "; printf '\\n__OBS_CURL_EXIT__:%d' $?"
     local p = io.popen(cmd, "r")
     if not p then
         cleanup_cfg()
@@ -1112,18 +1117,25 @@ local function curl_request(method, port, path, headers, body)
     local raw = p:read("*a") or ""
     local ok = execute_ok(p:close())
     cleanup_cfg()
-    if not ok then
-        return false, nil, nil, "[ERR-10] curl 通信に失敗しました"
+
+    local payload, exit_str = raw:match("^(.*)\n__OBS_CURL_EXIT__:(%d+)$")
+    if not exit_str then
+        exit_str = raw:match("^__OBS_CURL_EXIT__:(%d+)$")
+        payload = ""
+    end
+    local exit_code = tonumber(exit_str)
+    if not ok or exit_code == nil or exit_code ~= 0 then
+        return false, nil, nil, string.format("[ERR-10] curl 通信に失敗しました (exit=%s)", tostring(exit_code or "unknown"))
     end
 
-    local resp_body, code_str = raw:match("^(.*)\n(%d%d%d)$")
+    local resp_body, code_str = payload:match("^(.*)\n(%d%d%d)$")
     if not code_str then
-        code_str = raw:match("^(%d%d%d)$")
+        code_str = payload:match("^(%d%d%d)$")
         resp_body = ""
     end
     local status_code = tonumber(code_str)
-    if not status_code then
-        return false, nil, nil, "[ERR-10] curl 応答から HTTP ステータスコードを取得できませんでした"
+    if not status_code or status_code < 100 or status_code > 599 then
+        return false, nil, nil, "[ERR-10] curl 応答から有効な HTTP ステータスコードを取得できませんでした"
     end
 
     return true, status_code, resp_body or "", nil
@@ -1153,19 +1165,25 @@ local function is_obs_widgets_config_response(body, expected_port)
         return false
     end
     local trimmed = trim(body)
-    if trimmed:sub(1, 1) ~= "{" then
+    if trimmed:sub(1, 1) ~= "{" or trimmed:sub(-1) ~= "}" then
         return false
     end
-    -- server/handler.py の GET /api/config は {"status": "ok", ..., "server_port": <int>, ...} を返す
+    -- server/handler.py の GET /api/config は {"status": "ok", ..., "server_port": <int>, ...} を返す。
+    -- 旧版/派生サーバーで server_port が未実装な場合も OBS_Widgets 固有キー (obs_ws_port + enabled_widgets) で識別する。
     local has_status_ok = trimmed:find('"status"%s*:%s*"ok"') ~= nil
+    if not has_status_ok then
+        return false
+    end
     local port_str = trimmed:match('"server_port"%s*:%s*(%d+)')
-    if not (has_status_ok and port_str) then
-        return false
+    if port_str then
+        if expected_port ~= nil and tonumber(port_str) ~= expected_port then
+            return false
+        end
+        return true
     end
-    if expected_port ~= nil and tonumber(port_str) ~= expected_port then
-        return false
-    end
-    return true
+    local has_obs_ws_port = trimmed:find('"obs_ws_port"%s*:%s*%d+') ~= nil
+    local has_enabled_widgets = trimmed:find('"enabled_widgets"%s*:%s*{') ~= nil
+    return has_obs_ws_port and has_enabled_widgets
 end
 
 local function check_server_health(port)
