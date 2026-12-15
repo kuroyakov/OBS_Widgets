@@ -1,0 +1,1520 @@
+-- OBS_Widgets Public 向け OBS Lua ランチャー (Issue #157)
+--
+-- 機能概要:
+--   - OBS 起動時 (script_load) にローカルサーバー (server.py) の既存稼働を確認し、
+--     未起動ならバックグラウンドで自動起動する。
+--   - Windows: LuaJIT FFI + CreateProcessW (CREATE_NO_WINDOW / UTF-16 パス /
+--     環境変数継承 + OBS_WIDGETS_PORT, OBS_WIDGETS_OWNER_PID 注入) により
+--     同梱 Python (<BASE_DIR>\python\pythonw.exe) を窓なしで起動する。
+--     HTTP 通信は WinHTTP、管理画面起動は ShellExecuteW を使用する。
+--   - macOS: python3 を自動探索し、シェルエスケープ付きでバックグラウンド起動する。
+--     ログは data/logs/server.log へ追記（起動時 5MB 以上なら .1 へ退避）。
+--     HTTP 通信は curl、管理画面起動は open を使用する。
+--   - script_unload ではサーバーを停止せず、タイマーとコールバックのみ確実に解除する。
+--   - OBS 終了イベント (OBS_FRONTEND_EVENT_EXIT) で認証付きシャットダウン
+--     (GET /api/auth/token -> POST /api/server/shutdown with X-Widget-Token) を送信する。
+--     送信が間に合わない場合も server.py 側の OBS_WIDGETS_OWNER_PID watchdog が回収する。
+--   - UI: ポート入力欄 + 3 ボタン（管理画面を開く / サーバーを再起動 / ポート変更を適用）。
+--     連打ガードと世代 (generation) ガードにより非同期タイマー競合を防止する。
+
+local obs = obslua
+
+local DEFAULT_PORT = 8080
+local MIN_PORT = 1024
+local MAX_PORT = 65535
+local LOG_ROTATE_MAX_BYTES = 5 * 1024 * 1024 -- 5MB
+
+local STARTUP_POLL_INTERVAL_MS = 500
+local STARTUP_POLL_MAX_ATTEMPTS = 30 -- 最大 15 秒
+local SHUTDOWN_POLL_INTERVAL_MS = 300
+local SHUTDOWN_POLL_MAX_ATTEMPTS = 15 -- 最大 4.5 秒
+local OPEN_ADMIN_DEBOUNCE_SEC = 1
+
+local WINHTTP_MAX_RESPONSE_BYTES = 256 * 1024
+
+local state = {
+    platform = nil,
+    base_dir = nil,
+    active_port = DEFAULT_PORT,
+    configured_port = DEFAULT_PORT,
+    busy = false,
+    busy_reason = "",
+    generation = 0,
+    unloaded = false,
+    frontend_cb_registered = false,
+    shutting_down_on_exit = false,
+    last_open_admin_ts = 0,
+    active_timers = {},
+    server_pid = nil,
+    win_ffi_ready = false,
+    win_ffi_init_attempted = false,
+    win_ffi = nil,
+    win_kernel32 = nil,
+    win_shell32 = nil,
+    win_winhttp = nil,
+}
+
+-------------------------------------------------------------------------------
+-- ログ・ユーティリティ
+-------------------------------------------------------------------------------
+
+local function log_info(msg)
+    if obs and obs.script_log then
+        obs.script_log(obs.LOG_INFO, "[OBS_Widgets] " .. tostring(msg))
+    end
+end
+
+local function log_warn(msg)
+    if obs and obs.script_log then
+        obs.script_log(obs.LOG_WARNING, "[OBS_Widgets] " .. tostring(msg))
+    end
+end
+
+local function log_error(msg)
+    if obs and obs.script_log then
+        obs.script_log(obs.LOG_ERROR, "[OBS_Widgets] " .. tostring(msg))
+    end
+end
+
+local function detect_platform()
+    if jit and jit.os then
+        if jit.os == "Windows" then
+            return "windows"
+        elseif jit.os == "OSX" then
+            return "macos"
+        end
+    end
+    if package and package.config and package.config:sub(1, 1) == "\\" then
+        return "windows"
+    end
+    return "macos"
+end
+
+local function is_windows()
+    if not state.platform then
+        state.platform = detect_platform()
+    end
+    return state.platform == "windows"
+end
+
+local function trim(s)
+    if type(s) ~= "string" then
+        return ""
+    end
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function validate_port(raw)
+    local n = tonumber(raw)
+    if not n or math.floor(n) ~= n then
+        return nil, "ポート番号は整数で指定してください"
+    end
+    if n < MIN_PORT or n > MAX_PORT then
+        return nil, string.format("ポート番号は %d〜%d の範囲で指定してください (指定値: %d)", MIN_PORT, MAX_PORT, n)
+    end
+    return n, nil
+end
+
+local function get_base_dir()
+    if state.base_dir then
+        return state.base_dir
+    end
+    local sp = ""
+    if type(script_path) == "function" then
+        sp = script_path() or ""
+    end
+    if sp == "" then
+        return ""
+    end
+    -- 末尾のスラッシュ/バックスラッシュを除去しつつディレクトリを抽出
+    local dir = sp:match("^(.*)[/\\][^/\\]*$") or sp
+    dir = dir:gsub("[/\\]+$", "")
+    if is_windows() then
+        dir = dir:gsub("/", "\\")
+    end
+    state.base_dir = dir
+    return dir
+end
+
+local function join_path(a, b)
+    if not a or a == "" then
+        return b or ""
+    end
+    if not b or b == "" then
+        return a
+    end
+    local sep = is_windows() and "\\" or "/"
+    local left = a:gsub("[/\\]+$", "")
+    local right = b:gsub("^[/\\]+", "")
+    return left .. sep .. right
+end
+
+local function file_exists(path)
+    if not path or path == "" then
+        return false
+    end
+    local f = io.open(path, "rb")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function execute_ok(r1, r2, r3)
+    -- Lua 5.1 / LuaJIT: 終了コード数値 (0 が成功)
+    if type(r1) == "number" then
+        return r1 == 0, r1
+    end
+    -- Lua 5.2+: true/nil, "exit"/"signal", code
+    if type(r1) == "boolean" then
+        return r1, r3 or (r1 and 0 or 1)
+    end
+    return false, r3 or 1
+end
+
+local function shell_quote(s)
+    local str = tostring(s or "")
+    return "'" .. str:gsub("'", "'\\''") .. "'"
+end
+
+local function quote_win_arg(arg)
+    local s = tostring(arg or "")
+    if s == "" then
+        return '""'
+    end
+    if not s:find('[%s"]') then
+        return s
+    end
+    local out = { '"' }
+    local bs_count = 0
+    for i = 1, #s do
+        local ch = s:sub(i, i)
+        if ch == "\\" then
+            bs_count = bs_count + 1
+        elseif ch == '"' then
+            out[#out + 1] = string.rep("\\", bs_count * 2 + 1)
+            out[#out + 1] = '"'
+            bs_count = 0
+        else
+            if bs_count > 0 then
+                out[#out + 1] = string.rep("\\", bs_count)
+                bs_count = 0
+            end
+            out[#out + 1] = ch
+        end
+    end
+    if bs_count > 0 then
+        out[#out + 1] = string.rep("\\", bs_count * 2)
+    end
+    out[#out + 1] = '"'
+    return table.concat(out)
+end
+
+local function sanitize_token(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local tok = trim(raw)
+    if tok == "" then
+        return nil
+    end
+    -- 制御文字・改行・空白を含む不正トークンを拒否
+    if tok:find("[%c%s]") then
+        return nil
+    end
+    return tok
+end
+
+local function bump_generation()
+    state.generation = state.generation + 1
+    return state.generation
+end
+
+local function clear_all_timers()
+    if obs and obs.timer_remove then
+        for cb, _ in pairs(state.active_timers) do
+            pcall(obs.timer_remove, cb)
+            state.active_timers[cb] = nil
+        end
+    else
+        state.active_timers = {}
+    end
+end
+
+local function add_managed_timer(cb, interval_ms)
+    if not (obs and obs.timer_add) then
+        return false
+    end
+    state.active_timers[cb] = true
+    obs.timer_add(cb, interval_ms)
+    return true
+end
+
+local function remove_managed_timer(cb)
+    if obs and obs.timer_remove then
+        pcall(obs.timer_remove, cb)
+    end
+    state.active_timers[cb] = nil
+end
+
+local function release_busy(gen)
+    if gen == nil or gen == state.generation then
+        state.busy = false
+        state.busy_reason = ""
+    end
+end
+
+-------------------------------------------------------------------------------
+-- Windows FFI 初期化 (ERR-4, ERR-5, ERR-10, ERR-13)
+-------------------------------------------------------------------------------
+
+local WIN_CP_UTF8 = 65001
+local WIN_CREATE_NO_WINDOW = 0x08000000
+local WIN_CREATE_UNICODE_ENVIRONMENT = 0x00000400
+local WIN_STARTF_USESHOWWINDOW = 0x00000001
+local WIN_SW_HIDE = 0
+local WIN_SW_SHOWNORMAL = 1
+local WIN_FILE_ATTR_INVALID = 0xFFFFFFFF
+local WIN_FILE_ATTR_DIRECTORY = 0x00000010
+
+local WINHTTP_ACCESS_TYPE_NO_PROXY = 1
+local WINHTTP_QUERY_STATUS_CODE = 19
+local WINHTTP_QUERY_FLAG_NUMBER = 0x20000000
+local WINHTTP_ADDREQ_FLAG_ADD = 0x20000000
+local WINHTTP_ADDREQ_FLAG_REPLACE = 0x80000000
+
+local function init_windows_ffi()
+    if state.win_ffi_init_attempted then
+        return state.win_ffi_ready
+    end
+    state.win_ffi_init_attempted = true
+
+    local ok_ffi, ffi = pcall(require, "ffi")
+    if not ok_ffi or not ffi then
+        log_error("[ERR-4] LuaJIT FFI モジュールの読み込みに失敗しました: " .. tostring(ffi))
+        return false
+    end
+
+    local ok_cdef, cdef_err = pcall(ffi.cdef, [[
+        typedef void* HANDLE;
+        typedef void* HWND;
+        typedef void* HINTERNET;
+        typedef void* HINSTANCE;
+        typedef uint32_t DWORD;
+        typedef uint16_t WORD;
+        typedef int32_t BOOL;
+        typedef uint32_t UINT;
+        typedef uint8_t BYTE;
+        typedef const char* LPCSTR;
+        typedef const uint16_t* LPCWSTR;
+        typedef uint16_t* LPWSTR;
+        typedef void* LPVOID;
+        typedef const void* LPCVOID;
+        typedef uint16_t INTERNET_PORT;
+        typedef intptr_t INT_PTR;
+
+        typedef struct _STARTUPINFOW {
+            DWORD  cb;
+            LPWSTR lpReserved;
+            LPWSTR lpDesktop;
+            LPWSTR lpTitle;
+            DWORD  dwX;
+            DWORD  dwY;
+            DWORD  dwXSize;
+            DWORD  dwYSize;
+            DWORD  dwXCountChars;
+            DWORD  dwYCountChars;
+            DWORD  dwFillAttribute;
+            DWORD  dwFlags;
+            WORD   wShowWindow;
+            WORD   cbReserved2;
+            BYTE*  lpReserved2;
+            HANDLE hStdInput;
+            HANDLE hStdOutput;
+            HANDLE hStdError;
+        } STARTUPINFOW;
+
+        typedef struct _PROCESS_INFORMATION {
+            HANDLE hProcess;
+            HANDLE hThread;
+            DWORD  dwProcessId;
+            DWORD  dwThreadId;
+        } PROCESS_INFORMATION;
+
+        int MultiByteToWideChar(
+            UINT CodePage,
+            DWORD dwFlags,
+            LPCSTR lpMultiByteStr,
+            int cbMultiByte,
+            LPWSTR lpWideCharStr,
+            int cchWideChar
+        );
+        int WideCharToMultiByte(
+            UINT CodePage,
+            DWORD dwFlags,
+            LPCWSTR lpWideCharStr,
+            int cchWideChar,
+            char* lpMultiByteStr,
+            int cbMultiByte,
+            LPCSTR lpDefaultChar,
+            BOOL* lpUsedDefaultChar
+        );
+        DWORD GetLastError(void);
+        DWORD GetCurrentProcessId(void);
+        DWORD GetFileAttributesW(LPCWSTR lpFileName);
+        LPWSTR GetEnvironmentStringsW(void);
+        BOOL FreeEnvironmentStringsW(LPWSTR penv);
+        BOOL CreateProcessW(
+            LPCWSTR lpApplicationName,
+            LPWSTR lpCommandLine,
+            LPVOID lpProcessAttributes,
+            LPVOID lpThreadAttributes,
+            BOOL bInheritHandles,
+            DWORD dwCreationFlags,
+            LPVOID lpEnvironment,
+            LPCWSTR lpCurrentDirectory,
+            STARTUPINFOW* lpStartupInfo,
+            PROCESS_INFORMATION* lpProcessInformation
+        );
+        BOOL CloseHandle(HANDLE hObject);
+
+        HINSTANCE ShellExecuteW(
+            HWND hwnd,
+            LPCWSTR lpOperation,
+            LPCWSTR lpFile,
+            LPCWSTR lpParameters,
+            LPCWSTR lpDirectory,
+            int nShowCmd
+        );
+
+        HINTERNET WinHttpOpen(
+            LPCWSTR pszAgentW,
+            DWORD dwAccessType,
+            LPCWSTR pszProxyW,
+            LPCWSTR pszProxyBypassW,
+            DWORD dwFlags
+        );
+        BOOL WinHttpSetTimeouts(
+            HINTERNET hInternet,
+            int nResolveTimeout,
+            int nConnectTimeout,
+            int nSendTimeout,
+            int nReceiveTimeout
+        );
+        HINTERNET WinHttpConnect(
+            HINTERNET hSession,
+            LPCWSTR pswzServerName,
+            INTERNET_PORT nServerPort,
+            DWORD dwReserved
+        );
+        HINTERNET WinHttpOpenRequest(
+            HINTERNET hConnect,
+            LPCWSTR pwszVerb,
+            LPCWSTR pwszObjectName,
+            LPCWSTR pwszVersion,
+            LPCWSTR pwszReferrer,
+            LPCWSTR* ppwszAcceptTypes,
+            DWORD dwFlags
+        );
+        BOOL WinHttpAddRequestHeaders(
+            HINTERNET hRequest,
+            LPCWSTR lpszHeaders,
+            DWORD dwHeadersLength,
+            DWORD dwModifiers
+        );
+        BOOL WinHttpSendRequest(
+            HINTERNET hRequest,
+            LPCWSTR lpszHeaders,
+            DWORD dwHeadersLength,
+            LPVOID lpOptional,
+            DWORD dwOptionalLength,
+            DWORD dwTotalLength,
+            uintptr_t dwContext
+        );
+        BOOL WinHttpReceiveResponse(
+            HINTERNET hRequest,
+            LPVOID lpReserved
+        );
+        BOOL WinHttpQueryHeaders(
+            HINTERNET hRequest,
+            DWORD dwInfoLevel,
+            LPCWSTR pwszName,
+            LPVOID lpBuffer,
+            DWORD* lpdwBufferLength,
+            DWORD* lpdwIndex
+        );
+        BOOL WinHttpQueryDataAvailable(
+            HINTERNET hRequest,
+            DWORD* lpdwNumberOfBytesAvailable
+        );
+        BOOL WinHttpReadData(
+            HINTERNET hRequest,
+            LPVOID lpBuffer,
+            DWORD dwNumberOfBytesToRead,
+            DWORD* lpdwNumberOfBytesRead
+        );
+        BOOL WinHttpCloseHandle(HINTERNET hInternet);
+    ]])
+    if not ok_cdef then
+        -- 同一プロセス内での再定義エラーは無視せずログ記録するが、既存定義が残っていれば続行を試みる
+        log_warn("[ERR-4] FFI cdef 警告: " .. tostring(cdef_err))
+    end
+
+    local ok_k32, k32 = pcall(ffi.load, "kernel32")
+    local ok_s32, s32 = pcall(ffi.load, "shell32")
+    local ok_wh, wh = pcall(ffi.load, "winhttp")
+    if not ok_k32 or not ok_s32 or not ok_wh then
+        log_error(string.format(
+            "[ERR-4] Windows DLL の読み込みに失敗しました (kernel32=%s, shell32=%s, winhttp=%s)",
+            tostring(ok_k32), tostring(ok_s32), tostring(ok_wh)
+        ))
+        return false
+    end
+
+    state.win_ffi = ffi
+    state.win_kernel32 = k32
+    state.win_shell32 = s32
+    state.win_winhttp = wh
+    state.win_ffi_ready = true
+    return true
+end
+
+local function utf8_to_utf16(str)
+    if not init_windows_ffi() then
+        return nil, 0, "FFI unavailable"
+    end
+    local ffi = state.win_ffi
+    local k32 = state.win_kernel32
+    local s = tostring(str or "")
+    if #s == 0 then
+        local empty = ffi.new("uint16_t[1]")
+        empty[0] = 0
+        return empty, 0, nil
+    end
+    local needed = k32.MultiByteToWideChar(WIN_CP_UTF8, 0, s, #s, nil, 0)
+    if needed <= 0 then
+        return nil, 0, "MultiByteToWideChar size query failed (err=" .. tostring(k32.GetLastError()) .. ")"
+    end
+    local buf = ffi.new("uint16_t[?]", needed + 1)
+    local written = k32.MultiByteToWideChar(WIN_CP_UTF8, 0, s, #s, buf, needed)
+    if written <= 0 then
+        return nil, 0, "MultiByteToWideChar convert failed (err=" .. tostring(k32.GetLastError()) .. ")"
+    end
+    buf[written] = 0
+    return buf, written, nil
+end
+
+local function utf16_ptr_to_utf8(wptr, wlen)
+    local ffi = state.win_ffi
+    local k32 = state.win_kernel32
+    if wlen <= 0 then
+        return ""
+    end
+    local needed = k32.WideCharToMultiByte(WIN_CP_UTF8, 0, wptr, wlen, nil, 0, nil, nil)
+    if needed <= 0 then
+        return ""
+    end
+    local buf = ffi.new("char[?]", needed)
+    local written = k32.WideCharToMultiByte(WIN_CP_UTF8, 0, wptr, wlen, buf, needed, nil, nil)
+    if written <= 0 then
+        return ""
+    end
+    return ffi.string(buf, written)
+end
+
+local function win_file_exists(path)
+    if not path or path == "" then
+        return false
+    end
+    if init_windows_ffi() then
+        local wpath = utf8_to_utf16(path)
+        if wpath then
+            local attrs = tonumber(state.win_kernel32.GetFileAttributesW(wpath))
+            if attrs and attrs ~= WIN_FILE_ATTR_INVALID then
+                return (attrs % (WIN_FILE_ATTR_DIRECTORY * 2)) < WIN_FILE_ATTR_DIRECTORY
+            end
+            return false
+        end
+    end
+    return file_exists(path)
+end
+
+local function build_win_env_block(overrides)
+    if not init_windows_ffi() then
+        return nil, "FFI unavailable"
+    end
+    local ffi = state.win_ffi
+    local k32 = state.win_kernel32
+
+    local entries_by_upper = {}
+    local raw_env = k32.GetEnvironmentStringsW()
+    if raw_env == nil then
+        return nil, "GetEnvironmentStringsW failed (err=" .. tostring(k32.GetLastError()) .. ")"
+    end
+
+    local ok_parse, parse_err = pcall(function()
+        local idx = 0
+        while raw_env[idx] ~= 0 do
+            local start_idx = idx
+            while raw_env[idx] ~= 0 do
+                idx = idx + 1
+            end
+            local entry_len = idx - start_idx
+            if entry_len > 0 then
+                local entry = utf16_ptr_to_utf8(raw_env + start_idx, entry_len)
+                -- 先頭 '=' のドライブ擬似変数 (=C:=...) はそのまま保持し、通常変数は大文字キーで重複統合
+                local eq_pos = entry:find("=", 2, true)
+                if eq_pos then
+                    local key = entry:sub(1, eq_pos - 1)
+                    local val = entry:sub(eq_pos + 1)
+                    entries_by_upper[key:upper()] = { key = key, val = val }
+                elseif entry:sub(1, 1) == "=" then
+                    entries_by_upper[entry:upper()] = { raw = entry }
+                end
+            end
+            idx = idx + 1
+        end
+    end)
+
+    k32.FreeEnvironmentStringsW(raw_env)
+
+    if not ok_parse then
+        return nil, "environment parse failed: " .. tostring(parse_err)
+    end
+
+    for k, v in pairs(overrides or {}) do
+        entries_by_upper[k:upper()] = { key = k, val = tostring(v) }
+    end
+
+    local sorted_keys = {}
+    for uk, _ in pairs(entries_by_upper) do
+        sorted_keys[#sorted_keys + 1] = uk
+    end
+    table.sort(sorted_keys)
+
+    local chunks = {}
+    local total_u16 = 1 -- 終端の追加 NUL 分
+    for _, uk in ipairs(sorted_keys) do
+        local item = entries_by_upper[uk]
+        local line = item.raw or (item.key .. "=" .. item.val)
+        local wbuf, wlen, werr = utf8_to_utf16(line)
+        if not wbuf then
+            return nil, "environment UTF-16 encode failed: " .. tostring(werr)
+        end
+        chunks[#chunks + 1] = { buf = wbuf, len = wlen }
+        total_u16 = total_u16 + wlen + 1
+    end
+
+    local env_block = ffi.new("uint16_t[?]", total_u16)
+    local pos = 0
+    for _, chunk in ipairs(chunks) do
+        for i = 0, chunk.len - 1 do
+            env_block[pos] = chunk.buf[i]
+            pos = pos + 1
+        end
+        env_block[pos] = 0
+        pos = pos + 1
+    end
+    env_block[pos] = 0
+
+    return env_block, nil
+end
+
+local function launch_server_windows(base_dir, server_py, port)
+    if not init_windows_ffi() then
+        return false, nil, "[ERR-4] Windows FFI の初期化に失敗したためサーバーを起動できません"
+    end
+
+    -- 未決1確定: 同梱 Python パスは <BASE_DIR>\python\pythonw.exe
+    local pythonw_path = join_path(join_path(base_dir, "python"), "pythonw.exe")
+    if not win_file_exists(pythonw_path) then
+        return false, nil, "[ERR-2] 同梱 Python が見つかりません: " .. pythonw_path .. "（配布パッケージを再展開してください）"
+    end
+
+    local ffi = state.win_ffi
+    local k32 = state.win_kernel32
+    local owner_pid = tonumber(k32.GetCurrentProcessId())
+
+    local env_block, env_err = build_win_env_block({
+        OBS_WIDGETS_PORT = tostring(port),
+        OBS_WIDGETS_OWNER_PID = tostring(owner_pid),
+    })
+    if not env_block then
+        return false, nil, "[ERR-5] 環境変数ブロックの構築に失敗しました: " .. tostring(env_err)
+    end
+
+    local cmdline_str = quote_win_arg(pythonw_path) .. " " .. quote_win_arg(server_py)
+    local app_w, _, app_err = utf8_to_utf16(pythonw_path)
+    local cmd_w, _, cmd_err = utf8_to_utf16(cmdline_str)
+    local cwd_w, _, cwd_err = utf8_to_utf16(base_dir)
+    if not app_w or not cmd_w or not cwd_w then
+        return false, nil, "[ERR-5] UTF-16 パス変換に失敗しました: " .. tostring(app_err or cmd_err or cwd_err)
+    end
+
+    local si = ffi.new("STARTUPINFOW[1]")
+    si[0].cb = ffi.sizeof("STARTUPINFOW")
+    si[0].dwFlags = WIN_STARTF_USESHOWWINDOW
+    si[0].wShowWindow = WIN_SW_HIDE
+
+    local pi = ffi.new("PROCESS_INFORMATION[1]")
+    local flags = WIN_CREATE_NO_WINDOW + WIN_CREATE_UNICODE_ENVIRONMENT
+
+    -- bInheritHandles = 0 (FALSE): OBS のソケットハンドル (port 4455 等) を継承しない
+    local ok = k32.CreateProcessW(
+        app_w,
+        cmd_w,
+        nil,
+        nil,
+        0,
+        flags,
+        env_block,
+        cwd_w,
+        si,
+        pi
+    )
+    if ok == 0 then
+        local win_err = tonumber(k32.GetLastError())
+        return false, nil, string.format("[ERR-5] CreateProcessW に失敗しました (GetLastError=%d)", win_err or -1)
+    end
+
+    local child_pid = tonumber(pi[0].dwProcessId)
+    if pi[0].hThread ~= nil then
+        k32.CloseHandle(pi[0].hThread)
+    end
+    if pi[0].hProcess ~= nil then
+        k32.CloseHandle(pi[0].hProcess)
+    end
+
+    return true, child_pid, nil
+end
+
+local function winhttp_request(method, port, path, headers, body)
+    if not init_windows_ffi() then
+        return false, nil, nil, "[ERR-4] WinHTTP 利用不可（FFI 未初期化）"
+    end
+
+    local ffi = state.win_ffi
+    local k32 = state.win_kernel32
+    local wh = state.win_winhttp
+
+    local ua_w = utf8_to_utf16("OBS_Widgets_Launcher/1.0")
+    local host_w = utf8_to_utf16("127.0.0.1")
+    local method_w = utf8_to_utf16(method)
+    local path_w = utf8_to_utf16(path)
+    if not ua_w or not host_w or not method_w or not path_w then
+        return false, nil, nil, "[ERR-10] WinHTTP リクエストパラメータの UTF-16 変換に失敗しました"
+    end
+
+    local hSession = nil
+    local hConnect = nil
+    local hRequest = nil
+
+    local function cleanup()
+        if hRequest ~= nil then
+            wh.WinHttpCloseHandle(hRequest)
+            hRequest = nil
+        end
+        if hConnect ~= nil then
+            wh.WinHttpCloseHandle(hConnect)
+            hConnect = nil
+        end
+        if hSession ~= nil then
+            wh.WinHttpCloseHandle(hSession)
+            hSession = nil
+        end
+    end
+
+    hSession = wh.WinHttpOpen(ua_w, WINHTTP_ACCESS_TYPE_NO_PROXY, nil, nil, 0)
+    if hSession == nil then
+        local err = tonumber(k32.GetLastError())
+        return false, nil, nil, string.format("[ERR-10] WinHttpOpen 失敗 (err=%d)", err or -1)
+    end
+
+    wh.WinHttpSetTimeouts(hSession, 1000, 1500, 1500, 2000)
+
+    hConnect = wh.WinHttpConnect(hSession, host_w, port, 0)
+    if hConnect == nil then
+        local err = tonumber(k32.GetLastError())
+        cleanup()
+        return false, nil, nil, string.format("[ERR-10] WinHttpConnect 失敗 (err=%d)", err or -1)
+    end
+
+    hRequest = wh.WinHttpOpenRequest(hConnect, method_w, path_w, nil, nil, nil, 0)
+    if hRequest == nil then
+        local err = tonumber(k32.GetLastError())
+        cleanup()
+        return false, nil, nil, string.format("[ERR-10] WinHttpOpenRequest 失敗 (err=%d)", err or -1)
+    end
+
+    if headers then
+        for k, v in pairs(headers) do
+            local header_line = tostring(k) .. ": " .. tostring(v) .. "\r\n"
+            local hw, hlen = utf8_to_utf16(header_line)
+            if hw and hlen > 0 then
+                wh.WinHttpAddRequestHeaders(
+                    hRequest,
+                    hw,
+                    hlen,
+                    WINHTTP_ADDREQ_FLAG_ADD + WINHTTP_ADDREQ_FLAG_REPLACE
+                )
+            end
+        end
+    end
+
+    local body_str = body or ""
+    local body_len = #body_str
+    local body_ptr = nil
+    if body_len > 0 then
+        body_ptr = ffi.cast("LPVOID", ffi.cast("const char*", body_str))
+    end
+
+    local sent = wh.WinHttpSendRequest(hRequest, nil, 0, body_ptr, body_len, body_len, 0)
+    if sent == 0 then
+        local err = tonumber(k32.GetLastError())
+        cleanup()
+        return false, nil, nil, string.format("[ERR-10] WinHttpSendRequest 失敗 (err=%d)", err or -1)
+    end
+
+    local recvd = wh.WinHttpReceiveResponse(hRequest, nil)
+    if recvd == 0 then
+        local err = tonumber(k32.GetLastError())
+        cleanup()
+        return false, nil, nil, string.format("[ERR-10] WinHttpReceiveResponse 失敗 (err=%d)", err or -1)
+    end
+
+    local status_code = ffi.new("DWORD[1]")
+    local status_size = ffi.new("DWORD[1]", ffi.sizeof("DWORD"))
+    local q_ok = wh.WinHttpQueryHeaders(
+        hRequest,
+        WINHTTP_QUERY_STATUS_CODE + WINHTTP_QUERY_FLAG_NUMBER,
+        nil,
+        status_code,
+        status_size,
+        nil
+    )
+    if q_ok == 0 then
+        local err = tonumber(k32.GetLastError())
+        cleanup()
+        return false, nil, nil, string.format("[ERR-10] WinHttpQueryHeaders 失敗 (err=%d)", err or -1)
+    end
+
+    local chunks = {}
+    local total_bytes = 0
+    while true do
+        local avail = ffi.new("DWORD[1]")
+        if wh.WinHttpQueryDataAvailable(hRequest, avail) == 0 then
+            break
+        end
+        local n = tonumber(avail[0]) or 0
+        if n <= 0 then
+            break
+        end
+        if total_bytes + n > WINHTTP_MAX_RESPONSE_BYTES then
+            n = WINHTTP_MAX_RESPONSE_BYTES - total_bytes
+            if n <= 0 then
+                break
+            end
+        end
+        local buf = ffi.new("char[?]", n)
+        local read_n = ffi.new("DWORD[1]")
+        if wh.WinHttpReadData(hRequest, buf, n, read_n) == 0 then
+            break
+        end
+        local got = tonumber(read_n[0]) or 0
+        if got <= 0 then
+            break
+        end
+        chunks[#chunks + 1] = ffi.string(buf, got)
+        total_bytes = total_bytes + got
+        if total_bytes >= WINHTTP_MAX_RESPONSE_BYTES then
+            break
+        end
+    end
+
+    local code = tonumber(status_code[0])
+    cleanup()
+    return true, code, table.concat(chunks), nil
+end
+
+local function open_browser_windows(url)
+    if not init_windows_ffi() then
+        return false, "[ERR-4] FFI 未初期化のためブラウザを起動できません"
+    end
+    local ffi = state.win_ffi
+    local op_w = utf8_to_utf16("open")
+    local url_w = utf8_to_utf16(url)
+    if not op_w or not url_w then
+        return false, "[ERR-13] URL の UTF-16 変換に失敗しました"
+    end
+    local res = state.win_shell32.ShellExecuteW(nil, op_w, url_w, nil, nil, WIN_SW_SHOWNORMAL)
+    local code = tonumber(ffi.cast("INT_PTR", res))
+    if not code or code <= 32 then
+        return false, string.format("[ERR-13] ShellExecuteW に失敗しました (code=%s)", tostring(code))
+    end
+    return true, nil
+end
+
+-------------------------------------------------------------------------------
+-- macOS 実装 (ERR-3, ERR-6, ERR-10, ERR-13)
+-------------------------------------------------------------------------------
+
+local MACOS_PYTHON_CANDIDATES = {
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+    "/usr/bin/python3",
+}
+
+local function is_executable_macos(path)
+    if not path or path == "" then
+        return false
+    end
+    local ok = execute_ok(os.execute("test -x " .. shell_quote(path)))
+    return ok
+end
+
+local function find_macos_python3()
+    for _, candidate in ipairs(MACOS_PYTHON_CANDIDATES) do
+        if is_executable_macos(candidate) then
+            return candidate
+        end
+    end
+    local p = io.popen("command -v python3 2>/dev/null", "r")
+    if p then
+        local out = trim(p:read("*a") or "")
+        p:close()
+        if out ~= "" and is_executable_macos(out) then
+            return out
+        end
+    end
+    return nil
+end
+
+local function get_owner_pid_macos()
+    local ok_ffi, ffi = pcall(require, "ffi")
+    if ok_ffi and ffi then
+        pcall(ffi.cdef, "int getpid(void);")
+        local ok_pid, pid = pcall(function()
+            return tonumber(ffi.C.getpid())
+        end)
+        if ok_pid and pid and pid > 0 then
+            return math.floor(pid)
+        end
+    end
+    local p = io.popen("echo $PPID", "r")
+    if p then
+        local raw = trim(p:read("*a") or "")
+        p:close()
+        local pid = tonumber(raw)
+        if pid and pid > 0 then
+            return math.floor(pid)
+        end
+    end
+    return nil
+end
+
+local function prepare_macos_log_path(base_dir)
+    -- 未決2確定: data/logs/server.log 追記（5MB 以上なら server.log.1 へ退避）
+    -- ディレクトリ作成や退避に失敗しても起動自体は止めず /dev/null へフォールバック (Best Effort)
+    local logs_dir = join_path(join_path(base_dir, "data"), "logs")
+    local log_path = join_path(logs_dir, "server.log")
+
+    local mkdir_ok = execute_ok(os.execute("mkdir -p " .. shell_quote(logs_dir)))
+    if not mkdir_ok then
+        log_warn("[ERR-6] ログディレクトリの作成に失敗したため /dev/null へフォールバックします: " .. logs_dir)
+        return "/dev/null"
+    end
+
+    local f = io.open(log_path, "rb")
+    if f then
+        local size = f:seek("end") or 0
+        f:close()
+        if size >= LOG_ROTATE_MAX_BYTES then
+            local backup_path = log_path .. ".1"
+            pcall(os.remove, backup_path)
+            local renamed, ren_err = os.rename(log_path, backup_path)
+            if not renamed then
+                log_warn("[ERR-6] ログファイルの 5MB 退避に失敗したため追記を継続します: " .. tostring(ren_err))
+            end
+        end
+    end
+
+    return log_path
+end
+
+local function launch_server_macos(base_dir, server_py, port)
+    local python3 = find_macos_python3()
+    if not python3 then
+        return false, nil, "[ERR-3] python3 が見つかりません。Homebrew または python.org から Python 3 をインストールしてください"
+    end
+
+    local log_path = prepare_macos_log_path(base_dir)
+    local owner_pid = get_owner_pid_macos()
+
+    local env_prefix = "OBS_WIDGETS_PORT=" .. tostring(port)
+    if owner_pid then
+        env_prefix = env_prefix .. " OBS_WIDGETS_OWNER_PID=" .. tostring(owner_pid)
+    end
+
+    local cmd = string.format(
+        "cd %s && %s nohup %s %s >> %s 2>&1 </dev/null &",
+        shell_quote(base_dir),
+        env_prefix,
+        shell_quote(python3),
+        shell_quote(server_py),
+        shell_quote(log_path)
+    )
+    local ok, code = execute_ok(os.execute(cmd))
+    if not ok then
+        return false, nil, string.format("[ERR-6] サーバーのバックグラウンド起動に失敗しました (exit=%s)", tostring(code))
+    end
+    return true, nil, nil
+end
+
+local function curl_request(method, port, path, headers, body)
+    local parts = {
+        "curl",
+        "-sS",
+        "--noproxy",
+        "'*'",
+        "--connect-timeout",
+        "1",
+        "--max-time",
+        "2",
+        "-w",
+        shell_quote("\n%{http_code}"),
+        "-X",
+        shell_quote(method),
+    }
+
+    if headers then
+        for k, v in pairs(headers) do
+            parts[#parts + 1] = "-H"
+            parts[#parts + 1] = shell_quote(tostring(k) .. ": " .. tostring(v))
+        end
+    end
+
+    if body and #body > 0 then
+        parts[#parts + 1] = "--data-raw"
+        parts[#parts + 1] = shell_quote(body)
+    end
+
+    local url = string.format("http://127.0.0.1:%d%s", port, path)
+    parts[#parts + 1] = shell_quote(url)
+    parts[#parts + 1] = "2>/dev/null"
+
+    local cmd = table.concat(parts, " ")
+    local p = io.popen(cmd, "r")
+    if not p then
+        return false, nil, nil, "[ERR-10] curl プロセスの起動に失敗しました"
+    end
+    local raw = p:read("*a") or ""
+    local ok = execute_ok(p:close())
+    if not ok then
+        return false, nil, nil, "[ERR-10] curl 通信に失敗しました"
+    end
+
+    local resp_body, code_str = raw:match("^(.*)\n(%d%d%d)$")
+    if not code_str then
+        code_str = raw:match("^(%d%d%d)$")
+        resp_body = ""
+    end
+    local status_code = tonumber(code_str)
+    if not status_code then
+        return false, nil, nil, "[ERR-10] curl 応答から HTTP ステータスコードを取得できませんでした"
+    end
+
+    return true, status_code, resp_body or "", nil
+end
+
+local function open_browser_macos(url)
+    local ok, code = execute_ok(os.execute("open " .. shell_quote(url) .. " >/dev/null 2>&1"))
+    if not ok then
+        return false, string.format("[ERR-13] open コマンドでのブラウザ起動に失敗しました (exit=%s)", tostring(code))
+    end
+    return true, nil
+end
+
+-------------------------------------------------------------------------------
+-- 共通 HTTP / サーバー制御
+-------------------------------------------------------------------------------
+
+local function http_request(method, port, path, headers, body)
+    if is_windows() then
+        return winhttp_request(method, port, path, headers, body)
+    end
+    return curl_request(method, port, path, headers, body)
+end
+
+local function is_obs_widgets_config_response(body)
+    if type(body) ~= "string" or body == "" then
+        return false
+    end
+    -- server/handler.py の GET /api/config は {"status": "ok", ..., "server_port": <int>, ...} を返す
+    local has_status_ok = body:find('"status"%s*:%s*"ok"') ~= nil
+    local has_server_port = body:find('"server_port"%s*:%s*%d+') ~= nil
+    return has_status_ok and has_server_port
+end
+
+local function check_server_health(port)
+    local ok, code, body, err = http_request("GET", port, "/api/config", { Connection = "close" }, nil)
+    if not ok then
+        return "down", err
+    end
+    if code == 200 and is_obs_widgets_config_response(body) then
+        return "running", nil
+    end
+    return "conflict", string.format("HTTP %s（OBS_Widgets 以外の応答）", tostring(code))
+end
+
+local function fetch_api_token(port)
+    local ok, code, body, err = http_request("GET", port, "/api/auth/token", { Connection = "close" }, nil)
+    if not ok then
+        return nil, "[ERR-11] API トークン取得通信に失敗しました: " .. tostring(err)
+    end
+    if code ~= 200 then
+        return nil, string.format("[ERR-11] API トークン取得が拒否されました (HTTP %s)", tostring(code))
+    end
+    local raw_token = body and body:match('"api_token"%s*:%s*"([^"]*)"')
+    local token = sanitize_token(raw_token)
+    if not token then
+        return nil, "[ERR-11] API トークンが空または不正です（data/twitch_config.json の状態を確認してください）"
+    end
+    return token, nil
+end
+
+local function shutdown_server(port)
+    local token, tok_err = fetch_api_token(port)
+    if not token then
+        return false, tok_err
+    end
+
+    local ok, code, _, err = http_request(
+        "POST",
+        port,
+        "/api/server/shutdown",
+        {
+            ["X-Widget-Token"] = token,
+            ["Content-Type"] = "application/json",
+            Connection = "close",
+        },
+        "{}"
+    )
+    if not ok then
+        return false, "[ERR-12] シャットダウン通信に失敗しました: " .. tostring(err)
+    end
+    if code ~= 200 then
+        return false, string.format("[ERR-12] 認証付きシャットダウンが失敗しました (HTTP %s)", tostring(code))
+    end
+    return true, nil
+end
+
+local function launch_server_process(port)
+    local base_dir = get_base_dir()
+    local server_py = join_path(base_dir, "server.py")
+    local exists = is_windows() and win_file_exists(server_py) or file_exists(server_py)
+    if not exists then
+        return false, "[ERR-1] server.py が見つかりません: " .. server_py
+    end
+
+    local ok, child_pid, err
+    if is_windows() then
+        ok, child_pid, err = launch_server_windows(base_dir, server_py, port)
+    else
+        ok, child_pid, err = launch_server_macos(base_dir, server_py, port)
+    end
+    if not ok then
+        return false, err
+    end
+    state.server_pid = child_pid
+    return true, nil
+end
+
+local function open_admin_url(port)
+    local url = string.format("http://localhost:%d/Admin/", port)
+    local ok, err
+    if is_windows() then
+        ok, err = open_browser_windows(url)
+    else
+        ok, err = open_browser_macos(url)
+    end
+    if not ok then
+        log_warn(tostring(err) .. " — ブラウザで直接開いてください: " .. url)
+        return false
+    end
+    log_info("管理画面を開きました: " .. url)
+    return true
+end
+
+-------------------------------------------------------------------------------
+-- 非同期ステートマシン（起動待ち・停止待ち・世代ガード ERR-14）
+-------------------------------------------------------------------------------
+
+local function start_server_and_wait(port, gen, on_complete)
+    if state.unloaded or gen ~= state.generation then
+        return
+    end
+
+    local ok, launch_err = launch_server_process(port)
+    if not ok then
+        log_error(launch_err)
+        release_busy(gen)
+        if on_complete then
+            on_complete(false)
+        end
+        return
+    end
+
+    log_info(string.format("サーバーを起動しています (port=%d)...", port))
+
+    local attempts = 0
+    local poll_cb
+    poll_cb = function()
+        if state.unloaded or gen ~= state.generation then
+            remove_managed_timer(poll_cb)
+            return
+        end
+
+        attempts = attempts + 1
+        local status, detail = check_server_health(port)
+        if status == "running" then
+            remove_managed_timer(poll_cb)
+            state.active_port = port
+            release_busy(gen)
+            log_info(string.format("サーバーが起動しました (http://localhost:%d/Admin/)", port))
+            if on_complete then
+                on_complete(true)
+            end
+            return
+        elseif status == "conflict" then
+            remove_managed_timer(poll_cb)
+            release_busy(gen)
+            log_error(string.format(
+                "[ERR-8] ポート %d は別アプリに使用されています (%s)。別のポート番号を指定してください。",
+                port, tostring(detail)
+            ))
+            if on_complete then
+                on_complete(false)
+            end
+            return
+        end
+
+        if attempts >= STARTUP_POLL_MAX_ATTEMPTS then
+            remove_managed_timer(poll_cb)
+            release_busy(gen)
+            log_error(string.format(
+                "[ERR-9] サーバー起動がタイムアウトしました (port=%d)。ポート競合またはエラーの可能性があります。data/logs/server.log を確認してください。",
+                port
+            ))
+            if on_complete then
+                on_complete(false)
+            end
+        end
+    end
+
+    add_managed_timer(poll_cb, STARTUP_POLL_INTERVAL_MS)
+end
+
+local function stop_then_start(old_port, new_port, gen)
+    if state.unloaded or gen ~= state.generation then
+        return
+    end
+
+    local cur_status = check_server_health(old_port)
+    if cur_status == "down" then
+        start_server_and_wait(new_port, gen, nil)
+        return
+    elseif cur_status == "conflict" then
+        log_warn(string.format(
+            "[ERR-8] 旧ポート %d は OBS_Widgets 以外のプロセスが使用中のため停止をスキップします。",
+            old_port
+        ))
+        if old_port == new_port then
+            release_busy(gen)
+            return
+        end
+        start_server_and_wait(new_port, gen, nil)
+        return
+    end
+
+    local ok, err = shutdown_server(old_port)
+    if not ok then
+        log_error(err)
+        release_busy(gen)
+        return
+    end
+
+    log_info(string.format("既存サーバー (port=%d) の停止を待機しています...", old_port))
+
+    local attempts = 0
+    local wait_cb
+    wait_cb = function()
+        if state.unloaded or gen ~= state.generation then
+            remove_managed_timer(wait_cb)
+            return
+        end
+
+        attempts = attempts + 1
+        local status = check_server_health(old_port)
+        if status == "down" then
+            remove_managed_timer(wait_cb)
+            start_server_and_wait(new_port, gen, nil)
+            return
+        end
+
+        if attempts >= SHUTDOWN_POLL_MAX_ATTEMPTS then
+            remove_managed_timer(wait_cb)
+            release_busy(gen)
+            log_error(string.format(
+                "[ERR-12] 既存サーバー (port=%d) の停止確認がタイムアウトしたため、二重起動を防ぐため中断しました。",
+                old_port
+            ))
+        end
+    end
+
+    add_managed_timer(wait_cb, SHUTDOWN_POLL_INTERVAL_MS)
+end
+
+local function ensure_server_started_on_load()
+    local port = state.active_port
+    local status, detail = check_server_health(port)
+    if status == "running" then
+        log_info(string.format("既存の OBS_Widgets サーバーを検出しました (port=%d)。起動をスキップして再利用します。", port))
+        return
+    elseif status == "conflict" then
+        log_error(string.format(
+            "[ERR-8] ポート %d は別アプリに使用されています (%s)。スクリプト設定で別ポートに変更し「ポート変更を適用」を押してください。",
+            port, tostring(detail)
+        ))
+        return
+    end
+
+    state.busy = true
+    state.busy_reason = "initial_start"
+    local gen = bump_generation()
+    start_server_and_wait(port, gen, nil)
+end
+
+-------------------------------------------------------------------------------
+-- UI ボタンコールバック
+-------------------------------------------------------------------------------
+
+local function on_open_admin_clicked(_props, _prop)
+    if state.unloaded then
+        return false
+    end
+    local now = os.time()
+    if now - state.last_open_admin_ts < OPEN_ADMIN_DEBOUNCE_SEC then
+        log_info("[ERR-14] 管理画面を開く操作の連打をスキップしました。")
+        return false
+    end
+    state.last_open_admin_ts = now
+
+    if state.busy then
+        log_info("[ERR-14] サーバー操作が進行中のため、完了後に管理画面を開いてください。")
+        return false
+    end
+
+    local port = state.active_port
+    local status = check_server_health(port)
+    if status ~= "running" then
+        log_warn(string.format(
+            "サーバー (port=%d) が応答していません。「サーバーを再起動」で起動してから管理画面を開いてください。",
+            port
+        ))
+        return false
+    end
+
+    open_admin_url(port)
+    return false
+end
+
+local function on_restart_clicked(_props, _prop)
+    if state.unloaded then
+        return false
+    end
+    if state.busy then
+        log_info("[ERR-14] 別のサーバー操作が進行中のため再起動をスキップしました (" .. state.busy_reason .. ")。")
+        return false
+    end
+
+    state.busy = true
+    state.busy_reason = "restart"
+    local gen = bump_generation()
+    clear_all_timers()
+    log_info(string.format("サーバーを再起動します (port=%d)...", state.active_port))
+    stop_then_start(state.active_port, state.active_port, gen)
+    return false
+end
+
+local function on_apply_port_clicked(_props, _prop)
+    if state.unloaded then
+        return false
+    end
+    if state.busy then
+        log_info("[ERR-14] 別のサーバー操作が進行中のためポート変更をスキップしました (" .. state.busy_reason .. ")。")
+        return false
+    end
+
+    local new_port, port_err = validate_port(state.configured_port)
+    if not new_port then
+        log_error("[ERR-7] " .. tostring(port_err))
+        return false
+    end
+
+    if new_port == state.active_port then
+        local status = check_server_health(new_port)
+        if status == "running" then
+            log_info(string.format("ポート %d はすでに適用済みで稼働中です。", new_port))
+            return false
+        end
+        state.busy = true
+        state.busy_reason = "start_same_port"
+        local gen = bump_generation()
+        clear_all_timers()
+        start_server_and_wait(new_port, gen, nil)
+        return false
+    end
+
+    -- 変更先ポートの事前確認 (ERR-8)
+    local target_status, target_detail = check_server_health(new_port)
+    if target_status == "conflict" then
+        log_error(string.format(
+            "[ERR-8] 変更先ポート %d は別アプリに使用されています (%s)。現行ポート %d を維持します。",
+            new_port, tostring(target_detail), state.active_port
+        ))
+        return false
+    elseif target_status == "running" then
+        log_info(string.format("変更先ポート %d で稼働中の既存 OBS_Widgets サーバーへ切り替えます。", new_port))
+        state.active_port = new_port
+        return false
+    end
+
+    state.busy = true
+    state.busy_reason = "apply_port"
+    local gen = bump_generation()
+    clear_all_timers()
+    log_info(string.format("ポートを %d -> %d へ変更してサーバーを再起動します...", state.active_port, new_port))
+    stop_then_start(state.active_port, new_port, gen)
+    return false
+end
+
+-------------------------------------------------------------------------------
+-- OBS フロントエンドイベント（OBS 終了時シャットダウン）
+-------------------------------------------------------------------------------
+
+local function on_frontend_event(event)
+    if state.unloaded then
+        return
+    end
+    if event ~= obs.OBS_FRONTEND_EVENT_EXIT then
+        return
+    end
+    if state.shutting_down_on_exit then
+        return
+    end
+    state.shutting_down_on_exit = true
+    bump_generation()
+    clear_all_timers()
+
+    local port = state.active_port
+    local status = check_server_health(port)
+    if status ~= "running" then
+        return
+    end
+
+    local ok, err = shutdown_server(port)
+    if ok then
+        log_info(string.format("OBS 終了に伴いサーバー (port=%d) へ認証付きシャットダウンを送信しました。", port))
+    else
+        log_warn(tostring(err) .. "（OBS 終了後、サーバー側 watchdog により自動停止します）")
+    end
+end
+
+-------------------------------------------------------------------------------
+-- OBS スクリプト エントリポイント
+-------------------------------------------------------------------------------
+
+function script_description()
+    return [[OBS_Widgets ローカルサーバーランチャー
+
+OBS 起動時に OBS_Widgets サーバーを自動で起動し、OBS 終了時に安全に停止します。
+スクリプトの再読み込み・無効化 (script_unload) ではサーバーを停止しません。
+
+・ポート変更後は「ポート変更を適用」ボタンを押してください。
+・Windows: 同梱 Python (<BASE_DIR>\python\pythonw.exe) を窓なしで起動します。
+・macOS: python3 を自動探索し、ログを data/logs/server.log へ出力します。]]
+end
+
+function script_defaults(settings)
+    obs.obs_data_set_default_int(settings, "port", DEFAULT_PORT)
+end
+
+function script_properties()
+    local props = obs.obs_properties_create()
+    obs.obs_properties_add_int(
+        props,
+        "port",
+        string.format("サーバーポート (%d-%d)", MIN_PORT, MAX_PORT),
+        MIN_PORT,
+        MAX_PORT,
+        1
+    )
+    obs.obs_properties_add_button(props, "btn_open_admin", "管理画面を開く", on_open_admin_clicked)
+    obs.obs_properties_add_button(props, "btn_restart", "サーバーを再起動", on_restart_clicked)
+    obs.obs_properties_add_button(props, "btn_apply_port", "ポート変更を適用", on_apply_port_clicked)
+    return props
+end
+
+function script_update(settings)
+    local raw_port = obs.obs_data_get_int(settings, "port")
+    local valid_port, err = validate_port(raw_port)
+    if valid_port then
+        state.configured_port = valid_port
+    else
+        log_warn("[ERR-7] " .. tostring(err))
+    end
+end
+
+function script_load(settings)
+    state.unloaded = false
+    state.shutting_down_on_exit = false
+    state.busy = false
+    state.busy_reason = ""
+    state.platform = detect_platform()
+    state.base_dir = nil
+    get_base_dir()
+
+    local raw_port = obs.obs_data_get_int(settings, "port")
+    local valid_port, err = validate_port(raw_port)
+    if valid_port then
+        state.active_port = valid_port
+        state.configured_port = valid_port
+    else
+        log_warn(string.format("[ERR-7] 保存されたポート設定が不正のため既定値 %d を使用します: %s", DEFAULT_PORT, tostring(err)))
+        state.active_port = DEFAULT_PORT
+        state.configured_port = DEFAULT_PORT
+    end
+
+    if not state.frontend_cb_registered and obs.obs_frontend_add_event_callback then
+        obs.obs_frontend_add_event_callback(on_frontend_event)
+        state.frontend_cb_registered = true
+    end
+
+    ensure_server_started_on_load()
+end
+
+function script_unload()
+    -- 要件: script_unload ではサーバーを停止しない。タイマーとコールバックのみ確実に解除する。
+    state.unloaded = true
+    bump_generation()
+    clear_all_timers()
+    state.busy = false
+    state.busy_reason = ""
+
+    if state.frontend_cb_registered and obs.obs_frontend_remove_event_callback then
+        pcall(obs.obs_frontend_remove_event_callback, on_frontend_event)
+        state.frontend_cb_registered = false
+    end
+end
