@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -434,6 +435,28 @@ def collect(pkg):
     return unique
 
 
+def _validate_https_url(raw_url, *, context="embed-python url"):
+    """HTTPS URL でありホスト部を持ち空白を含まないことを検証する。"""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"{context} must be a non-empty https:// URL: {raw_url!r}")
+    url = raw_url.strip()
+    if any(ch.isspace() for ch in url):
+        raise ValueError(f"{context} must not contain whitespace: {raw_url!r}")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"{context} must use https:// with a valid host: {raw_url!r}")
+    return url
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """非 HTTPS スキームへのリダイレクトを追従前に遮断する。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_url(resolved, context="embed-python redirect target")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def load_embed_python_manifest(manifest_path=None):
     """Embeddable Python マニフェスト JSON を読み込み、全必須項目を fail-closed で検証する。"""
     path = Path(manifest_path) if manifest_path is not None else DEFAULT_EMBED_PYTHON_MANIFEST
@@ -462,15 +485,16 @@ def load_embed_python_manifest(manifest_path=None):
         raise ValueError(f"embed-python manifest has invalid target_dir: {parsed['target_dir']!r}")
     if "/" in parsed["filename"] or "\\" in parsed["filename"] or parsed["filename"] in (".", ".."):
         raise ValueError(f"embed-python manifest has invalid filename: {parsed['filename']!r}")
-    if not parsed["url"].startswith("https://"):
-        raise ValueError(f"embed-python manifest url must use https://: {parsed['url']!r}")
+    parsed["url"] = _validate_https_url(parsed["url"], context="embed-python manifest url")
     if not _SHA256_HEX_RE.fullmatch(parsed["sha256"]):
         raise ValueError(f"embed-python manifest has invalid sha256: {parsed['sha256']!r}")
     parsed["sha256"] = parsed["sha256"].lower()
 
     for opt_key in ("name", "display_name", "license", "purl", "cpe"):
-        opt_val = data.get(opt_key)
-        if isinstance(opt_val, str) and opt_val.strip():
+        if opt_key in data and data[opt_key] is not None:
+            opt_val = data[opt_key]
+            if not isinstance(opt_val, str) or not opt_val.strip():
+                raise ValueError(f"embed-python manifest has invalid '{opt_key}': {path}")
             parsed[opt_key] = opt_val.strip()
 
     return parsed
@@ -517,22 +541,20 @@ def fetch_and_verify_embed_python(
         verify_file_sha256(zip_path, manifest["sha256"])
         return zip_path
 
-    url = manifest["url"]
-    if not url.startswith("https://"):
-        raise ValueError(f"embed-python url must use https://: {url!r}")
+    url = _validate_https_url(manifest["url"], context="embed-python url")
 
     dest = Path(work_dir) / manifest["filename"]
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "OBS_Widgets-build-package/1.0"},
     )
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     h = hashlib.sha256()
     total = 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl()
-            if not isinstance(final_url, str) or not final_url.startswith("https://"):
-                raise ValueError(f"embed-python download redirected to non-HTTPS URL: {final_url!r}")
+            _validate_https_url(final_url, context="embed-python final url")
             with dest.open("wb") as out:
                 while True:
                     chunk = resp.read(65536)
@@ -605,7 +627,7 @@ def safe_extract_zip(
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise ValueError(f"ZIP member is a symlink (forbidden): {info.filename!r}")
-            if mode != 0 and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            if stat.S_IFMT(mode) != 0 and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
                 raise ValueError(f"ZIP member has unsupported file type: {info.filename!r}")
 
             is_dir = info.is_dir() or stat.S_ISDIR(mode)

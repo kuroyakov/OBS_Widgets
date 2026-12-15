@@ -45,6 +45,11 @@ _WIN_STILL_ACTIVE = 259
 _WIN_ERROR_ACCESS_DENIED = 5
 
 
+def _is_windows() -> bool:
+    """実行環境が Windows かどうかを返す（テストで安全に差し替え可能にするため分離）。"""
+    return os.name == "nt"
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -70,7 +75,7 @@ def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
                 return False
         except OSError:
             pass
-    if os.name != "nt":
+    if not _is_windows():
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -94,7 +99,7 @@ def is_process_alive(pid: int) -> bool:
     """OS に応じて PID が生存しているか確認する。"""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
-    if os.name == "nt":
+    if _is_windows():
         win_dll = getattr(ctypes, "WinDLL", None)
         if win_dll is None:
             return False
@@ -158,25 +163,36 @@ def http_request(
         return int(exc.code), hdrs, data
 
 
-def build_clean_server_env(
-    port: int,
-    *,
-    owner_pid: int | None = None,
-    base_env: dict[str, str] | None = None,
-) -> dict[str, str]:
-    """ホスト側 Python 環境変数を隔離しつつサーバー起動用環境変数辞書を構築する。"""
-    env = dict(os.environ if base_env is None else base_env)
-    for key in (
+_STRIP_ENV_KEYS_UPPER = frozenset(
+    {
         "PYTHONPATH",
         "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
         "OBS_WIDGETS_PORT",
         "OBS_WIDGETS_TLS_PORT",
         "OBS_WIDGETS_OWNER_PID",
         "OBS_WIDGETS_DATA_DIR",
         "OBS_WIDGETS_EXTENSIONS_DIR",
-    ):
-        env.pop(key, None)
-    env["OBS_WIDGETS_PORT"] = str(port)
+    }
+)
+
+
+def build_clean_server_env(
+    port: int | None,
+    *,
+    owner_pid: int | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """ホスト側 Python 環境変数を隔離しつつサーバー起動用環境変数辞書を構築する。"""
+    source = os.environ if base_env is None else base_env
+    env = {
+        k: v
+        for k, v in source.items()
+        if str(k).upper() not in _STRIP_ENV_KEYS_UPPER
+    }
+    if port is not None:
+        env["OBS_WIDGETS_PORT"] = str(port)
     if owner_pid is not None:
         env["OBS_WIDGETS_OWNER_PID"] = str(owner_pid)
     return env
@@ -194,14 +210,23 @@ def spawn_server_process(
     kwargs: dict[str, object] = {
         "cwd": str(cwd),
         "env": env,
-        "stdin": subprocess.DEVNULL,
     }
-    if os.name == "nt":
+    if _is_windows():
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if not windowless:
+        if windowless:
+            # Windows の subprocess.Popen は stdin/stdout/stderr のいずれか 1 つでも
+            # 非 None だと STARTF_USESTDHANDLES を立てて残り 2 つに親プロセスの
+            # 標準ハンドルを複製・継承してしまう。pythonw.exe 起動時に sys.stdout /
+            # sys.stderr が None となり server.py の data/logs/server.log リダイレクトが
+            # 発動する本番 (obs_widgets_launcher.lua の CreateProcessW bInheritHandles=0)
+            # 相当挙動を再現するため、3 つとも未指定 (None) かつ close_fds=True で起動する。
+            kwargs["close_fds"] = True
+        else:
+            kwargs["stdin"] = subprocess.DEVNULL
             kwargs["stdout"] = subprocess.DEVNULL
             kwargs["stderr"] = subprocess.DEVNULL
     else:
+        kwargs["stdin"] = subprocess.DEVNULL
         kwargs["stdout"] = subprocess.DEVNULL
         kwargs["stderr"] = subprocess.DEVNULL
     return subprocess.Popen([str(python_exe), str(server_py)], **kwargs)
@@ -358,7 +383,7 @@ def run_windows_smoke(
         raise RuntimeError(f"package ZIP not found: {zip_file}")
 
     use_bundled_python = pythonw_override is None and python_override is None
-    if use_bundled_python and os.name != "nt":
+    if use_bundled_python and not _is_windows():
         raise RuntimeError(
             "bundled pythonw.exe execution requires Windows (use --pythonw-override/--python-override for non-Windows simulation)"
         )
@@ -397,6 +422,9 @@ def run_windows_smoke(
             else:
                 pythonw_exe = Path(pythonw_override or python_override).resolve()
                 python_exe = Path(python_override or pythonw_override).resolve()
+                for exe in (pythonw_exe, python_exe):
+                    if not exe.is_file():
+                        raise RuntimeError(f"override Python executable not found: {exe}")
 
             print(f"[smoke] extracted {extracted_count} files to: {pkg_root}")
 
@@ -434,13 +462,15 @@ def run_windows_smoke(
             print(f"[smoke] authenticated shutdown OK (exit={rc1}, port {port1} released)")
 
             # 3. OBS_WIDGETS_OWNER_PID watchdog 自動停止
+            owner_env = build_clean_server_env(None)
             owner_kwargs: dict[str, object] = {
                 "cwd": str(pkg_root),
+                "env": owner_env,
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
             }
-            if os.name == "nt":
+            if _is_windows():
                 owner_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             owner_proc = subprocess.Popen(
                 [str(python_exe), "-c", "import time; time.sleep(120)"],

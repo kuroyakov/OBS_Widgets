@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -291,7 +292,7 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build_package.safe_extract_zip(z_abs, root / f"out_{abs(hash(bad_name))}")
 
-            # 4. シンボリックリンク
+            # 4. シンボリックリンクおよび特殊ファイル (FIFO)
             z_sym = root / "sym.zip"
             with zipfile.ZipFile(z_sym, "w") as zf:
                 info = zipfile.ZipInfo("link.txt")
@@ -299,6 +300,22 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
                 zf.writestr(info, "/etc/passwd")
             with self.assertRaises(ValueError):
                 build_package.safe_extract_zip(z_sym, root / "out_sym")
+
+            z_fifo = root / "fifo.zip"
+            with zipfile.ZipFile(z_fifo, "w") as zf:
+                info = zipfile.ZipInfo("pipe.fifo")
+                info.external_attr = (stat.S_IFIFO | 0o600) << 16
+                zf.writestr(info, b"")
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_fifo, root / "out_fifo")
+
+            # 4b. S_IFMT 未設定の permission のみエントリ (ZipFile.writestr 既定 0o600) は通常ファイルとして展開可能
+            z_perm_only = root / "perm_only.zip"
+            with zipfile.ZipFile(z_perm_only, "w") as zf:
+                zf.writestr("plain.txt", b"hello")
+            out_perm = root / "out_perm_only"
+            self.assertEqual(build_package.safe_extract_zip(z_perm_only, out_perm), 1)
+            self.assertEqual((out_perm / "plain.txt").read_bytes(), b"hello")
 
             # 5. 大文字小文字衝突 (Windows NTFS 対策)
             z_case = root / "case.zip"
@@ -623,6 +640,112 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
                 )
             self.assertEqual(rc_nosrv, 2)
             self.assertFalse((out_nosrv / "clock-v1.0.0-win64.zip").exists())
+
+    def test_fetch_and_verify_embed_python_https_download_and_redirect_guards(self):
+        payload = b"PK_FAKE_EMBED_PYTHON_ARCHIVE_BYTES"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        manifest = {
+            "version": "3.14.11",
+            "arch": "amd64",
+            "platform": "win64",
+            "filename": "python-3.14.11-embed-amd64.zip",
+            "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            "sha256": good_sha,
+            "target_dir": "python",
+        }
+
+        class FakeResponse:
+            def __init__(self, data: bytes, final_url: str):
+                self._buf = io.BytesIO(data)
+                self._final_url = final_url
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def geturl(self):
+                return self._final_url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+
+            # 1. 正常ダウンロード + SHA256 一致
+            fake_opener = mock.Mock()
+            fake_opener.open.return_value = FakeResponse(payload, manifest["url"])
+            with mock.patch.object(build_package.urllib.request, "build_opener", return_value=fake_opener):
+                dl_path = build_package.fetch_and_verify_embed_python(manifest, work)
+            self.assertTrue(dl_path.is_file())
+            self.assertEqual(dl_path.read_bytes(), payload)
+
+            # 2. SHA256 不一致時は例外を出しダウンロードファイルを削除すること
+            work_bad_sha = work / "bad_sha"
+            work_bad_sha.mkdir()
+            fake_opener.open.return_value = FakeResponse(b"tampered", manifest["url"])
+            with mock.patch.object(build_package.urllib.request, "build_opener", return_value=fake_opener):
+                with self.assertRaises(ValueError):
+                    build_package.fetch_and_verify_embed_python(manifest, work_bad_sha)
+            self.assertFalse((work_bad_sha / manifest["filename"]).exists())
+
+            # 3. サイズ上限超過時は例外を出し途中ファイルを削除すること
+            work_big = work / "too_big"
+            work_big.mkdir()
+            fake_opener.open.return_value = FakeResponse(b"x" * 256, manifest["url"])
+            with mock.patch.object(build_package.urllib.request, "build_opener", return_value=fake_opener):
+                with self.assertRaises(ValueError):
+                    build_package.fetch_and_verify_embed_python(
+                        manifest, work_big, max_download_bytes=64
+                    )
+            self.assertFalse((work_big / manifest["filename"]).exists())
+
+            # 4. 非 HTTPS リダイレクトを事前遮断すること
+            handler = build_package._HttpsOnlyRedirectHandler()
+            req = urllib.request.Request(manifest["url"])
+            for bad_target in (
+                "http://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+                "file:///etc/passwd",
+            ):
+                with self.assertRaises(ValueError):
+                    handler.redirect_request(req, None, 302, "Found", {}, bad_target)
+
+            # HTTPS リダイレクト先は許可されること
+            redirected = handler.redirect_request(
+                req,
+                None,
+                302,
+                "Found",
+                {},
+                "https://cdn.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            )
+            self.assertEqual(
+                redirected.full_url,
+                "https://cdn.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            )
+
+    def test_cross_os_crlf_prevention_in_gitattributes_and_workflows(self):
+        repo_root = build_package.REPO
+        gitattributes = repo_root / ".gitattributes"
+        self.assertTrue(gitattributes.is_file(), ".gitattributes must exist to prevent Windows CRLF drift")
+        attr_text = gitattributes.read_text(encoding="utf-8")
+        self.assertIn("eol=lf", attr_text)
+
+        for wf_rel in (".github/workflows/release.yml", ".github/workflows/checks.yml"):
+            wf_text = (repo_root / wf_rel).read_text(encoding="utf-8")
+            win_idx = wf_text.find("runs-on: windows-latest")
+            self.assertNotEqual(win_idx, -1, f"{wf_rel} missing windows-latest job")
+            win_section = wf_text[win_idx:]
+            autocrlf_idx = win_section.find("core.autocrlf false")
+            checkout_idx = win_section.find("actions/checkout@")
+            self.assertNotEqual(autocrlf_idx, -1, f"{wf_rel} windows job must disable core.autocrlf")
+            self.assertLess(
+                autocrlf_idx,
+                checkout_idx,
+                f"{wf_rel} must disable core.autocrlf before actions/checkout",
+            )
 
 
 if __name__ == "__main__":

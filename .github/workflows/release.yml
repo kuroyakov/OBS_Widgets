@@ -150,6 +150,12 @@ jobs:
     if: needs.build.outputs.pkg == 'obs-widgets'
     timeout-minutes: 15
     steps:
+      - name: Disable Git autocrlf for deterministic cross-OS checkout
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -162,6 +168,7 @@ jobs:
           PYTHONIOENCODING: "utf-8"
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python tools/build_package.py obs-widgets "$env:VER" --embed-python --out dist
           $zipPath = "dist/obs-widgets-v$($env:VER)-win64.zip"
           $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
@@ -176,6 +183,7 @@ jobs:
           PYTHONIOENCODING: "utf-8"
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -u tools/windows_smoke.py --zip "dist/obs-widgets-v$($env:VER)-win64.zip"
 
   publish:
@@ -184,7 +192,8 @@ jobs:
     if: >-
       always()
       && needs.build.result == 'success'
-      && (needs.windows-smoke.result == 'success' || needs.windows-smoke.result == 'skipped')
+      && ((needs.build.outputs.pkg == 'obs-widgets' && needs.windows-smoke.result == 'success')
+          || (needs.build.outputs.pkg != 'obs-widgets' && needs.windows-smoke.result == 'skipped'))
       && needs.build.outputs.dry != 'true'
     permissions:
       contents: write

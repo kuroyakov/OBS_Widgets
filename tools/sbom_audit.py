@@ -20,7 +20,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from build_package import load_embed_python_manifest  # noqa: E402
+
+REPO_ROOT = TOOLS_DIR.parent
 DEFAULT_SBOM_PATH = REPO_ROOT / "sbom.cdx.json"
 DEFAULT_DOCS_PATH = REPO_ROOT / "docs" / "DEPENDENCIES.md"
 
@@ -140,53 +146,47 @@ def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
     ci_pip_packages: dict[tuple[str, str], set[str]] = defaultdict(set)
     embedded_runtimes: list[dict[str, str]] = []
 
+    rel_paths = {path.relative_to(root_dir).as_posix() for path in files}
+    if "tools/build_package.py" in rel_paths and EMBED_PYTHON_MANIFEST_REL not in rel_paths:
+        raise ValueError(
+            f"required embed-python manifest missing while tools/build_package.py is present: "
+            f"{EMBED_PYTHON_MANIFEST_REL}"
+        )
+
     for path in files:
         rel = path.relative_to(root_dir).as_posix()
         ext = path.suffix.lower()
+
+        # 0. Embeddable Python マニフェスト (Windows 配布 ZIP 同梱ランタイム)
+        # 破損 JSON・必須項目欠落・不正 SHA256/URL は黙殺せず fail-closed で失敗させる。
+        if rel == EMBED_PYTHON_MANIFEST_REL:
+            manifest = load_embed_python_manifest(path)
+            ver = manifest["version"]
+            arch = manifest["arch"]
+            name = manifest.get("name", "python")
+            embedded_runtimes.append(
+                {
+                    "name": name,
+                    "display_name": manifest.get("display_name", f"{name} ({manifest['platform']})"),
+                    "version": ver,
+                    "arch": arch,
+                    "platform": manifest["platform"],
+                    "filename": manifest["filename"],
+                    "url": manifest["url"],
+                    "sha256": manifest["sha256"],
+                    "target_dir": manifest["target_dir"],
+                    "license": manifest.get("license", "PSF-2.0"),
+                    "purl": manifest.get("purl", f"pkg:generic/{name}@{ver}?arch={arch}&os=windows"),
+                    "cpe": manifest.get("cpe", f"cpe:2.3:a:python:python:{ver}:*:*:*:*:*:*:*"),
+                    "manifest": rel,
+                }
+            )
+            continue
 
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-
-        # 0. Embeddable Python マニフェスト (Windows 配布 ZIP 同梱ランタイム)
-        if rel == EMBED_PYTHON_MANIFEST_REL:
-            try:
-                manifest = json.loads(content)
-            except json.JSONDecodeError:
-                manifest = None
-            if isinstance(manifest, dict) and all(
-                isinstance(manifest.get(k), str) and manifest[k].strip()
-                for k in ("version", "arch", "platform", "filename", "url", "sha256", "target_dir")
-            ):
-                ver = manifest["version"].strip()
-                arch = manifest["arch"].strip()
-                name = str(manifest.get("name") or "python").strip()
-                embedded_runtimes.append(
-                    {
-                        "name": name,
-                        "display_name": str(
-                            manifest.get("display_name") or f"{name} ({manifest['platform'].strip()})"
-                        ).strip(),
-                        "version": ver,
-                        "arch": arch,
-                        "platform": manifest["platform"].strip(),
-                        "filename": manifest["filename"].strip(),
-                        "url": manifest["url"].strip(),
-                        "sha256": manifest["sha256"].strip().lower(),
-                        "target_dir": manifest["target_dir"].strip(),
-                        "license": str(manifest.get("license") or "PSF-2.0").strip(),
-                        "purl": str(
-                            manifest.get("purl")
-                            or f"pkg:generic/{name}@{ver}?arch={arch}&os=windows"
-                        ).strip(),
-                        "cpe": str(
-                            manifest.get("cpe")
-                            or f"cpe:2.3:a:python:python:{ver}:*:*:*:*:*:*:*"
-                        ).strip(),
-                        "manifest": rel,
-                    }
-                )
 
         # 1. Python AST 解析
         if ext == ".py":
@@ -499,7 +499,10 @@ def check_drift(
 ) -> list[str]:
     """SBOM ファイルと依存台帳ドキュメントが最新コードと一致しているか検証し、問題リストを返す。"""
     errors: list[str] = []
-    scan = scan_repository(root_dir)
+    try:
+        scan = scan_repository(root_dir)
+    except ValueError as exc:
+        return [f"Manifest validation failed ({EMBED_PYTHON_MANIFEST_REL}): {exc}"]
     expected_sbom = build_cyclonedx_sbom(scan)
     expected_text = json.dumps(expected_sbom, indent=2, ensure_ascii=False) + "\n"
 
@@ -532,6 +535,8 @@ def check_drift(
                 rt["version"] not in docs_text
                 or rt["filename"] not in docs_text
                 or rt["sha256"] not in docs_text
+                or rt["url"] not in docs_text
+                or rt["license"] not in docs_text
             ):
                 errors.append(
                     f"Missing embedded runtime in {docs_path.name}: "
@@ -594,7 +599,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.generate_sbom:
-        scan = scan_repository(REPO_ROOT)
+        try:
+            scan = scan_repository(REPO_ROOT)
+        except ValueError as exc:
+            print(f"[sbom_audit] ERROR: {exc}", file=sys.stderr)
+            return 1
         sbom = build_cyclonedx_sbom(scan)
         args.sbom_path.write_text(
             json.dumps(sbom, indent=2, ensure_ascii=False) + "\n",
