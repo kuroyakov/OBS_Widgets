@@ -55,6 +55,9 @@ python3 tools/sbom_audit.py --generate-sbom
 | `oauth2.googleapis.com` | Google OAuth 2.0 トークン発行・更新 | **Client ID / Secret / OAuth トークン** | `server/youtube_live_api.py` | 同上。 |
 | `www.googleapis.com` | YouTube Data API v3（チャンネル確認・既存ストリーム一覧・枠作成/紐づけ・動画カテゴリ取得/更新） | **OAuth Bearer Token** | `server/youtube_live_api.py` | API 障害・クォータ超過時は YouTube Studio からの手動作成・手動カテゴリ変更へ暫定退避を案内。 |
 | `apiv2.twitcasting.tv` | ツイキャス公式 API v2（OAuth 2.0 認可・トークン交換・配信検出・コメント取得） | **Client ID / Secret / OAuth Bearer Token** | `server/twitcasting_chat.py`, `server/handler.py` | 事案時はトークン失効・ツイキャス側アプリ連携解除と再認可を案内。 |
+| `dev.twitch.tv` | Twitch 開発者コンソールへの案内リンク（外部連携セットアップ） | リンク遷移のみ（アプリからの自動通信なし） | `Admin/index.html` | 開発者コンソール障害時は時間を空けて登録を実施。 |
+| `twitcasting.tv` | ツイキャス開発者ページへの案内リンク（外部連携セットアップ） | リンク遷移のみ（アプリからの自動通信なし） | `Admin/index.html` | 同上。 |
+| `console.cloud.google.com` | Google Cloud Console への案内リンク（YouTube 枠作成 API セットアップ） | リンク遷移のみ（アプリからの自動通信なし） | `Admin/index.html` | 同上。 |
 | `translate.googleapis.com` | 非公式 Google 翻訳エンドポイント | **チャット本文・発話テキスト**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js`, `jimakuChan-auto-lang/manifest.json`, `jimakuChan-auto-lang/page_bridge.js` | 機密情報を含むテキストを流さないよう注意喚起。障害時は翻訳機能をオフにする。 |
 | `api.mymemory.translated.net` | MyMemory 翻訳 API（フォールバック） | **チャット本文**（認証なし） | `server/translator.py`, `CommentViewer/js/translator-jimaku.js` | 第三者公開翻訳 DB に送信される点に留意。不要時は翻訳機能オフを案内。 |
 | `sayonari.github.io` | 音声認識字幕ちゃん (v2) ホスト | Chrome 拡張のコンテンツスクリプト注入先 | `jimakuChan-auto-lang/manifest.json`, `content.js`, `page_bridge.js` | 字幕ちゃん側の DOM 変更やドメイン事案時は拡張機能を無効化するよう案内。 |

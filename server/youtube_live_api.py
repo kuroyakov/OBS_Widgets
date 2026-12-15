@@ -119,8 +119,10 @@ _INVALID_INPUT_API_REASONS = frozenset({
 })
 
 _STATE_LOCK = threading.RLock()
+_CLIENT_SECRET_LOCK = threading.RLock()
 _REFRESH_LOCK = threading.RLock()
 _TOKEN_CACHE_LOCK = threading.RLock()
+MAX_CLIENT_SECRET_JSON_BYTES = 65536
 
 # アクセストークンはディスクへ書き出さずメモリ上のみに保持する
 _TOKEN_CACHE = {
@@ -128,6 +130,7 @@ _TOKEN_CACHE = {
     "expires_at": 0.0,
     "state_file": None,
     "channel_id": "",
+    "generation": 0,
 }
 
 
@@ -161,24 +164,45 @@ def _now_iso(now_ts):
     return datetime.fromtimestamp(float(now_ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _get_token_cache_generation():
+    with _TOKEN_CACHE_LOCK:
+        return int(_TOKEN_CACHE["generation"])
+
+
 def _clear_token_cache():
     with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE["generation"] = int(_TOKEN_CACHE["generation"]) + 1
         _TOKEN_CACHE["access_token"] = ""
         _TOKEN_CACHE["expires_at"] = 0.0
         _TOKEN_CACHE["state_file"] = None
         _TOKEN_CACHE["channel_id"] = ""
+        return _TOKEN_CACHE["generation"]
 
 
-def _set_token_cache(access_token, expires_in, state_file, channel_id, now_ts):
+def _set_token_cache(
+    access_token,
+    expires_in,
+    state_file,
+    channel_id,
+    now_ts,
+    *,
+    expected_generation=None,
+    bump_generation=False,
+):
     try:
         ttl = max(0.0, float(expires_in))
     except (TypeError, ValueError):
         ttl = 3600.0
     with _TOKEN_CACHE_LOCK:
+        if expected_generation is not None and int(_TOKEN_CACHE["generation"]) != int(expected_generation):
+            return False
+        if bump_generation:
+            _TOKEN_CACHE["generation"] = int(_TOKEN_CACHE["generation"]) + 1
         _TOKEN_CACHE["access_token"] = str(access_token)
         _TOKEN_CACHE["expires_at"] = float(now_ts) + ttl
         _TOKEN_CACHE["state_file"] = os.path.abspath(state_file)
         _TOKEN_CACHE["channel_id"] = str(channel_id or "")
+        return True
 
 
 def _get_cached_access_token(state_file, channel_id, now_ts):
@@ -301,6 +325,229 @@ def inspect_client_secret(client_secret_file=None):
 def load_client_secret(client_secret_file=None):
     """有効なクライアント資格情報 dict を返す。未設定・不正時は None。"""
     return inspect_client_secret(client_secret_file)["credentials"]
+
+
+def _validate_credential_string(val, field_name):
+    if not isinstance(val, str):
+        raise YouTubeLiveApiError(
+            f"{field_name} は文字列で指定してください。",
+            category="invalid_input",
+            status_code=400,
+            reason="invalid_credential",
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+        raise YouTubeLiveApiError(
+            f"{field_name} に制御文字は使用できません。",
+            category="invalid_input",
+            status_code=400,
+            reason="invalid_credential",
+        )
+    cleaned = val.strip()
+    if not cleaned:
+        raise YouTubeLiveApiError(
+            f"{field_name} は空にできません。",
+            category="invalid_input",
+            status_code=400,
+            reason="invalid_credential",
+        )
+    if len(cleaned) > 512:
+        raise YouTubeLiveApiError(
+            f"{field_name} が長すぎます（512文字以内）。",
+            category="invalid_input",
+            status_code=400,
+            reason="invalid_credential",
+        )
+    if _is_placeholder_value(cleaned):
+        raise YouTubeLiveApiError(
+            f"{field_name} にプレースホルダ値 (YOUR_...) は使用できません。",
+            category="invalid_input",
+            status_code=400,
+            reason="invalid_credential",
+        )
+    return cleaned
+
+
+def _write_client_secret_atomic(payload_obj, client_secret_file=None):
+    """クライアント資格情報 JSON を POSIX 0o600 で一時ファイルに fsync 書き込みし os.replace で原子保存する。"""
+    target = _resolve_client_secret_path(client_secret_file)
+    parent_dir = os.path.dirname(os.path.abspath(target))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_file = f"{target}.tmp.{threading.get_ident()}"
+    try:
+        if os.path.lexists(tmp_file):
+            os.remove(tmp_file)
+        with _open_private_exclusive(tmp_file, binary=False) as f:
+            json.dump(payload_obj, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, target)
+    except Exception as e:
+        print(f"[youtube_live_api] youtube_api_client_secret.json の保存に失敗しました: {type(e).__name__}")
+        try:
+            if os.path.lexists(tmp_file):
+                os.remove(tmp_file)
+        except OSError:
+            pass
+        raise
+
+
+def save_client_secret(
+    *,
+    raw_json=None,
+    client_id=None,
+    client_secret=None,
+    client_type="web",
+    client_secret_file=None,
+    state_file=None,
+):
+    """Google Cloud OAuth クライアント設定 JSON または手入力 ID/Secret を検証し 0o600 で原子保存する。
+
+    - raw_json (JSON文字列またはdict): installed/web 構造・client_id/client_secret・redirect_uris を検証して保存する。
+    - 手入力 (client_id / client_secret): client_secret が空欄かつ既存ファイルが有効な場合は既存 Secret を保持する (T2)。
+    - 保存後はインメモリのアクセストークンキャッシュをクリアし、サーバー再起動なしで認可・疎通へ進める。
+    - 戻り値には client_secret を含めない。
+    """
+    target = _resolve_client_secret_path(client_secret_file)
+    with _CLIENT_SECRET_LOCK:
+        if raw_json is not None:
+            if isinstance(raw_json, str):
+                raw_bytes = raw_json.encode("utf-8", errors="replace")
+                if len(raw_bytes) > MAX_CLIENT_SECRET_JSON_BYTES:
+                    raise YouTubeLiveApiError(
+                        "JSON ファイルのサイズが大きすぎます（64KB 以内）。",
+                        category="invalid_input",
+                        status_code=400,
+                        reason="payload_too_large",
+                    )
+                try:
+                    parsed = json.loads(raw_json)
+                except Exception as exc:
+                    raise YouTubeLiveApiError(
+                        "JSON の形式が不正です。Google Cloud Console からダウンロードした JSON ファイルを選択してください。",
+                        category="invalid_input",
+                        status_code=400,
+                        reason="invalid_json",
+                    ) from exc
+            elif isinstance(raw_json, dict):
+                parsed = raw_json
+            else:
+                raise YouTubeLiveApiError(
+                    "JSON のルートはオブジェクトである必要があります。",
+                    category="invalid_input",
+                    status_code=400,
+                    reason="invalid_json",
+                )
+
+            if not isinstance(parsed, dict):
+                raise YouTubeLiveApiError(
+                    "JSON のルートはオブジェクトである必要があります。",
+                    category="invalid_input",
+                    status_code=400,
+                    reason="invalid_json",
+                )
+
+            found_type = ""
+            section = None
+            for key in ("web", "installed"):
+                if key in parsed:
+                    if not isinstance(parsed[key], dict):
+                        raise YouTubeLiveApiError(
+                            f"クライアント設定の '{key}' はオブジェクトである必要があります。",
+                            category="invalid_input",
+                            status_code=400,
+                            reason="invalid_structure",
+                        )
+                    found_type = key
+                    section = parsed[key]
+                    break
+            if section is None:
+                raise YouTubeLiveApiError(
+                    "JSON に 'web' または 'installed' セクションが見つかりません。",
+                    category="invalid_input",
+                    status_code=400,
+                    reason="invalid_structure",
+                )
+
+            cid = _validate_credential_string(section.get("client_id"), "client_id")
+            csec = _validate_credential_string(section.get("client_secret"), "client_secret")
+
+            normalized_section = {
+                "client_id": cid,
+                "client_secret": csec,
+                "auth_uri": str(section.get("auth_uri") or GOOGLE_AUTH_URL).strip() or GOOGLE_AUTH_URL,
+                "token_uri": str(section.get("token_uri") or GOOGLE_TOKEN_URL).strip() or GOOGLE_TOKEN_URL,
+            }
+            if "project_id" in section and isinstance(section["project_id"], str):
+                pid = section["project_id"].strip()
+                if pid and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pid):
+                    normalized_section["project_id"] = pid[:128]
+            if "redirect_uris" in section:
+                redirects = section.get("redirect_uris")
+                if not isinstance(redirects, list) or not all(
+                    isinstance(u, str) and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u)
+                    for u in redirects
+                ):
+                    raise YouTubeLiveApiError(
+                        "redirect_uris は文字列配列である必要があります。",
+                        category="invalid_input",
+                        status_code=400,
+                        reason="invalid_redirect_uris",
+                    )
+                normalized_section["redirect_uris"] = [u.strip() for u in redirects if u.strip()]
+
+            out_obj = {found_type: normalized_section}
+        else:
+            if client_type is None:
+                ctype = "web"
+            elif not isinstance(client_type, str):
+                raise YouTubeLiveApiError(
+                    "client_type は 'web' または 'installed' の文字列で指定してください。",
+                    category="invalid_input",
+                    status_code=400,
+                    reason="invalid_client_type",
+                )
+            else:
+                ctype = client_type.strip().lower()
+            if ctype not in ("web", "installed"):
+                raise YouTubeLiveApiError(
+                    "client_type は 'web' または 'installed' を指定してください。",
+                    category="invalid_input",
+                    status_code=400,
+                    reason="invalid_client_type",
+                )
+            cid = _validate_credential_string(client_id, "client_id")
+
+            # T2: 手入力で client_secret が空欄の場合は既存の有効な Secret を保持する
+            if client_secret is None or (isinstance(client_secret, str) and not client_secret.strip()):
+                existing = inspect_client_secret(target)
+                existing_creds = existing.get("credentials") if existing.get("configured") else None
+                if existing_creds and existing_creds.get("client_secret"):
+                    csec = existing_creds["client_secret"]
+                else:
+                    raise YouTubeLiveApiError(
+                        "client_secret を入力してください。",
+                        category="invalid_input",
+                        status_code=400,
+                        reason="missing_client_secret",
+                    )
+            else:
+                csec = _validate_credential_string(client_secret, "client_secret")
+
+            out_obj = {
+                ctype: {
+                    "client_id": cid,
+                    "client_secret": csec,
+                    "auth_uri": GOOGLE_AUTH_URL,
+                    "token_uri": GOOGLE_TOKEN_URL,
+                    "redirect_uris": [YOUTUBE_REDIRECT_URI],
+                }
+            }
+
+        _write_client_secret_atomic(out_obj, target)
+        _clear_token_cache()
+
+    return get_youtube_live_status(client_secret_file=target, state_file=state_file)
 
 
 def _open_private_exclusive(path, binary=False):
@@ -556,6 +803,8 @@ def get_youtube_live_status(client_secret_file=None, state_file=None):
         "state": status_state,
         "active": active,
         "client_secret_configured": bool(secret_info["configured"]),
+        "has_client_secret": bool(secret_info["configured"]),
+        "client_id": secret_info["credentials"]["client_id"] if secret_info.get("configured") and secret_info.get("credentials") else "",
         "client_type": secret_info["client_type"],
         "client_secret_error": secret_info["error"],
         "redirect_uri": YOUTUBE_REDIRECT_URI,
@@ -571,6 +820,209 @@ def get_youtube_live_status(client_secret_file=None, state_file=None):
         "selected_stream": stream_summary,
         "last_broadcast": last_broadcast,
         "categories": [dict(c) for c in YOUTUBE_VIDEO_CATEGORIES],
+    }
+
+
+def test_youtube_live_connection(
+    *,
+    client_secret_file=None,
+    state_file=None,
+    transport=None,
+    time_fn=None,
+    now_fn=None,
+):
+    """YouTube 枠作成 API 連携の段階状態と疎通結果を T6 分類付きで返す（秘密情報は含めない）。"""
+    secret_info = inspect_client_secret(client_secret_file)
+    state = load_youtube_api_state(state_file)
+    client_ok = bool(secret_info.get("configured"))
+    has_refresh = bool(state.get("refresh_token"))
+    reauth_required = bool(state.get("reauth_required"))
+    redirect_warning = bool(secret_info.get("redirect_uri_warning"))
+
+    stages = {
+        "credentials_configured": client_ok,
+        "has_client_secret": client_ok,
+        "oauth_authorized": bool(has_refresh and not reauth_required),
+        "api_ok": False,
+    }
+
+    if not client_ok:
+        return {
+            "status": "ok",
+            "platform": "youtube",
+            "ok": False,
+            "stages": stages,
+            "redirect_uri": YOUTUBE_REDIRECT_URI,
+            "redirect_uri_warning": False,
+            "error_category": "unconfigured",
+            "error_label": "未設定",
+            "transient": False,
+            "message": secret_info.get("error")
+            or "YouTube 枠作成用のクライアント認証情報が未設定です。JSON ファイルを選択するか Client ID / Secret を保存してください。",
+            "channel_title": "",
+        }
+
+    if redirect_warning and not has_refresh:
+        return {
+            "status": "ok",
+            "platform": "youtube",
+            "ok": False,
+            "stages": stages,
+            "redirect_uri": YOUTUBE_REDIRECT_URI,
+            "redirect_uri_warning": True,
+            "error_category": "redirect_uri_mismatch",
+            "error_label": "Redirect URI 不一致",
+            "transient": False,
+            "message": f"クライアント設定の redirect_uris に {YOUTUBE_REDIRECT_URI} が含まれていません。Google Cloud Console でリダイレクト URI を登録してください。",
+            "channel_title": "",
+        }
+
+    if reauth_required:
+        return {
+            "status": "ok",
+            "platform": "youtube",
+            "ok": False,
+            "stages": stages,
+            "redirect_uri": YOUTUBE_REDIRECT_URI,
+            "redirect_uri_warning": redirect_warning,
+            "error_category": "auth_error",
+            "error_label": "認可エラー",
+            "transient": False,
+            "message": "Google 認証が失効または無効化されています。「Google 認可を開始」から再認可してください。",
+            "channel_title": str(state.get("channel_title") or ""),
+        }
+
+    if not has_refresh:
+        return {
+            "status": "ok",
+            "platform": "youtube",
+            "ok": False,
+            "stages": stages,
+            "redirect_uri": YOUTUBE_REDIRECT_URI,
+            "redirect_uri_warning": redirect_warning,
+            "error_category": "unauthorized",
+            "error_label": "未認可",
+            "transient": False,
+            "message": "Google OAuth 認可が未完了です。「Google 認可を開始」ボタンから認可してください。",
+            "channel_title": "",
+        }
+
+    clock = time_fn or now_fn
+    try:
+        payload = _youtube_api_request(
+            "channels?part=snippet&mine=true",
+            method="GET",
+            client_secret_file=client_secret_file,
+            state_file=state_file,
+            transport=transport,
+            time_fn=clock,
+        )
+    except YouTubeLiveApiError as exc:
+        reason = str(exc.reason or "")
+        if reason == "insufficientPermissions":
+            return {
+                "status": "ok",
+                "platform": "youtube",
+                "ok": False,
+                "stages": stages,
+                "redirect_uri": YOUTUBE_REDIRECT_URI,
+                "redirect_uri_warning": redirect_warning,
+                "error_category": "insufficient_scope",
+                "error_label": "スコープ不足",
+                "transient": False,
+                "message": "YouTube Data API の必要スコープが不足しています。再認可してください。",
+                "channel_title": str(state.get("channel_title") or ""),
+            }
+        if "redirect_uri_mismatch" in reason:
+            return {
+                "status": "ok",
+                "platform": "youtube",
+                "ok": False,
+                "stages": stages,
+                "redirect_uri": YOUTUBE_REDIRECT_URI,
+                "redirect_uri_warning": True,
+                "error_category": "redirect_uri_mismatch",
+                "error_label": "Redirect URI 不一致",
+                "transient": False,
+                "message": f"Redirect URI が一致しません。Google Cloud Console に {YOUTUBE_REDIRECT_URI} が登録されているか確認してください。",
+                "channel_title": "",
+            }
+        if exc.category == "auth_expired":
+            stages["oauth_authorized"] = False
+            return {
+                "status": "ok",
+                "platform": "youtube",
+                "ok": False,
+                "stages": stages,
+                "redirect_uri": YOUTUBE_REDIRECT_URI,
+                "redirect_uri_warning": redirect_warning,
+                "error_category": "auth_error",
+                "error_label": "認可エラー",
+                "transient": False,
+                "message": exc.message,
+                "channel_title": str(state.get("channel_title") or ""),
+            }
+        if exc.category == "quota_exceeded":
+            return {
+                "status": "ok",
+                "platform": "youtube",
+                "ok": False,
+                "stages": stages,
+                "redirect_uri": YOUTUBE_REDIRECT_URI,
+                "redirect_uri_warning": redirect_warning,
+                "error_category": "quota_exceeded",
+                "error_label": "クォータ超過",
+                "transient": True,
+                "message": exc.message,
+                "channel_title": str(state.get("channel_title") or ""),
+            }
+        if exc.status_code == 502 or reason == "network_error":
+            return {
+                "status": "ok",
+                "platform": "youtube",
+                "ok": False,
+                "stages": stages,
+                "redirect_uri": YOUTUBE_REDIRECT_URI,
+                "redirect_uri_warning": redirect_warning,
+                "error_category": "network_error",
+                "error_label": "ネットワークエラー",
+                "transient": True,
+                "message": "YouTube API に接続できませんでした。ネットワーク接続を確認し、時間をおいて再試行してください（設定は保持されています）。",
+                "channel_title": str(state.get("channel_title") or ""),
+            }
+        return {
+            "status": "ok",
+            "platform": "youtube",
+            "ok": False,
+            "stages": stages,
+            "redirect_uri": YOUTUBE_REDIRECT_URI,
+            "redirect_uri_warning": redirect_warning,
+            "error_category": "api_error",
+            "error_label": "APIエラー",
+            "transient": exc.status_code >= 500,
+            "message": exc.message,
+            "channel_title": str(state.get("channel_title") or ""),
+        }
+
+    items = payload.get("items") if isinstance(payload, dict) else None
+    ch_title = str(state.get("channel_title") or "")
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        snippet = items[0].get("snippet") if isinstance(items[0].get("snippet"), dict) else {}
+        ch_title = str(snippet.get("title") or ch_title).strip()
+    stages["api_ok"] = True
+    who = f"（{ch_title}）" if ch_title else ""
+    return {
+        "status": "ok",
+        "platform": "youtube",
+        "ok": True,
+        "stages": stages,
+        "redirect_uri": YOUTUBE_REDIRECT_URI,
+        "redirect_uri_warning": redirect_warning,
+        "error_category": "",
+        "error_label": "",
+        "transient": False,
+        "message": f"API 疎通 OK{who}",
+        "channel_title": ch_title,
     }
 
 
@@ -952,7 +1404,14 @@ def exchange_authorization_code(
         return state
 
     _update_state(_apply_auth, state_file=target_state_file)
-    _set_token_cache(access_token, expires_in, target_state_file, channel_id, now_ts)
+    _set_token_cache(
+        access_token,
+        expires_in,
+        target_state_file,
+        channel_id,
+        now_ts,
+        bump_generation=True,
+    )
     log_event("youtube-live.authorized", {
         "channel_id": channel_id,
         "channel_title": channel_title,
@@ -975,6 +1434,7 @@ def refresh_access_token(
     clock = time_fn or time.time
 
     with _REFRESH_LOCK:
+        cache_gen = _get_token_cache_generation()
         secret_info = inspect_client_secret(client_secret_file)
         state = load_youtube_api_state(target_state_file)
         active, status_state = _compute_activation(secret_info, state)
@@ -1020,13 +1480,21 @@ def refresh_access_token(
         new_access = str(payload["access_token"]).strip()
         expires_in = payload.get("expires_in", 3600)
         rotated_refresh = str(payload.get("refresh_token") or "").strip()
-        if rotated_refresh and rotated_refresh != state["refresh_token"]:
+        if rotated_refresh and rotated_refresh != state["refresh_token"] and _get_token_cache_generation() == cache_gen:
             def _save_rotated(cur):
-                cur["refresh_token"] = rotated_refresh
+                if cur.get("refresh_token") == state["refresh_token"]:
+                    cur["refresh_token"] = rotated_refresh
                 return cur
             _update_state(_save_rotated, state_file=target_state_file)
 
-        _set_token_cache(new_access, expires_in, target_state_file, state.get("channel_id", ""), now_ts)
+        _set_token_cache(
+            new_access,
+            expires_in,
+            target_state_file,
+            state.get("channel_id", ""),
+            now_ts,
+            expected_generation=cache_gen,
+        )
         return new_access
 
 

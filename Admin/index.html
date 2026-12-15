@@ -154,6 +154,7 @@
     <!-- メインナビゲーション -->
     <nav class="tab-bar" role="tablist" aria-label="管理画面セクション">
       <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="dashboard">ダッシュボード</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="integrations">外部連携</button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="styles">見た目設定</button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="ticker">お知らせバー</button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="common">共通設定</button>
@@ -176,6 +177,232 @@
 
       <section id="widget-cards-grid" class="widget-grid" aria-label="機能一覧"></section>
     </main>
+
+    <!-- タブ 1.5: 外部連携ガイド＆認証設定 (Issue #155) -->
+    <section id="tab-integrations" class="tab-pane" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>外部連携セットアップガイド</h2>
+            <p class="hint">各プラットフォームの開発者コンソール登録は利用者ご自身のアカウントで行い、認証情報はこの画面から安全に <code>data/</code> 配下へ保存できます（設定ファイルの手編集は不要です）。</p>
+          </div>
+          <button id="btn-ext-refresh-all" type="button" class="btn btn-secondary">状態を更新</button>
+        </div>
+
+        <div class="ext-scope-grid">
+          <div class="ext-scope-box ext-scope-free">
+            <div class="group-heading">
+              <span class="badge badge-free">登録不要</span>
+              <span>開発者登録なしですぐ使える機能</span>
+            </div>
+            <ul class="ext-scope-list">
+              <li>時計 / お知らせバー / PNGアバター / 音声コマンド / 安心画面共有＋注記 / MIDI鍵盤表示</li>
+              <li><strong>YouTube コメント読み取り</strong>（共通設定でハンドルを入力するのみ）</li>
+            </ul>
+          </div>
+          <div class="ext-scope-box ext-scope-req">
+            <div class="group-heading">
+              <span class="badge badge-ext">開発者登録が必要</span>
+              <span>下の手順で連携する機能</span>
+            </div>
+            <ul class="ext-scope-list">
+              <li><strong>Twitch 連携</strong>：コメント・アラート・配信タイトル/カテゴリ変更・スタンプ演出</li>
+              <li><strong>ツイキャス連携</strong>：ツイキャスのライブコメント取得</li>
+              <li><strong>YouTube 枠作成 API</strong>：配信枠の作成・自動開始紐づけ（任意）</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- Twitch 連携 -->
+      <article class="card ext-card" id="ext-card-twitch">
+        <div class="card-head">
+          <div>
+            <h3>🟣 Twitch 連携</h3>
+            <p class="hint">コメント・EventSub アラート・タイトル/カテゴリ変更・スタンプ演出に必要です。</p>
+          </div>
+          <a class="btn btn-secondary" href="https://dev.twitch.tv/console/apps" target="_blank" rel="noopener noreferrer">Twitch 開発者コンソールを開く ↗</a>
+        </div>
+
+        <div class="stage-row" aria-label="Twitch 連携段階">
+          <span id="stage-twitch-creds" class="stage-pill">1. 認証情報: 未確認</span>
+          <span id="stage-twitch-oauth" class="stage-pill">2. OAuth 認可: 未確認</span>
+          <span id="stage-twitch-api" class="stage-pill">3. API 疎通: 未実行</span>
+        </div>
+
+        <ol class="ext-steps">
+          <li>Twitch 開発者コンソールで「アプリケーションを登録」を開きます。</li>
+          <li>下の <strong>Redirect URI</strong> をコピーし、「OAuth リダイレクト URL」へ貼り付けて登録します。</li>
+          <li>発行された <strong>Client ID</strong> と <strong>Client Secret</strong> を下に入力して保存します。</li>
+          <li>「Twitch 認可を開始」でログイン許可後、「接続テスト」で疎通を確認します。</li>
+        </ol>
+
+        <div class="redirect-copy-box">
+          <div class="redirect-meta">
+            <span class="redirect-label">Redirect URI（現在のサーバーポート反映）</span>
+            <code id="ext-twitch-redirect-uri" class="redirect-code">http://localhost:8080/api/twitch/callback</code>
+          </div>
+          <button id="btn-copy-twitch-redirect" type="button" class="btn btn-sm btn-secondary">URI をコピー</button>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="ext-twitch-channel">Twitch チャンネル名（任意）</label>
+            <input id="ext-twitch-channel" type="text" maxlength="100" placeholder="例: your_channel">
+          </div>
+          <div class="field">
+            <label for="ext-twitch-client-id">Client ID</label>
+            <input id="ext-twitch-client-id" type="text" maxlength="512" autocomplete="off" placeholder="Twitch アプリの Client ID">
+          </div>
+          <div class="field">
+            <label for="ext-twitch-client-secret">Client Secret（パスワードマスク）</label>
+            <input id="ext-twitch-client-secret" type="password" maxlength="512" autocomplete="off" placeholder="Client Secret を入力">
+            <span id="ext-twitch-secret-status" class="hint">未設定</span>
+          </div>
+        </div>
+
+        <div class="inline-controls">
+          <button id="btn-ext-twitch-save" type="button" class="btn btn-primary">認証情報を保存</button>
+          <button id="btn-ext-twitch-auth" type="button" class="btn btn-secondary">Twitch 認可を開始</button>
+          <button id="btn-ext-twitch-test" type="button" class="btn btn-ghost">接続テスト</button>
+        </div>
+        <div id="ext-twitch-result" class="obs-result" hidden></div>
+      </article>
+
+      <!-- ツイキャス連携 -->
+      <article class="card ext-card" id="ext-card-twitcasting">
+        <div class="card-head">
+          <div>
+            <h3>🔵 ツイキャス（TwitCasting）連携</h3>
+            <p class="hint">ツイキャスのライブコメントをコメント＆リスナー管理へ取り込むために必要です。</p>
+          </div>
+          <a class="btn btn-secondary" href="https://twitcasting.tv/developer.php" target="_blank" rel="noopener noreferrer">ツイキャス開発者ページを開く ↗</a>
+        </div>
+
+        <div class="stage-row" aria-label="ツイキャス連携段階">
+          <span id="stage-tc-creds" class="stage-pill">1. 認証情報: 未確認</span>
+          <span id="stage-tc-oauth" class="stage-pill">2. OAuth 認可: 未確認</span>
+          <span id="stage-tc-api" class="stage-pill">3. API 疎通: 未実行</span>
+        </div>
+
+        <ol class="ext-steps">
+          <li>ツイキャス開発者ページで「新しいアプリケーションを作成」を開きます。</li>
+          <li>下の <strong>Redirect URI</strong> をコピーし、「Callback URL」へ貼り付けて登録します。</li>
+          <li>発行された <strong>Client ID</strong> と <strong>Client Secret</strong> を下に入力して保存します（<strong>サーバー再起動不要</strong>）。</li>
+          <li>「ツイキャス認可を開始」で許可後、「接続テスト」で疎通を確認します。</li>
+        </ol>
+
+        <div class="redirect-copy-box">
+          <div class="redirect-meta">
+            <span class="redirect-label">Redirect URI（現在のサーバーポート反映）</span>
+            <code id="ext-tc-redirect-uri" class="redirect-code">http://localhost:8080/api/twitcasting/callback</code>
+          </div>
+          <button id="btn-copy-tc-redirect" type="button" class="btn btn-sm btn-secondary">URI をコピー</button>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="ext-tc-client-id">Client ID</label>
+            <input id="ext-tc-client-id" type="text" maxlength="512" autocomplete="off" placeholder="ツイキャスの Client ID">
+          </div>
+          <div class="field">
+            <label for="ext-tc-client-secret">Client Secret（パスワードマスク）</label>
+            <input id="ext-tc-client-secret" type="password" maxlength="512" autocomplete="off" placeholder="Client Secret を入力">
+            <span id="ext-tc-secret-status" class="hint">未設定</span>
+          </div>
+          <div class="field">
+            <label for="ext-tc-user-id">ツイキャス ユーザー ID（認可時に自動補完）</label>
+            <input id="ext-tc-user-id" type="text" maxlength="128" placeholder="例: your_screen_id">
+          </div>
+        </div>
+
+        <div class="inline-controls">
+          <button id="btn-ext-tc-save" type="button" class="btn btn-primary">認証情報を保存</button>
+          <button id="btn-ext-tc-auth" type="button" class="btn btn-secondary">ツイキャス認可を開始</button>
+          <button id="btn-ext-tc-test" type="button" class="btn btn-ghost">接続テスト</button>
+        </div>
+        <div id="ext-tc-result" class="obs-result" hidden></div>
+      </article>
+
+      <!-- YouTube 枠作成 API 連携 -->
+      <article class="card ext-card" id="ext-card-youtube">
+        <div class="card-head">
+          <div>
+            <h3>🔴 YouTube 枠作成 API 連携（任意）</h3>
+            <p class="hint">配信枠の作成・ストリーム紐づけを行う場合のみ必要です（YouTube コメント読み取りには不要です）。</p>
+          </div>
+          <a class="btn btn-secondary" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Google Cloud Console を開く ↗</a>
+        </div>
+
+        <div class="stage-row" aria-label="YouTube 枠作成 API 連携段階">
+          <span id="stage-yt-creds" class="stage-pill">1. 認証情報: 未確認</span>
+          <span id="stage-yt-oauth" class="stage-pill">2. OAuth 認可: 未確認</span>
+          <span id="stage-yt-api" class="stage-pill">3. API 疎通: 未実行</span>
+        </div>
+
+        <ol class="ext-steps">
+          <li>Google Cloud Console で「YouTube Data API v3」を有効にし、OAuth クライアント ID を作成します。</li>
+          <li>「ウェブ アプリケーション」の場合は、下の Redirect URI（<strong>ポート 8080 固定</strong>）を「承認済みのリダイレクト URI」へ登録します。</li>
+          <li>ダウンロードした JSON ファイルを下のエリアへ選択またはドラッグ＆ドロップして保存します（<code>data/youtube_api_client_secret.json</code> へ自動保存・<strong>サーバー再起動不要</strong>）。</li>
+          <li>「Google 認可を開始」で許可後、「接続テスト」で疎通を確認します。</li>
+        </ol>
+
+        <div class="redirect-copy-box">
+          <div class="redirect-meta">
+            <span class="redirect-label">Redirect URI <span class="badge badge-warn">ポート 8080 固定</span></span>
+            <code id="ext-yt-redirect-uri" class="redirect-code">http://localhost:8080/api/youtube/callback</code>
+            <span id="ext-yt-port-note" class="hint">Google OAuth 仕様によりポート 8080 固定です。</span>
+          </div>
+          <button id="btn-copy-yt-redirect" type="button" class="btn btn-sm btn-secondary">URI をコピー</button>
+        </div>
+
+        <div id="ext-yt-redirect-warning" class="alert alert-warn" hidden>
+          <strong>Redirect URI 不一致の警告</strong>
+          <p>登録済みのクライアント JSON の <code>redirect_uris</code> に <code>http://localhost:8080/api/youtube/callback</code> が含まれていません。Google Cloud Console で登録を確認してください。</p>
+        </div>
+
+        <div id="ext-yt-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Google Cloud クライアント JSON ドロップエリア">
+          <p class="dropzone-title">Google Cloud からダウンロードした JSON ファイルを選択またはドロップ（推奨）</p>
+          <p id="ext-yt-file-name" class="hint">未選択（<code>installed</code> または <code>web</code> 形式の JSON に対応）</p>
+          <div class="inline-controls">
+            <label class="btn btn-secondary" for="ext-yt-json-file">JSON ファイルを選択</label>
+            <input id="ext-yt-json-file" type="file" accept=".json,application/json" hidden>
+            <button id="btn-ext-yt-save-json" type="button" class="btn btn-primary" disabled>JSON を検証して保存</button>
+          </div>
+        </div>
+
+        <details id="ext-yt-manual-details" class="ext-manual-details">
+          <summary>Client ID / Client Secret を手入力する（補助）</summary>
+          <div class="form-grid-2 ext-manual-grid">
+            <div class="field">
+              <label for="ext-yt-client-id">Client ID</label>
+              <input id="ext-yt-client-id" type="text" maxlength="512" autocomplete="off" placeholder="xxxx.apps.googleusercontent.com">
+            </div>
+            <div class="field">
+              <label for="ext-yt-client-secret">Client Secret（パスワードマスク）</label>
+              <input id="ext-yt-client-secret" type="password" maxlength="512" autocomplete="off" placeholder="Client Secret を入力">
+              <span id="ext-yt-secret-status" class="hint">未設定</span>
+            </div>
+            <div class="field">
+              <label for="ext-yt-client-type">クライアント種別</label>
+              <select id="ext-yt-client-type">
+                <option value="web" selected>ウェブ アプリケーション (web)</option>
+                <option value="installed">デスクトップ アプリ (installed)</option>
+              </select>
+            </div>
+            <div class="field align-end">
+              <button id="btn-ext-yt-save-manual" type="button" class="btn btn-primary">手入力を保存</button>
+            </div>
+          </div>
+        </details>
+
+        <div class="inline-controls">
+          <button id="btn-ext-yt-auth" type="button" class="btn btn-secondary">Google 認可を開始</button>
+          <button id="btn-ext-yt-test" type="button" class="btn btn-ghost">接続テスト</button>
+        </div>
+        <div id="ext-yt-result" class="obs-result" hidden></div>
+      </article>
+    </section>
 
     <!-- タブ 2: 見た目設定（フェーズ1: 時計・お知らせバー・スタンプ演出・コメント＆リスナー管理） -->
     <section id="tab-styles" class="tab-pane" hidden>

@@ -175,6 +175,134 @@ def verify_twitcasting_credentials(access_token):
         raise TwitCastingApiError(f"ユーザー検証の通信に失敗しました: {exc}", status_code=502) from exc
 
 
+def test_twitcasting_connection(config=None, verify_fn=None):
+    """ツイキャス連携の段階状態と API 疎通結果を T6 分類付きで返す（秘密情報は含めない）。"""
+    cfg = load_twitch_config() if config is None else config
+    client_id = str(cfg.get("twitcasting_client_id") or "").strip()
+    client_secret = str(cfg.get("twitcasting_client_secret") or "").strip()
+    access_token = str(cfg.get("twitcasting_access_token") or "").strip()
+    user_id = str(cfg.get("twitcasting_user_id") or "").strip()
+
+    stages = {
+        "credentials_configured": bool(client_id and client_secret),
+        "has_client_secret": bool(client_secret),
+        "oauth_authorized": bool(access_token),
+        "api_ok": False,
+    }
+
+    if not client_id or not client_secret:
+        return {
+            "status": "ok",
+            "platform": "twitcasting",
+            "ok": False,
+            "stages": stages,
+            "error_category": "unconfigured",
+            "error_label": "未設定",
+            "transient": False,
+            "message": "ツイキャスの Client ID / Client Secret が未設定です。手順に沿って入力・保存してください。",
+            "user": None,
+        }
+
+    if not access_token:
+        return {
+            "status": "ok",
+            "platform": "twitcasting",
+            "ok": False,
+            "stages": stages,
+            "error_category": "unauthorized",
+            "error_label": "未認可",
+            "transient": False,
+            "message": "ツイキャスの OAuth 認可が未完了です。「ツイキャス認可を開始」ボタンから認可してください。",
+            "user": None,
+        }
+
+    verifier = verify_twitcasting_credentials if verify_fn is None else verify_fn
+    try:
+        verify_data = verifier(access_token)
+    except TwitCastingApiError as exc:
+        code = int(exc.status_code)
+        if code == 401:
+            stages["oauth_authorized"] = False
+            return {
+                "status": "ok",
+                "platform": "twitcasting",
+                "ok": False,
+                "stages": stages,
+                "error_category": "auth_error",
+                "error_label": "認可エラー",
+                "transient": False,
+                "message": "ツイキャスのアクセストークンが無効または期限切れです。「ツイキャス認可を開始」から再認可してください。",
+                "user": None,
+            }
+        if code == 403:
+            return {
+                "status": "ok",
+                "platform": "twitcasting",
+                "ok": False,
+                "stages": stages,
+                "error_category": "insufficient_scope",
+                "error_label": "権限不足",
+                "transient": False,
+                "message": "ツイキャス API の権限が不足しています。アプリ設定を確認して再認可してください。",
+                "user": None,
+            }
+        if code == 429 or code >= 500:
+            return {
+                "status": "ok",
+                "platform": "twitcasting",
+                "ok": False,
+                "stages": stages,
+                "error_category": "network_error",
+                "error_label": "ネットワーク・一時障害",
+                "transient": True,
+                "message": f"ツイキャス API への接続で一時的な障害が発生しました (HTTP {code})。時間をおいて再試行してください（設定は保持されています）。",
+                "user": None,
+            }
+        return {
+            "status": "ok",
+            "platform": "twitcasting",
+            "ok": False,
+            "stages": stages,
+            "error_category": "api_error",
+            "error_label": "APIエラー",
+            "transient": False,
+            "message": f"ツイキャス API の応答エラーです (HTTP {code})。",
+            "user": None,
+        }
+    except Exception:
+        return {
+            "status": "ok",
+            "platform": "twitcasting",
+            "ok": False,
+            "stages": stages,
+            "error_category": "network_error",
+            "error_label": "ネットワークエラー",
+            "transient": True,
+            "message": "ツイキャス API に接続できませんでした。ネットワーク接続を確認し、時間をおいて再試行してください。",
+            "user": None,
+        }
+
+    user_obj = verify_data.get("user") if isinstance(verify_data, dict) and isinstance(verify_data.get("user"), dict) else {}
+    screen_id = str(user_obj.get("screen_id") or user_id or "").strip()
+    name = str(user_obj.get("name") or "").strip()
+    stages["api_ok"] = True
+    who = f"（{name} / {screen_id}）" if (name and screen_id) else (f"（{name or screen_id}）" if (name or screen_id) else "")
+    return {
+        "status": "ok",
+        "platform": "twitcasting",
+        "ok": True,
+        "stages": stages,
+        "error_category": "",
+        "error_label": "",
+        "transient": False,
+        "message": f"API 疎通 OK{who}",
+        "user": {
+            "screen_id": screen_id,
+            "name": name,
+        },
+    }
+
+
 def _sanitize_image_url(url):
     if not isinstance(url, str):
         return ""
