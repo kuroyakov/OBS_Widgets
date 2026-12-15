@@ -18,6 +18,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   padding: 16px;
@@ -120,7 +124,7 @@ code {
 
 .btn:hover { background: #334155; }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-sm { min-height: 32px; padding: 4px 10px; font-size: 12px; }
+.btn-sm { min-height: 44px; min-width: 44px; padding: 6px 12px; font-size: 12px; }
 
 .btn-primary {
   background: var(--accent-strong);
@@ -611,8 +615,9 @@ textarea {
 }
 
 .chip-btn {
-  min-height: 36px;
-  padding: 6px 12px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 14px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: #0f172a;

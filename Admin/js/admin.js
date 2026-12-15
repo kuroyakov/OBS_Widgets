@@ -213,6 +213,8 @@
   const state = {
     config: null,
     enabledWidgets: {},
+    savingWidgets: {},
+    widgetToggleEpoch: {},
     widgetStyles: {},
     tickerPresets: DEFAULT_TICKER_PRESETS.map((p) => ({ ...p })),
     activeTab: 'dashboard',
@@ -220,6 +222,13 @@
     wizardStep: 1,
     wizardDraftEnabled: {},
   };
+
+  function parseObsPortInput(rawValue) {
+    const trimmed = String(rawValue ?? '').trim();
+    if (trimmed === '') return 4455;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : trimmed;
+  }
 
   let toastTimer = null;
 
@@ -388,25 +397,41 @@
       badge.textContent = w.requiresExternal ? '外部連携が必要' : '登録不要';
       titleWrap.appendChild(badge);
 
+      const isSaving = Boolean(state.savingWidgets[w.id]);
       const toggleLabel = document.createElement('label');
       toggleLabel.className = 'toggle-switch';
       const chk = document.createElement('input');
       chk.type = 'checkbox';
       chk.checked = isEnabled;
+      chk.disabled = isSaving;
       chk.setAttribute('aria-label', `${w.name}を有効化`);
       const chkSpan = document.createElement('span');
-      chkSpan.textContent = isEnabled ? '有効' : '無効';
+      chkSpan.textContent = isSaving ? '保存中...' : (isEnabled ? '有効' : '無効');
       chk.addEventListener('change', async () => {
+        if (state.savingWidgets[w.id]) {
+          chk.checked = Boolean(state.enabledWidgets[w.id]);
+          return;
+        }
+        const prevVal = Boolean(state.enabledWidgets[w.id]);
         const nextVal = chk.checked;
+        const myEpoch = (state.widgetToggleEpoch[w.id] || 0) + 1;
+        state.widgetToggleEpoch[w.id] = myEpoch;
+        state.savingWidgets[w.id] = true;
         state.enabledWidgets[w.id] = nextVal;
+        renderDashboard();
         try {
           await apiSaveConfig({ enabled_widgets: { [w.id]: nextVal } });
+          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
           showToast(`${w.name}を${nextVal ? '有効' : '無効'}にしました`);
-          renderDashboard();
         } catch (err) {
-          state.enabledWidgets[w.id] = !nextVal;
-          chk.checked = !nextVal;
+          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
+          state.enabledWidgets[w.id] = prevVal;
           showToast(err.message, true);
+        } finally {
+          if (state.widgetToggleEpoch[w.id] === myEpoch) {
+            state.savingWidgets[w.id] = false;
+            renderDashboard();
+          }
         }
       });
       toggleLabel.appendChild(chk);
@@ -427,7 +452,12 @@
 
         const meta = document.createElement('div');
         meta.className = 'obs-url-meta';
-        meta.innerHTML = `<span>OBS ブラウザソース</span><span>推奨: ${w.obsSize}</span>`;
+        const metaLabel = document.createElement('span');
+        metaLabel.textContent = 'OBS ブラウザソース';
+        const metaSize = document.createElement('span');
+        metaSize.textContent = `推奨: ${w.obsSize}`;
+        meta.appendChild(metaLabel);
+        meta.appendChild(metaSize);
         urlBox.appendChild(meta);
 
         const row = document.createElement('div');
@@ -495,13 +525,16 @@
 
   // --- First-Run Setup Wizard ---
   function openWizard() {
+    const sec = document.getElementById('wizard-section');
+    if (!sec) return;
     state.wizardDraftEnabled = { ...state.enabledWidgets };
     state.wizardStep = 1;
-    const sec = document.getElementById('wizard-section');
-    if (sec) sec.hidden = false;
+    sec.hidden = false;
     renderWizardWidgets();
     setWizardStep(1);
-    sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (typeof sec.scrollIntoView === 'function') {
+      sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }
 
   function closeWizard() {
@@ -777,15 +810,25 @@
       card.style.border = '2px solid rgba(255,255,255,0.22)';
       card.style.textAlign = 'center';
       card.style.color = s.text_color || '#ffffff';
+      const accentColor = s.accent_color || '#ffffff';
       const d = document.createElement('div');
       d.style.fontSize = `${Math.min(28, Math.max(12, Math.round((s.date_font_size || 28) * 0.7)))}px`;
       d.style.fontWeight = '700';
-      d.innerHTML = `12/15 <span style="color:${s.accent_color || '#fff'}">(火)</span>`;
+      d.appendChild(document.createTextNode('12/15 '));
+      const dDay = document.createElement('span');
+      dDay.style.color = accentColor;
+      dDay.textContent = '(火)';
+      d.appendChild(dDay);
       const t = document.createElement('div');
       t.style.fontSize = `${Math.min(44, Math.max(18, Math.round((s.time_font_size || 46) * 0.75)))}px`;
       t.style.fontWeight = '700';
       t.style.fontFamily = 'ui-monospace, monospace';
-      t.innerHTML = `21<span style="color:${s.accent_color || '#fff'}">:</span>30`;
+      t.appendChild(document.createTextNode('21'));
+      const tColon = document.createElement('span');
+      tColon.style.color = accentColor;
+      tColon.textContent = ':';
+      t.appendChild(tColon);
+      t.appendChild(document.createTextNode('30'));
       card.appendChild(d);
       card.appendChild(t);
       stage.appendChild(card);
@@ -1097,7 +1140,7 @@
     document.getElementById('btn-wiz-prev-4').addEventListener('click', () => setWizardStep(3));
 
     document.getElementById('btn-wiz-obs-test').addEventListener('click', async () => {
-      const port = Number(document.getElementById('wiz-obs-port').value) || 4455;
+      const port = parseObsPortInput(document.getElementById('wiz-obs-port').value);
       const pw = document.getElementById('wiz-obs-password').value;
       const resEl = document.getElementById('wiz-obs-result');
       try {
@@ -1109,7 +1152,7 @@
     });
 
     document.getElementById('btn-wiz-obs-save').addEventListener('click', async () => {
-      const port = Number(document.getElementById('wiz-obs-port').value) || 4455;
+      const port = parseObsPortInput(document.getElementById('wiz-obs-port').value);
       const pw = document.getElementById('wiz-obs-password').value;
       const payload = { obs_ws_port: port };
       if (pw !== '') payload.obs_password = pw;
@@ -1151,6 +1194,10 @@
           enabled_widgets: { ...state.wizardDraftEnabled },
           wizard_completed: true,
         });
+        for (const w of WIDGET_CATALOG) {
+          state.widgetToggleEpoch[w.id] = (state.widgetToggleEpoch[w.id] || 0) + 1;
+          state.savingWidgets[w.id] = false;
+        }
         state.enabledWidgets = { ...state.wizardDraftEnabled };
         closeWizard();
         renderDashboard();
@@ -1216,7 +1263,7 @@
 
     // Common Settings events
     document.getElementById('btn-common-obs-test').addEventListener('click', async () => {
-      const port = Number(document.getElementById('common-obs-port').value) || 4455;
+      const port = parseObsPortInput(document.getElementById('common-obs-port').value);
       const pw = document.getElementById('common-obs-password').value;
       const resEl = document.getElementById('common-obs-result');
       try {
@@ -1228,7 +1275,7 @@
     });
 
     document.getElementById('btn-common-save').addEventListener('click', async () => {
-      const port = Number(document.getElementById('common-obs-port').value) || 4455;
+      const port = parseObsPortInput(document.getElementById('common-obs-port').value);
       const pw = document.getElementById('common-obs-password').value;
       const payload = {
         obs_ws_port: port,

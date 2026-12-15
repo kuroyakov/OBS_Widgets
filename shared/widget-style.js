@@ -13,15 +13,15 @@
   const MAX_CUSTOM_CSS_LEN = 4000;
   const HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
   const DANGEROUS_CSS_RES = [
-    /@\s*import\b/gi,
-    /\burl\s*\(/gi,
-    /\bexpression\s*\(/gi,
-    /\bjavascript\s*:/gi,
-    /\bvbscript\s*:/gi,
-    /\bbehavior\s*:/gi,
-    /-moz-binding\s*:/gi,
-    /<\s*\/\s*style/gi,
-    /<\s*script/gi,
+    /@\s*import\b/i,
+    /\burl\s*\(/i,
+    /\bexpression\s*\(/i,
+    /\bjavascript\s*:/i,
+    /\bvbscript\s*:/i,
+    /\bbehavior\s*:/i,
+    /-moz-binding\s*:/i,
+    /<\s*\/\s*style/i,
+    /<\s*script/i,
   ];
 
   function resolveApiBase() {

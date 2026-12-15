@@ -104,6 +104,10 @@ class TestAdminRouting(_AdminServerTestBase):
             st_css, _, _ = _http_request(self.port, "GET", "/admin/css/admin.css")
             self.assertEqual(st_css, 200)
 
+            st_head_redir, hdr_head_redir, _ = _http_request(self.port, "HEAD", "/admin")
+            self.assertEqual(st_head_redir, 302)
+            self.assertEqual(hdr_head_redir.get("Location"), "/admin/")
+
             st_head, _, _ = _http_request(self.port, "HEAD", "/admin/")
             self.assertEqual(st_head, 200)
 
@@ -346,6 +350,43 @@ class TestObsConnectionTestApi(_AdminServerTestBase):
                 self.assertEqual(st, 400)
             mock_cls.assert_not_called()
 
+    def test_obs_test_use_empty_password_overrides_saved_password(self):
+        server_config.save_twitch_config({"obs_password": "saved-secret-password", "obs_ws_port": 4455})
+
+        fake_client = mock.create_autospec(ObsWebSocketClient, instance=True)
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = False
+        fake_client.get_scene_list.return_value = [{"sceneName": "Live Main"}]
+        fake_client.get_input_list.return_value = []
+
+        # 1. use_empty_password=True (obs_password 未指定) -> 空パスワードで接続
+        with mock.patch.object(server_handler, "_ObsWebSocketClient", return_value=fake_client) as mock_cls:
+            st, _, raw = _http_request(
+                self.port, "POST", "/api/obs/test", body={"use_empty_password": True}
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+            self.assertEqual(mock_cls.call_args.kwargs["password"], "")
+
+        # 2. use_empty_password=True + obs_password="" -> 空パスワードで接続
+        with mock.patch.object(server_handler, "_ObsWebSocketClient", return_value=fake_client) as mock_cls:
+            st, _, raw = _http_request(
+                self.port, "POST", "/api/obs/test", body={"obs_password": "", "use_empty_password": True}
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+            self.assertEqual(mock_cls.call_args.kwargs["password"], "")
+
+        # 3. use_empty_password なし + obs_password="" -> 保存済みパスワードへフォールバック
+        with mock.patch.object(server_handler, "_ObsWebSocketClient", return_value=fake_client) as mock_cls:
+            st, _, raw = _http_request(
+                self.port, "POST", "/api/obs/test", body={"obs_password": ""}
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+            self.assertEqual(mock_cls.call_args.kwargs["password"], "saved-secret-password")
+            self.assertNotIn("saved-secret-password", raw.decode("utf-8"))
+
 
 class TestAdminUiAndJsSyntax(unittest.TestCase):
     def test_admin_ui_uses_confirmed_feature_names_and_password_inputs(self):
@@ -392,6 +433,330 @@ class TestAdminUiAndJsSyntax(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(proc.returncode, 0, f"node --check failed for {path}: {proc.stderr}")
+
+
+class TestWidgetStyleJsBehavior(unittest.TestCase):
+    """shared/widget-style.js の Node ユニットテスト (T1/T3/T7)。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.node_bin = shutil.which("node")
+        if not cls.node_bin:
+            raise unittest.SkipTest("node binary is not available in PATH")
+        cls.widget_style_path = os.path.join(REPO_ROOT, "shared", "widget-style.js")
+
+    def _run_node_script(self, test_body):
+        harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const jsPath = process.argv[1];
+const code = fs.readFileSync(jsPath, 'utf8');
+
+function createHarness(opts = {}) {
+  const rootProps = {};
+  const bodyClasses = new Set();
+  const elementsById = {};
+  const queryMap = opts.queryMap || {};
+  const headChildren = [];
+  const channels = [];
+
+  const document = {
+    documentElement: {
+      style: {
+        setProperty(k, v) { rootProps[k] = v; },
+        getPropertyValue(k) { return rootProps[k] || ''; },
+      },
+    },
+    body: {
+      style: {},
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) {
+            if (bodyClasses.has(cls)) { bodyClasses.delete(cls); return false; }
+            bodyClasses.add(cls); return true;
+          }
+          if (force) { bodyClasses.add(cls); return true; }
+          bodyClasses.delete(cls); return false;
+        },
+        contains(cls) { return bodyClasses.has(cls); },
+      },
+    },
+    head: {
+      appendChild(el) {
+        el.parentNode = this;
+        headChildren.push(el);
+        if (el.id) elementsById[el.id] = el;
+      },
+      removeChild(el) {
+        const idx = headChildren.indexOf(el);
+        if (idx >= 0) headChildren.splice(idx, 1);
+        if (el.id && elementsById[el.id] === el) delete elementsById[el.id];
+        el.parentNode = null;
+      },
+    },
+    getElementById(id) {
+      return elementsById[id] || (opts.elementsById && opts.elementsById[id]) || null;
+    },
+    querySelector(sel) {
+      return queryMap[sel] || null;
+    },
+    createElement(tag) {
+      return { tagName: tag.toUpperCase(), id: '', textContent: '', style: {}, parentNode: null };
+    },
+  };
+
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      this.closed = false;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const ch of channels) {
+        if (ch !== this && !ch.closed && ch.name === this.name && typeof ch.onmessage === 'function') {
+          ch.onmessage({ data });
+        }
+      }
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const sandbox = {
+    window: {
+      location: { protocol: opts.protocol || 'http:' },
+      OBSWidgetsEnv: opts.env || undefined,
+    },
+    document,
+    BroadcastChannel: FakeBroadcastChannel,
+    fetch: opts.fetch || (() => Promise.reject(new Error('network down'))),
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(code, sandbox, { filename: jsPath });
+  return {
+    api: sandbox.window.OBSWidgetStyle,
+    rootProps,
+    bodyStyle: document.body.style,
+    bodyClasses,
+    elementsById,
+    headChildren,
+    channels,
+  };
+}
+
+(async () => {
+  __TEST_BODY__
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""".replace("__TEST_BODY__", test_body)
+        proc = subprocess.run(
+            [self.node_bin, "-e", harness, self.widget_style_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node test failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+
+    def test_apply_widget_style_for_all_four_widgets(self):
+        self._run_node_script(r"""
+  // 1. clock
+  {
+    const h = createHarness();
+    h.api.applyWidgetStyle('clock', {
+      text_color: '#112233',
+      accent_color: '#ABC',
+      bg_color: '#000000',
+      bg_opacity: 0.5,
+      date_font_size: 24,
+      time_font_size: 50,
+      border_radius: 16,
+      position: 'top-right',
+      custom_css: '.clock-card { opacity: 0.9; }',
+    });
+    assert.strictEqual(h.rootProps['--text-color'], '#112233');
+    assert.strictEqual(h.rootProps['--accent-color'], '#abc');
+    assert.strictEqual(h.rootProps['--bg-color'], 'rgba(0, 0, 0, 0.5)');
+    assert.strictEqual(h.rootProps['--date-font-size'], '24px');
+    assert.strictEqual(h.rootProps['--time-font-size'], '50px');
+    assert.strictEqual(h.rootProps['--border-radius'], '16px');
+    assert.strictEqual(h.bodyStyle.alignItems, 'flex-start');
+    assert.strictEqual(h.bodyStyle.justifyContent, 'flex-end');
+    assert.strictEqual(h.elementsById['obs-widget-custom-css'].textContent, '.clock-card { opacity: 0.9; }');
+  }
+
+  // 2. ticker
+  {
+    const wrap = { style: {} };
+    const badge = { style: {}, textContent: '' };
+    let appliedCount = 0;
+    const h = createHarness({
+      elementsById: { 'ticker-wrap': wrap },
+      queryMap: { '.ticker-badge': badge },
+    });
+    h.api.applyWidgetStyle('ticker', {
+      text_color: '#ffffff',
+      accent_color: '#06b6d4',
+      bg_color: '#020617',
+      bg_opacity: 0.85,
+      font_size: 40,
+      bar_height: 60,
+      position: 'top',
+      badge_text: 'LIVE',
+    }, () => { appliedCount += 1; });
+    assert.strictEqual(h.rootProps['--bar-background'], 'rgba(2, 6, 23, 0.85)');
+    assert.strictEqual(h.rootProps['--font-size'], '40px');
+    assert.strictEqual(h.rootProps['--bar-height'], '60px');
+    assert.strictEqual(wrap.style.top, '0');
+    assert.strictEqual(wrap.style.bottom, 'auto');
+    assert.strictEqual(badge.textContent, 'LIVE');
+    assert.strictEqual(badge.style.display, '');
+    assert.strictEqual(appliedCount, 1);
+
+    h.api.applyWidgetStyle('ticker', { badge_text: '   ', position: 'bottom' });
+    assert.strictEqual(badge.style.display, 'none');
+    assert.strictEqual(wrap.style.bottom, '0');
+  }
+
+  // 3. stamp_alert
+  {
+    const h = createHarness();
+    h.api.applyWidgetStyle('stamp_alert', {
+      stamp_size: 180,
+      stop_left: 80,
+      duration_sec: 8.5,
+      shadow_opacity: 0.6,
+      position: 'right',
+    });
+    assert.strictEqual(h.rootProps['--stamp-size'], '180px');
+    assert.strictEqual(h.rootProps['--stop-left'], '80px');
+    assert.strictEqual(h.rootProps['--stamp-duration'], '8.5s');
+    assert.strictEqual(h.rootProps['--stamp-shadow'], 'drop-shadow(0 6px 14px rgba(0, 0, 0, 0.6))');
+    assert.strictEqual(h.bodyClasses.has('stamp-pos-right'), true);
+  }
+
+  // 4. comment_viewer
+  {
+    let received = null;
+    const h = createHarness();
+    h.api.applyWidgetStyle('comment_viewer', {
+      font_size: 20,
+      text_color: '#f8fafc',
+      accent_color: '#f59e0b',
+      bg_color: '#1e1b4b',
+      bg_opacity: 0.9,
+    }, (s) => { received = s; });
+    assert.strictEqual(h.rootProps['--cv-font-size'], '20px');
+    assert.strictEqual(h.rootProps['--cv-text-color'], '#f8fafc');
+    assert.strictEqual(h.rootProps['--cv-accent-color'], '#f59e0b');
+    assert.strictEqual(h.rootProps['--cv-bg-color'], 'rgba(30, 27, 75, 0.9)');
+    assert.strictEqual(received.accent_color, '#f59e0b');
+  }
+""")
+
+    def test_sanitize_custom_css_repeated_calls_do_not_bypass(self):
+        self._run_node_script(r"""
+  const h = createHarness();
+  const dangerousSamples = [
+    "@import url('https://evil.example/a.css');",
+    'body { background: url(https://evil.example/x.png); }',
+    'body { width: expression(alert(1)); }',
+    'a { color: javascript:alert(1); }',
+    'a { color: vbscript:msgbox(1); }',
+    'body { behavior: url(xss.htc); }',
+    'body { -moz-binding: url(xss.xml#xss); }',
+    'body {} </style><script>alert(1)</script>',
+    '<script>alert(1)</script>',
+  ];
+  for (const sample of dangerousSamples) {
+    assert.strictEqual(h.api.sanitizeCustomCss(sample), '', `1st call must reject: ${sample}`);
+    assert.strictEqual(h.api.sanitizeCustomCss(sample), '', `2nd call must reject: ${sample}`);
+    assert.strictEqual(h.api.sanitizeCustomCss(sample), '', `3rd call must reject: ${sample}`);
+  }
+  const safe = '.clock-card { letter-spacing: 0.05em; }';
+  assert.strictEqual(h.api.sanitizeCustomCss(safe), safe);
+  assert.strictEqual(h.api.sanitizeCustomCss('a'.repeat(5000)).length, 4000);
+""")
+
+    def test_init_widget_style_sync_fallback_when_server_unreachable(self):
+        self._run_node_script(r"""
+  // Network rejection fallback
+  {
+    const h = createHarness({
+      fetch: () => Promise.reject(new Error('ECONNREFUSED')),
+    });
+    h.api.initWidgetStyleSync('clock', { pollMs: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepStrictEqual(h.rootProps, {});
+  }
+
+  // HTTP 500 fallback
+  {
+    const h = createHarness({
+      fetch: () => Promise.resolve({ ok: false, status: 500, json: async () => ({}) }),
+    });
+    h.api.initWidgetStyleSync('clock', { pollMs: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepStrictEqual(h.rootProps, {});
+  }
+
+  // file:// without API_BASE does not call fetch
+  {
+    let fetchCalls = 0;
+    const h = createHarness({
+      protocol: 'file:',
+      fetch: () => { fetchCalls += 1; return Promise.resolve({ ok: true, json: async () => ({}) }); },
+    });
+    h.api.initWidgetStyleSync('clock', { pollMs: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(fetchCalls, 0);
+    assert.deepStrictEqual(h.rootProps, {});
+  }
+""")
+
+    def test_init_widget_style_sync_epoch_prevents_stale_fetch_overwrite(self):
+        self._run_node_script(r"""
+  let resolveFetch;
+  const fetchPromise = new Promise((resolve) => { resolveFetch = resolve; });
+  const h = createHarness({
+    fetch: () => fetchPromise,
+  });
+
+  h.api.initWidgetStyleSync('clock', { pollMs: 0 });
+
+  // While initial /api/config fetch is still in-flight, BroadcastChannel delivers a newer style
+  h.api.broadcastStyleUpdate('clock', { text_color: '#22ff00', time_font_size: 64 });
+  assert.strictEqual(h.rootProps['--text-color'], '#22ff00');
+  assert.strictEqual(h.rootProps['--time-font-size'], '64px');
+
+  // Now the older fetch resolves with stale style values
+  resolveFetch({
+    ok: true,
+    json: async () => ({
+      widget_styles: {
+        clock: { text_color: '#111111', time_font_size: 20 },
+      },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Epoch guard must keep the newer BroadcastChannel values
+  assert.strictEqual(h.rootProps['--text-color'], '#22ff00');
+  assert.strictEqual(h.rootProps['--time-font-size'], '64px');
+""")
 
 
 if __name__ == "__main__":

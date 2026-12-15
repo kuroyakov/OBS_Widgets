@@ -48,7 +48,7 @@ html, body {
 .feed-item {
   flex-shrink: 0;
   background: var(--card-bg);
-  border: 1px solid var(--card-border);
+  border: 1px solid var(--cv-accent-color, var(--card-border));
   border-radius: 12px;
   padding: 10px 14px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
@@ -132,6 +132,7 @@ html, body {
   font-size: 14px;
   font-weight: 800;
   letter-spacing: 0.01em;
+  color: var(--cv-accent-color, #ffffff);
   text-shadow: 0 2px 4px rgba(0, 0, 0, 0.9);
 }
 
@@ -411,7 +412,7 @@ body.theme-comic #viewer-stage {
 .theme-comic .comment-bubble {
   position: relative;
   background: #000000;
-  border: 2px solid #ffffff;
+  border: 2px solid var(--cv-accent-color, #ffffff);
   border-radius: 3px;
   transform: skewX(-10deg);
   padding: 6px 16px 7px 14px;

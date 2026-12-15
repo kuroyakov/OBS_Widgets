@@ -1551,8 +1551,17 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
         parsed_head = urllib.parse.urlparse(self.path)
         unquoted_path = urllib.parse.unquote(parsed_head.path)
-        if unquoted_path == "/admin" or unquoted_path.startswith("/admin/"):
-            rewritten = "/Admin/" + unquoted_path[len("/admin/"):] if unquoted_path.startswith("/admin/") else "/Admin/"
+        if unquoted_path == "/admin":
+            try:
+                self.send_response(302)
+                self.send_header("Location", "/admin/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if unquoted_path.startswith("/admin/"):
+            rewritten = "/Admin/" + unquoted_path[len("/admin/"):]
             self.path = urllib.parse.quote(rewritten, safe="/:@-._~") + (f"?{parsed_head.query}" if parsed_head.query else "")
             unquoted_path = rewritten
         if self._is_static_blocked(unquoted_path) or not self._is_static_request_allowed(unquoted_path):
