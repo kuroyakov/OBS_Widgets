@@ -130,6 +130,7 @@ _TOKEN_CACHE = {
     "expires_at": 0.0,
     "state_file": None,
     "channel_id": "",
+    "generation": 0,
 }
 
 
@@ -163,24 +164,45 @@ def _now_iso(now_ts):
     return datetime.fromtimestamp(float(now_ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _get_token_cache_generation():
+    with _TOKEN_CACHE_LOCK:
+        return int(_TOKEN_CACHE["generation"])
+
+
 def _clear_token_cache():
     with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE["generation"] = int(_TOKEN_CACHE["generation"]) + 1
         _TOKEN_CACHE["access_token"] = ""
         _TOKEN_CACHE["expires_at"] = 0.0
         _TOKEN_CACHE["state_file"] = None
         _TOKEN_CACHE["channel_id"] = ""
+        return _TOKEN_CACHE["generation"]
 
 
-def _set_token_cache(access_token, expires_in, state_file, channel_id, now_ts):
+def _set_token_cache(
+    access_token,
+    expires_in,
+    state_file,
+    channel_id,
+    now_ts,
+    *,
+    expected_generation=None,
+    bump_generation=False,
+):
     try:
         ttl = max(0.0, float(expires_in))
     except (TypeError, ValueError):
         ttl = 3600.0
     with _TOKEN_CACHE_LOCK:
+        if expected_generation is not None and int(_TOKEN_CACHE["generation"]) != int(expected_generation):
+            return False
+        if bump_generation:
+            _TOKEN_CACHE["generation"] = int(_TOKEN_CACHE["generation"]) + 1
         _TOKEN_CACHE["access_token"] = str(access_token)
         _TOKEN_CACHE["expires_at"] = float(now_ts) + ttl
         _TOKEN_CACHE["state_file"] = os.path.abspath(state_file)
         _TOKEN_CACHE["channel_id"] = str(channel_id or "")
+        return True
 
 
 def _get_cached_access_token(state_file, channel_id, now_ts):
@@ -476,7 +498,17 @@ def save_client_secret(
 
             out_obj = {found_type: normalized_section}
         else:
-            ctype = str(client_type or "web").strip().lower()
+            if client_type is None:
+                ctype = "web"
+            elif not isinstance(client_type, str):
+                raise YouTubeLiveApiError(
+                    "client_type は 'web' または 'installed' の文字列で指定してください。",
+                    category="invalid_input",
+                    status_code=400,
+                    reason="invalid_client_type",
+                )
+            else:
+                ctype = client_type.strip().lower()
             if ctype not in ("web", "installed"):
                 raise YouTubeLiveApiError(
                     "client_type は 'web' または 'installed' を指定してください。",
@@ -796,6 +828,7 @@ def test_youtube_live_connection(
     client_secret_file=None,
     state_file=None,
     transport=None,
+    time_fn=None,
     now_fn=None,
 ):
     """YouTube 枠作成 API 連携の段階状態と疎通結果を T6 分類付きで返す（秘密情報は含めない）。"""
@@ -874,14 +907,15 @@ def test_youtube_live_connection(
             "channel_title": "",
         }
 
+    clock = time_fn or now_fn
     try:
         payload = _youtube_api_request(
-            "channels",
-            params={"part": "snippet", "mine": "true"},
+            "channels?part=snippet&mine=true",
+            method="GET",
             client_secret_file=client_secret_file,
             state_file=state_file,
             transport=transport,
-            now_fn=now_fn,
+            time_fn=clock,
         )
     except YouTubeLiveApiError as exc:
         reason = str(exc.reason or "")
@@ -1370,7 +1404,14 @@ def exchange_authorization_code(
         return state
 
     _update_state(_apply_auth, state_file=target_state_file)
-    _set_token_cache(access_token, expires_in, target_state_file, channel_id, now_ts)
+    _set_token_cache(
+        access_token,
+        expires_in,
+        target_state_file,
+        channel_id,
+        now_ts,
+        bump_generation=True,
+    )
     log_event("youtube-live.authorized", {
         "channel_id": channel_id,
         "channel_title": channel_title,
@@ -1393,6 +1434,7 @@ def refresh_access_token(
     clock = time_fn or time.time
 
     with _REFRESH_LOCK:
+        cache_gen = _get_token_cache_generation()
         secret_info = inspect_client_secret(client_secret_file)
         state = load_youtube_api_state(target_state_file)
         active, status_state = _compute_activation(secret_info, state)
@@ -1438,13 +1480,21 @@ def refresh_access_token(
         new_access = str(payload["access_token"]).strip()
         expires_in = payload.get("expires_in", 3600)
         rotated_refresh = str(payload.get("refresh_token") or "").strip()
-        if rotated_refresh and rotated_refresh != state["refresh_token"]:
+        if rotated_refresh and rotated_refresh != state["refresh_token"] and _get_token_cache_generation() == cache_gen:
             def _save_rotated(cur):
-                cur["refresh_token"] = rotated_refresh
+                if cur.get("refresh_token") == state["refresh_token"]:
+                    cur["refresh_token"] = rotated_refresh
                 return cur
             _update_state(_save_rotated, state_file=target_state_file)
 
-        _set_token_cache(new_access, expires_in, target_state_file, state.get("channel_id", ""), now_ts)
+        _set_token_cache(
+            new_access,
+            expires_in,
+            target_state_file,
+            state.get("channel_id", ""),
+            now_ts,
+            expected_generation=cache_gen,
+        )
         return new_access
 
 

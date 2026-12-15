@@ -210,6 +210,18 @@
     comment_viewer: '/CommentViewer/index.html',
   };
 
+  const INTEGRATION_INPUT_IDS = [
+    'ext-twitch-channel',
+    'ext-twitch-client-id',
+    'ext-twitch-client-secret',
+    'ext-tc-client-id',
+    'ext-tc-client-secret',
+    'ext-tc-user-id',
+    'ext-yt-client-id',
+    'ext-yt-client-secret',
+    'ext-yt-client-type',
+  ];
+
   const state = {
     config: null,
     enabledWidgets: {},
@@ -224,6 +236,13 @@
     ytPendingJsonText: '',
     ytPendingFileName: '',
     ytLiveStatus: null,
+    integrationDirty: {},
+    integrationDraftRev: {},
+    integrationState: {
+      twitch: { fingerprint: null, lastTestRes: null, epoch: 0 },
+      twitcasting: { fingerprint: null, lastTestRes: null, epoch: 0 },
+      youtube: { fingerprint: null, lastTestRes: null, epoch: 0 },
+    },
   };
 
   function parseObsPortInput(rawValue) {
@@ -363,8 +382,74 @@
     }
   }
 
-  function renderIntegrationsFromConfig(cfg) {
+  function nextPlatformEpoch(platform) {
+    const pState = state.integrationState[platform];
+    if (!pState) return 0;
+    pState.epoch += 1;
+    return pState.epoch;
+  }
+
+  function markIntegrationInputDirty(id) {
+    if (!id) return;
+    state.integrationDirty[id] = true;
+    state.integrationDraftRev[id] = (state.integrationDraftRev[id] || 0) + 1;
+  }
+
+  function snapshotDraftRevs(ids) {
+    const snap = {};
+    for (const id of ids) {
+      snap[id] = state.integrationDraftRev[id] || 0;
+    }
+    return snap;
+  }
+
+  function clearDirtyIfUnchanged(ids, revSnapshot, clearSecretIds = []) {
+    for (const id of ids) {
+      if ((state.integrationDraftRev[id] || 0) === (revSnapshot[id] || 0)) {
+        state.integrationDirty[id] = false;
+        if (clearSecretIds.includes(id)) {
+          const el = document.getElementById(id);
+          if (el) el.value = '';
+        }
+      }
+    }
+  }
+
+  function setIntegrationInputValue(el, value, preserveInputs) {
+    if (!el) return;
+    if (preserveInputs && (state.integrationDirty[el.id] || document.activeElement === el)) {
+      return;
+    }
+    el.value = value;
+  }
+
+  function applyPlatformStagesWithPreservation(platform, baseStages, newFingerprint, resetTestResult) {
+    const pState = state.integrationState[platform];
+    const configChanged = pState.fingerprint !== null && pState.fingerprint !== newFingerprint;
+    pState.fingerprint = newFingerprint;
+    if (resetTestResult || configChanged) {
+      pState.lastTestRes = null;
+      updatePlatformStages(platform, baseStages, null);
+      return;
+    }
+    if (pState.lastTestRes) {
+      const prevStages = pState.lastTestRes.stages || {};
+      updatePlatformStages(platform, {
+        ...baseStages,
+        api_ok: Boolean(prevStages.api_ok),
+      }, pState.lastTestRes);
+    } else {
+      updatePlatformStages(platform, baseStages, null);
+    }
+  }
+
+  function renderIntegrationsFromConfig(cfg, options = {}) {
     if (!cfg) return;
+    const preserveInputs = Boolean(options.preserveInputs);
+    const applyTwitch = options.applyTwitch !== false;
+    const applyTwitcasting = options.applyTwitcasting !== false;
+    const resetPlatforms = options.resetPlatforms || {};
+
     const redirects = cfg.redirect_uris || {};
     const currentOrigin = window.location.origin || 'http://localhost:8080';
     const serverPort = Number(cfg.server_port) || Number(window.location.port) || 8080;
@@ -389,62 +474,96 @@
       }
     }
 
-    // Twitch fields (NEVER populate client_secret in plain text)
-    const twCh = document.getElementById('ext-twitch-channel');
-    const twCid = document.getElementById('ext-twitch-client-id');
-    const twCsec = document.getElementById('ext-twitch-client-secret');
-    const twSecStatus = document.getElementById('ext-twitch-secret-status');
-    if (twCh) twCh.value = cfg.channel_name || '';
-    if (twCid) twCid.value = cfg.client_id || '';
-    if (twCsec) {
-      twCsec.value = '';
-      twCsec.placeholder = cfg.twitch_has_client_secret
-        ? '設定済み（空欄で既存を保持・変更時のみ入力）'
-        : 'Client Secret を入力';
-    }
-    if (twSecStatus) {
-      twSecStatus.textContent = cfg.twitch_has_client_secret
-        ? '設定済みです（空欄のまま保存しても既存値は消えません）'
-        : '未設定です';
-    }
-    const twAuthBtn = document.getElementById('btn-ext-twitch-auth');
-    if (twAuthBtn) twAuthBtn.disabled = !cfg.client_id;
+    if (applyTwitch) {
+      // Twitch fields (NEVER populate client_secret in plain text; preserve unsaved input)
+      const twCh = document.getElementById('ext-twitch-channel');
+      const twCid = document.getElementById('ext-twitch-client-id');
+      const twCsec = document.getElementById('ext-twitch-client-secret');
+      const twSecStatus = document.getElementById('ext-twitch-secret-status');
+      setIntegrationInputValue(twCh, cfg.channel_name || '', preserveInputs);
+      setIntegrationInputValue(twCid, cfg.client_id || '', preserveInputs);
+      if (twCsec) {
+        if (!preserveInputs && !state.integrationDirty[twCsec.id] && document.activeElement !== twCsec) {
+          twCsec.value = '';
+        }
+        twCsec.placeholder = cfg.twitch_has_client_secret
+          ? '設定済み（空欄で既存を保持・変更時のみ入力）'
+          : 'Client Secret を入力';
+      }
+      if (twSecStatus) {
+        twSecStatus.textContent = cfg.twitch_has_client_secret
+          ? '設定済みです（空欄のまま保存しても既存値は消えません）'
+          : '未設定です';
+      }
+      const twAuthBtn = document.getElementById('btn-ext-twitch-auth');
+      if (twAuthBtn) twAuthBtn.disabled = !cfg.client_id;
 
-    updatePlatformStages('twitch', {
-      credentials_configured: Boolean(cfg.client_id),
-      oauth_authorized: Boolean(cfg.twitch_has_access_token || cfg.configured),
-      api_ok: false,
-    }, null);
-
-    // TwitCasting fields (NEVER populate twitcasting_client_secret in plain text)
-    const tcCid = document.getElementById('ext-tc-client-id');
-    const tcCsec = document.getElementById('ext-tc-client-secret');
-    const tcSecStatus = document.getElementById('ext-tc-secret-status');
-    const tcUid = document.getElementById('ext-tc-user-id');
-    if (tcCid) tcCid.value = cfg.twitcasting_client_id || '';
-    if (tcCsec) {
-      tcCsec.value = '';
-      tcCsec.placeholder = cfg.twitcasting_has_client_secret
-        ? '設定済み（空欄で既存を保持・変更時のみ入力）'
-        : 'Client Secret を入力';
+      const twFingerprint = JSON.stringify([
+        Boolean(cfg.client_id),
+        String(cfg.client_id || ''),
+        Boolean(cfg.twitch_has_client_secret),
+        Boolean(cfg.twitch_has_access_token || cfg.configured),
+        String(cfg.channel_name || ''),
+      ]);
+      applyPlatformStagesWithPreservation(
+        'twitch',
+        {
+          credentials_configured: Boolean(cfg.client_id),
+          oauth_authorized: Boolean(cfg.twitch_has_access_token || cfg.configured),
+          api_ok: false,
+        },
+        twFingerprint,
+        Boolean(resetPlatforms.twitch)
+      );
     }
-    if (tcSecStatus) {
-      tcSecStatus.textContent = cfg.twitcasting_has_client_secret
-        ? '設定済みです（空欄のまま保存しても既存値は消えません）'
-        : '未設定です';
-    }
-    if (tcUid) tcUid.value = cfg.twitcasting_user_id || '';
-    const tcAuthBtn = document.getElementById('btn-ext-tc-auth');
-    if (tcAuthBtn) tcAuthBtn.disabled = !cfg.twitcasting_has_client_credentials;
 
-    updatePlatformStages('twitcasting', {
-      credentials_configured: Boolean(cfg.twitcasting_has_client_credentials),
-      oauth_authorized: Boolean(cfg.twitcasting_has_access_token || cfg.twitcasting_configured),
-      api_ok: false,
-    }, null);
+    if (applyTwitcasting) {
+      // TwitCasting fields (NEVER populate twitcasting_client_secret in plain text; preserve unsaved input)
+      const tcCid = document.getElementById('ext-tc-client-id');
+      const tcCsec = document.getElementById('ext-tc-client-secret');
+      const tcSecStatus = document.getElementById('ext-tc-secret-status');
+      const tcUid = document.getElementById('ext-tc-user-id');
+      setIntegrationInputValue(tcCid, cfg.twitcasting_client_id || '', preserveInputs);
+      if (tcCsec) {
+        if (!preserveInputs && !state.integrationDirty[tcCsec.id] && document.activeElement !== tcCsec) {
+          tcCsec.value = '';
+        }
+        tcCsec.placeholder = cfg.twitcasting_has_client_secret
+          ? '設定済み（空欄で既存を保持・変更時のみ入力）'
+          : 'Client Secret を入力';
+      }
+      if (tcSecStatus) {
+        tcSecStatus.textContent = cfg.twitcasting_has_client_secret
+          ? '設定済みです（空欄のまま保存しても既存値は消えません）'
+          : '未設定です';
+      }
+      setIntegrationInputValue(tcUid, cfg.twitcasting_user_id || '', preserveInputs);
+      const tcAuthBtn = document.getElementById('btn-ext-tc-auth');
+      if (tcAuthBtn) tcAuthBtn.disabled = !cfg.twitcasting_has_client_credentials;
+
+      const tcFingerprint = JSON.stringify([
+        Boolean(cfg.twitcasting_has_client_credentials),
+        String(cfg.twitcasting_client_id || ''),
+        Boolean(cfg.twitcasting_has_client_secret),
+        Boolean(cfg.twitcasting_has_access_token || cfg.twitcasting_configured),
+        String(cfg.twitcasting_user_id || ''),
+      ]);
+      applyPlatformStagesWithPreservation(
+        'twitcasting',
+        {
+          credentials_configured: Boolean(cfg.twitcasting_has_client_credentials),
+          oauth_authorized: Boolean(cfg.twitcasting_has_access_token || cfg.twitcasting_configured),
+          api_ok: false,
+        },
+        tcFingerprint,
+        Boolean(resetPlatforms.twitcasting)
+      );
+    }
   }
 
-  function renderYouTubeLiveStatus(st) {
+  function renderYouTubeLiveStatus(st, options = {}) {
+    const preserveInputs = Boolean(options.preserveInputs);
+    const resetTestResult = Boolean(options.resetTestResult);
     state.ytLiveStatus = st || null;
     const cidEl = document.getElementById('ext-yt-client-id');
     const csecEl = document.getElementById('ext-yt-client-secret');
@@ -456,10 +575,12 @@
     const configured = Boolean(st && st.client_secret_configured);
     const hasRefresh = Boolean(st && st.has_refresh_token && !st.reauth_required);
     if (cidEl && st && typeof st.client_id === 'string') {
-      cidEl.value = st.client_id;
+      setIntegrationInputValue(cidEl, st.client_id, preserveInputs);
     }
     if (csecEl) {
-      csecEl.value = '';
+      if (!preserveInputs && !state.integrationDirty[csecEl.id] && document.activeElement !== csecEl) {
+        csecEl.value = '';
+      }
       csecEl.placeholder = configured
         ? '設定済み（空欄で既存を保持・変更時のみ入力）'
         : 'Client Secret を入力';
@@ -470,7 +591,7 @@
         : '未設定です';
     }
     if (ctypeEl && st && (st.client_type === 'web' || st.client_type === 'installed')) {
-      ctypeEl.value = st.client_type;
+      setIntegrationInputValue(ctypeEl, st.client_type, preserveInputs);
     }
     if (warnEl) {
       warnEl.hidden = !(st && st.redirect_uri_warning);
@@ -478,34 +599,66 @@
     if (authBtn) {
       authBtn.disabled = !configured;
     }
-    updatePlatformStages('youtube', {
-      credentials_configured: configured,
-      oauth_authorized: hasRefresh,
-      api_ok: false,
-    }, null);
+    const ytFingerprint = JSON.stringify([
+      configured,
+      String((st && st.client_id) || ''),
+      String((st && st.client_type) || ''),
+      Boolean(st && st.redirect_uri_warning),
+      Boolean(st && st.has_refresh_token),
+      Boolean(st && st.reauth_required),
+      String((st && st.state) || ''),
+    ]);
+    applyPlatformStagesWithPreservation(
+      'youtube',
+      {
+        credentials_configured: configured,
+        oauth_authorized: hasRefresh,
+        api_ok: false,
+      },
+      ytFingerprint,
+      resetTestResult
+    );
   }
 
-  async function refreshYouTubeLiveStatus() {
+  async function refreshYouTubeLiveStatus(options = {}) {
+    const myEpoch = nextPlatformEpoch('youtube');
     try {
       const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
       const res = await doFetch('/api/youtube/live/status', { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
-      renderYouTubeLiveStatus(data);
+      if (state.integrationState.youtube.epoch !== myEpoch) return;
+      renderYouTubeLiveStatus(data, options);
     } catch (e) {}
   }
 
-  async function refreshAllIntegrations() {
+  async function refreshAllIntegrations(options = {}) {
+    const preserveInputs = options.preserveInputs !== undefined ? Boolean(options.preserveInputs) : true;
+    const resetPlatforms = options.resetPlatforms || {};
     const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    const twEpoch = nextPlatformEpoch('twitch');
+    const tcEpoch = nextPlatformEpoch('twitcasting');
     try {
       const res = await doFetch('/api/config', { cache: 'no-store' });
       if (res.ok) {
         const cfg = await res.json();
         state.config = cfg;
-        renderIntegrationsFromConfig(cfg);
+        const applyTwitch = state.integrationState.twitch.epoch === twEpoch;
+        const applyTwitcasting = state.integrationState.twitcasting.epoch === tcEpoch;
+        if (applyTwitch || applyTwitcasting) {
+          renderIntegrationsFromConfig(cfg, {
+            preserveInputs,
+            applyTwitch,
+            applyTwitcasting,
+            resetPlatforms,
+          });
+        }
       }
     } catch (e) {}
-    await refreshYouTubeLiveStatus();
+    await refreshYouTubeLiveStatus({
+      preserveInputs,
+      resetTestResult: Boolean(resetPlatforms.youtube),
+    });
   }
 
   function applyHashTab() {
@@ -1332,8 +1485,8 @@
       document.getElementById('ticker-speed-label').textContent = String(spd);
 
       renderDashboard();
-      renderIntegrationsFromConfig(cfg);
-      refreshYouTubeLiveStatus();
+      renderIntegrationsFromConfig(cfg, { preserveInputs: false });
+      refreshYouTubeLiveStatus({ preserveInputs: false });
       selectStyleWidget(state.activeStyleWidget);
       renderTickerPresets();
       applyHashTab();
@@ -1549,10 +1702,17 @@
     });
 
     // External Integrations events (Issue #155)
+    for (const inputId of INTEGRATION_INPUT_IDS) {
+      const el = document.getElementById(inputId);
+      if (!el) continue;
+      const evtType = el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(evtType, () => markIntegrationInputDirty(inputId));
+    }
+
     window.addEventListener('hashchange', applyHashTab);
 
     document.getElementById('btn-ext-refresh-all').addEventListener('click', async () => {
-      await refreshAllIntegrations();
+      await refreshAllIntegrations({ preserveInputs: true });
       showToast('外部連携の状態を更新しました');
     });
 
@@ -1568,6 +1728,8 @@
 
     // Twitch save / auth / test
     document.getElementById('btn-ext-twitch-save').addEventListener('click', async () => {
+      const twFieldIds = ['ext-twitch-channel', 'ext-twitch-client-id', 'ext-twitch-client-secret'];
+      const revSnap = snapshotDraftRevs(twFieldIds);
       const channel = document.getElementById('ext-twitch-channel').value.trim();
       const cid = document.getElementById('ext-twitch-client-id').value.trim();
       const csec = document.getElementById('ext-twitch-client-secret').value.trim();
@@ -1581,11 +1743,11 @@
       }
       try {
         await apiSaveConfig(payload);
-        document.getElementById('ext-twitch-client-secret').value = '';
+        clearDirtyIfUnchanged(twFieldIds, revSnap, ['ext-twitch-client-secret']);
         if (channel !== '') {
           document.getElementById('common-channel-name').value = channel;
         }
-        await refreshAllIntegrations();
+        await refreshAllIntegrations({ preserveInputs: true, resetPlatforms: { twitch: true } });
         showToast('Twitch 認証情報を保存しました');
       } catch (err) {
         showToast(err.message, true);
@@ -1598,17 +1760,23 @@
 
     document.getElementById('btn-ext-twitch-test').addEventListener('click', async () => {
       const resEl = document.getElementById('ext-twitch-result');
+      const myEpoch = nextPlatformEpoch('twitch');
       try {
         const res = await apiPostJson('/api/twitch/connection-test', {});
+        if (state.integrationState.twitch.epoch !== myEpoch) return;
+        state.integrationState.twitch.lastTestRes = res;
         updatePlatformStages('twitch', res.stages, res);
         renderIntegrationTestResult(resEl, res);
       } catch (err) {
+        if (state.integrationState.twitch.epoch !== myEpoch) return;
         showToast(err.message, true);
       }
     });
 
     // TwitCasting save / auth / test
     document.getElementById('btn-ext-tc-save').addEventListener('click', async () => {
+      const tcFieldIds = ['ext-tc-client-id', 'ext-tc-client-secret', 'ext-tc-user-id'];
+      const revSnap = snapshotDraftRevs(tcFieldIds);
       const cid = document.getElementById('ext-tc-client-id').value.trim();
       const csec = document.getElementById('ext-tc-client-secret').value.trim();
       const uid = document.getElementById('ext-tc-user-id').value.trim();
@@ -1622,8 +1790,8 @@
       }
       try {
         await apiSaveConfig(payload);
-        document.getElementById('ext-tc-client-secret').value = '';
-        await refreshAllIntegrations();
+        clearDirtyIfUnchanged(tcFieldIds, revSnap, ['ext-tc-client-secret']);
+        await refreshAllIntegrations({ preserveInputs: true, resetPlatforms: { twitcasting: true } });
         showToast('ツイキャス認証情報を保存しました（再起動不要で認可へ進めます）');
       } catch (err) {
         showToast(err.message, true);
@@ -1636,11 +1804,15 @@
 
     document.getElementById('btn-ext-tc-test').addEventListener('click', async () => {
       const resEl = document.getElementById('ext-tc-result');
+      const myEpoch = nextPlatformEpoch('twitcasting');
       try {
         const res = await apiPostJson('/api/twitcasting/connection-test', {});
+        if (state.integrationState.twitcasting.epoch !== myEpoch) return;
+        state.integrationState.twitcasting.lastTestRes = res;
         updatePlatformStages('twitcasting', res.stages, res);
         renderIntegrationTestResult(resEl, res);
       } catch (err) {
+        if (state.integrationState.twitcasting.epoch !== myEpoch) return;
         showToast(err.message, true);
       }
     });
@@ -1704,6 +1876,7 @@
           showToast('JSON ファイルを選択してください', true);
           return;
         }
+        const myEpoch = nextPlatformEpoch('youtube');
         try {
           const data = await apiPostJson('/api/youtube/live/client-secret', {
             raw_json: state.ytPendingJsonText,
@@ -1713,7 +1886,9 @@
           if (ytFileInput) ytFileInput.value = '';
           if (ytFileNameEl) ytFileNameEl.textContent = '保存済み（再起動不要で Google 認可へ進めます）';
           ytSaveJsonBtn.disabled = true;
-          renderYouTubeLiveStatus(data.live_status);
+          if (state.integrationState.youtube.epoch === myEpoch) {
+            renderYouTubeLiveStatus(data.live_status, { preserveInputs: true, resetTestResult: true });
+          }
           showToast('YouTube クライアント JSON を検証して保存しました');
         } catch (err) {
           showToast(err.message, true);
@@ -1722,6 +1897,8 @@
     }
 
     document.getElementById('btn-ext-yt-save-manual').addEventListener('click', async () => {
+      const ytFieldIds = ['ext-yt-client-id', 'ext-yt-client-secret', 'ext-yt-client-type'];
+      const revSnap = snapshotDraftRevs(ytFieldIds);
       const cid = document.getElementById('ext-yt-client-id').value.trim();
       const csec = document.getElementById('ext-yt-client-secret').value.trim();
       const ctype = document.getElementById('ext-yt-client-type').value || 'web';
@@ -1731,10 +1908,13 @@
       }
       const payload = { client_id: cid, client_type: ctype };
       if (csec !== '') payload.client_secret = csec;
+      const myEpoch = nextPlatformEpoch('youtube');
       try {
         const data = await apiPostJson('/api/youtube/live/client-secret', payload);
-        document.getElementById('ext-yt-client-secret').value = '';
-        renderYouTubeLiveStatus(data.live_status);
+        clearDirtyIfUnchanged(ytFieldIds, revSnap, ['ext-yt-client-secret']);
+        if (state.integrationState.youtube.epoch === myEpoch) {
+          renderYouTubeLiveStatus(data.live_status, { preserveInputs: true, resetTestResult: true });
+        }
         showToast('YouTube 認証情報を保存しました（再起動不要で認可へ進めます）');
       } catch (err) {
         showToast(err.message, true);
@@ -1747,11 +1927,15 @@
 
     document.getElementById('btn-ext-yt-test').addEventListener('click', async () => {
       const resEl = document.getElementById('ext-yt-result');
+      const myEpoch = nextPlatformEpoch('youtube');
       try {
         const res = await apiPostJson('/api/youtube/live/connection-test', {});
+        if (state.integrationState.youtube.epoch !== myEpoch) return;
+        state.integrationState.youtube.lastTestRes = res;
         updatePlatformStages('youtube', res.stages, res);
         renderIntegrationTestResult(resEl, res);
       } catch (err) {
+        if (state.integrationState.youtube.epoch !== myEpoch) return;
         showToast(err.message, true);
       }
     });
@@ -1759,13 +1943,27 @@
     try {
       const ytBc = new BroadcastChannel('obs_widgets_youtube_auth_v1');
       ytBc.onmessage = () => {
-        refreshYouTubeLiveStatus();
+        refreshYouTubeLiveStatus({ preserveInputs: true });
+      };
+    } catch (e) {}
+
+    try {
+      const twBc = new BroadcastChannel('obs_widgets_twitch_auth_v1');
+      twBc.onmessage = () => {
+        refreshAllIntegrations({ preserveInputs: true });
+      };
+    } catch (e) {}
+
+    try {
+      const tcBc = new BroadcastChannel('obs_widgets_twitcasting_auth_v1');
+      tcBc.onmessage = () => {
+        refreshAllIntegrations({ preserveInputs: true });
       };
     } catch (e) {}
 
     window.addEventListener('focus', () => {
       if (state.activeTab === 'integrations') {
-        refreshAllIntegrations();
+        refreshAllIntegrations({ preserveInputs: true });
       }
     });
   }

@@ -31,7 +31,7 @@ from server import youtube_live_api as yt_api
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _http_request(port, method, path, body=None, headers=None):
+def _http_request(port, method, path, body=None, headers=None, multi_headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     hdrs = dict(headers or {})
     raw_body = None
@@ -40,7 +40,15 @@ def _http_request(port, method, path, body=None, headers=None):
         hdrs.setdefault("Content-Type", "application/json")
         hdrs["Content-Length"] = str(len(raw_body))
     try:
-        conn.request(method, path, body=raw_body, headers=hdrs)
+        if multi_headers:
+            conn.putrequest(method, path)
+            for k, v in hdrs.items():
+                conn.putheader(k, v)
+            for k, v in multi_headers:
+                conn.putheader(k, v)
+            conn.endheaders(raw_body)
+        else:
+            conn.request(method, path, body=raw_body, headers=hdrs)
         resp = conn.getresponse()
         data = resp.read()
         resp_headers = dict(resp.getheaders())
@@ -145,6 +153,53 @@ class TestTwitchAndTwitCastingSaveAndTest(_ConsoleGuideServerBase):
             saved = server_config.load_twitch_config()
             self.assertEqual(saved["client_id"], "tw-cid-2")
             self.assertEqual(saved["client_secret"], secret_val)
+
+            # Placeholder values (case-insensitive YOUR_*) must be rejected 400 without side effects
+            for bad_body in (
+                {"client_id": "YOUR_CLIENT_ID"},
+                {"client_secret": "YOUR_CLIENT_SECRET"},
+                {"client_secret": "your_client_secret"},
+                {"twitcasting_client_id": "YoUr_TC_ID"},
+                {"twitcasting_client_secret": "your_tc_secret"},
+                {"obs_password": "YOUR_OBS_PASSWORD"},
+            ):
+                st_ph, _, _ = _http_request(
+                    self.port,
+                    "POST",
+                    "/api/twitch/save-config",
+                    body=bad_body,
+                )
+                self.assertEqual(st_ph, 400, f"Expected 400 for placeholder {bad_body!r}")
+            after_ph = server_config.load_twitch_config()
+            self.assertEqual(after_ph["client_id"], "tw-cid-2")
+            self.assertEqual(after_ph["client_secret"], secret_val)
+
+    def test_save_config_and_reconnect_return_500_on_write_failure(self):
+        server_config.save_twitch_config({"client_id": "orig-cid", "client_secret": "orig-sec"})
+        with open(self.config_path, "rb") as f:
+            orig_bytes = f.read()
+
+        with mock.patch.object(server_config.os, "replace", side_effect=OSError("disk full")):
+            st, _, raw = _http_request(
+                self.port,
+                "POST",
+                "/api/twitch/save-config",
+                body={"client_id": "new-cid"},
+            )
+            self.assertEqual(st, 500, f"Expected 500 on write failure, got {st}: {raw}")
+
+            st_rc, _, raw_rc = _http_request(
+                self.port,
+                "POST",
+                "/api/twitcasting/reconnect",
+                body={"twitcasting_user_id": "new_user"},
+            )
+            self.assertEqual(st_rc, 500, f"Expected 500 on reconnect write failure, got {st_rc}: {raw_rc}")
+
+        with open(self.config_path, "rb") as f:
+            self.assertEqual(f.read(), orig_bytes)
+        leftover_tmps = [fn for fn in os.listdir(self._tmpdir.name) if ".tmp." in fn]
+        self.assertEqual(leftover_tmps, [])
 
     def test_twitch_connection_test_error_classifications(self):
         # 1. unconfigured
@@ -367,11 +422,131 @@ class TestYouTubeClientSecretAndConnectionTest(_ConsoleGuideServerBase):
             {"raw_json": json.dumps({"installed": {"client_id": "cid\nnewline", "client_secret": "sec"}})},
             {"client_id": "cid-only", "client_secret": ""},
             {"client_id": "cid", "client_secret": "sec", "client_type": "invalid"},
+            {"client_id": "cid", "client_secret": "sec", "client_type": ""},
+            {"client_id": "cid", "client_secret": "sec", "client_type": False},
+            {"client_id": "cid", "client_secret": "sec", "client_type": 123},
+            {"client_id": "cid", "client_secret": "sec", "client_type": []},
+            {"client_id": "cid", "client_secret": "sec", "client_type": {}},
         ]
         for payload in invalid_payloads:
             st, _, raw = _http_request(self.port, "POST", "/api/youtube/live/client-secret", body=payload)
             self.assertEqual(st, 400, f"Expected 400 for {payload!r}, got {st}: {raw}")
             self.assertFalse(os.path.exists(self.yt_secret_path), f"Must not create file for {payload!r}")
+
+    def test_youtube_existing_secret_unchanged_on_invalid_or_write_failure_and_cache_cleared(self):
+        yt_api.save_client_secret(
+            raw_json={
+                "web": {
+                    "client_id": "existing-cid",
+                    "client_secret": "existing-secret-val",
+                    "redirect_uris": ["http://localhost:8080/api/youtube/callback"],
+                }
+            }
+        )
+        with open(self.yt_secret_path, "rb") as f:
+            orig_bytes = f.read()
+
+        # Invalid JSON / placeholder when existing file is present -> 400 and file unchanged
+        for bad_payload in (
+            {"raw_json": "{broken"},
+            {"raw_json": json.dumps({"web": {"client_id": "YOUR_ID", "client_secret": "sec"}})},
+            {"client_id": "your_id", "client_secret": "sec"},
+            {"client_id": "new-cid", "client_secret": "YOUR_SECRET"},
+            {"client_id": "new-cid", "client_secret": "sec", "client_type": False},
+        ):
+            st, _, raw = _http_request(self.port, "POST", "/api/youtube/live/client-secret", body=bad_payload)
+            self.assertEqual(st, 400, f"Expected 400 for {bad_payload!r}, got {st}: {raw}")
+            with open(self.yt_secret_path, "rb") as f:
+                self.assertEqual(f.read(), orig_bytes)
+
+        # Write failure -> 500, existing file unchanged, no leftover .tmp files
+        with mock.patch.object(yt_api.os, "replace", side_effect=OSError("disk full")):
+            st_fail, _, raw_fail = _http_request(
+                self.port,
+                "POST",
+                "/api/youtube/live/client-secret",
+                body={"client_id": "new-cid", "client_secret": "new-sec"},
+            )
+            self.assertEqual(st_fail, 500, f"Expected 500 on write failure, got {st_fail}: {raw_fail}")
+        with open(self.yt_secret_path, "rb") as f:
+            self.assertEqual(f.read(), orig_bytes)
+        leftover_tmps = [fn for fn in os.listdir(self._tmpdir.name) if ".tmp." in fn]
+        self.assertEqual(leftover_tmps, [])
+
+        # save_client_secret clears in-memory token cache
+        yt_api._set_token_cache("cached-tok-1", 3600, self.yt_state_path, "UC_1", 1000.0)
+        self.assertEqual(yt_api._TOKEN_CACHE["access_token"], "cached-tok-1")
+        st_ok, _, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/youtube/live/client-secret",
+            body={"client_id": "updated-cid", "client_secret": "updated-sec"},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(yt_api._TOKEN_CACHE["access_token"], "")
+
+    def test_youtube_token_cache_generation_prevents_stale_writeback(self):
+        yt_api.save_client_secret(
+            raw_json={
+                "web": {
+                    "client_id": "cid-gen-1",
+                    "client_secret": "sec-gen-1",
+                    "redirect_uris": ["http://localhost:8080/api/youtube/callback"],
+                }
+            },
+            client_secret_file=self.yt_secret_path,
+            state_file=self.yt_state_path,
+        )
+        yt_api._write_state_atomic(
+            {
+                **yt_api._default_state(),
+                "refresh_token": "ref-gen-1",
+                "channel_id": "UC_GEN",
+            },
+            self.yt_state_path,
+        )
+
+        refresh_started = threading.Event()
+        allow_finish = threading.Event()
+        result_holder = {}
+
+        def slow_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            refresh_started.set()
+            allow_finish.wait(timeout=5)
+            return 200, json.dumps({"access_token": "stale-access-token", "expires_in": 3600}).encode("utf-8")
+
+        def run_refresh():
+            result_holder["token"] = yt_api.refresh_access_token(
+                client_secret_file=self.yt_secret_path,
+                state_file=self.yt_state_path,
+                transport=slow_transport,
+                time_fn=lambda: 1000.0,
+                force=True,
+            )
+
+        t = threading.Thread(target=run_refresh)
+        t.start()
+        try:
+            self.assertTrue(refresh_started.wait(timeout=3), "refresh transport did not start")
+            # Save new client secret while refresh is in flight -> bumps token cache generation
+            yt_api.save_client_secret(
+                raw_json={
+                    "web": {
+                        "client_id": "cid-gen-2",
+                        "client_secret": "sec-gen-2",
+                        "redirect_uris": ["http://localhost:8080/api/youtube/callback"],
+                    }
+                },
+                client_secret_file=self.yt_secret_path,
+                state_file=self.yt_state_path,
+            )
+        finally:
+            allow_finish.set()
+            t.join(timeout=5)
+
+        self.assertEqual(result_holder.get("token"), "stale-access-token")
+        # Stale token from before save_client_secret must NOT be written back into cache
+        self.assertEqual(yt_api._TOKEN_CACHE["access_token"], "")
 
     def test_youtube_connection_test_classifications(self):
         # 1. unconfigured
@@ -410,7 +585,7 @@ class TestYouTubeClientSecretAndConnectionTest(_ConsoleGuideServerBase):
         res = json.loads(raw.decode("utf-8"))
         self.assertEqual(res["error_category"], "unauthorized")
 
-        # 4. ok (mocked _youtube_api_request)
+        # 4. ok via REAL _youtube_api_request path (transport mock only, NOT _youtube_api_request mock)
         yt_api._write_state_atomic(
             {
                 **yt_api._default_state(),
@@ -420,11 +595,17 @@ class TestYouTubeClientSecretAndConnectionTest(_ConsoleGuideServerBase):
             },
             self.yt_state_path,
         )
-        with mock.patch.object(
-            yt_api,
-            "_youtube_api_request",
-            return_value={"items": [{"snippet": {"title": "My Channel"}}]},
-        ):
+        seen_urls = []
+
+        def ok_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            seen_urls.append((method, url, dict(headers or {})))
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "yt-acc-hidden", "expires_in": 3600}).encode("utf-8")
+            if url == f"{yt_api.YOUTUBE_API_BASE}/channels?part=snippet&mine=true":
+                return 200, json.dumps({"items": [{"snippet": {"title": "My Channel"}}]}).encode("utf-8")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(yt_api, "_default_transport", side_effect=ok_transport):
             st, _, raw = _http_request(self.port, "POST", "/api/youtube/live/connection-test", body={})
             res = json.loads(raw.decode("utf-8"))
             self.assertTrue(res["ok"])
@@ -432,29 +613,64 @@ class TestYouTubeClientSecretAndConnectionTest(_ConsoleGuideServerBase):
             self.assertEqual(res["channel_title"], "My Channel")
             self.assertNotIn("yt-ref-hidden", raw.decode("utf-8"))
             self.assertNotIn("yt-sec-hidden", raw.decode("utf-8"))
+            self.assertNotIn("yt-acc-hidden", raw.decode("utf-8"))
+        self.assertEqual(len(seen_urls), 2)
+        self.assertEqual(seen_urls[0][1], yt_api.GOOGLE_TOKEN_URL)
+        self.assertEqual(seen_urls[1][1], f"{yt_api.YOUTUBE_API_BASE}/channels?part=snippet&mine=true")
+        self.assertEqual(seen_urls[1][2].get("Authorization"), "Bearer yt-acc-hidden")
 
-        # 5. network_error (transient, does NOT mark reauth_required)
-        with mock.patch.object(
-            yt_api,
-            "_youtube_api_request",
-            side_effect=yt_api.YouTubeLiveApiError("net fail", category="other", status_code=502, reason="network_error"),
-        ):
+        # 5. network_error via real transport raising OSError (transient, does NOT mark reauth_required)
+        yt_api._clear_token_cache()
+
+        def net_fail_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            raise OSError("timed out")
+
+        with mock.patch.object(yt_api, "_default_transport", side_effect=net_fail_transport):
             st, _, raw = _http_request(self.port, "POST", "/api/youtube/live/connection-test", body={})
             res = json.loads(raw.decode("utf-8"))
             self.assertEqual(res["error_category"], "network_error")
             self.assertTrue(res["transient"])
             self.assertFalse(yt_api.load_youtube_api_state(self.yt_state_path)["reauth_required"])
 
-        # 6. insufficient_scope
-        with mock.patch.object(
-            yt_api,
-            "_youtube_api_request",
-            side_effect=yt_api.YouTubeLiveApiError("scope", category="auth_expired", status_code=401, reason="insufficientPermissions"),
-        ):
+        # 6. insufficient_scope via real transport returning 403 insufficientPermissions
+        yt_api._clear_token_cache()
+
+        def scope_fail_transport(url, method="GET", headers=None, body_bytes=None, timeout=10):
+            if url == yt_api.GOOGLE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "yt-acc-2", "expires_in": 3600}).encode("utf-8")
+            return 403, json.dumps({
+                "error": {
+                    "code": 403,
+                    "message": "Request had insufficient authentication scopes.",
+                    "errors": [{"reason": "insufficientPermissions"}],
+                }
+            }).encode("utf-8")
+
+        with mock.patch.object(yt_api, "_default_transport", side_effect=scope_fail_transport):
             st, _, raw = _http_request(self.port, "POST", "/api/youtube/live/connection-test", body={})
             res = json.loads(raw.decode("utf-8"))
             self.assertEqual(res["error_category"], "insufficient_scope")
             self.assertFalse(res["transient"])
+
+        # Direct call with now_fn / time_fn also exercises real path cleanly
+        yt_api._write_state_atomic(
+            {
+                **yt_api._default_state(),
+                "refresh_token": "yt-ref-hidden",
+                "channel_id": "UC_TEST",
+                "channel_title": "Direct Channel",
+            },
+            self.yt_state_path,
+        )
+        yt_api._clear_token_cache()
+        direct_res = yt_api.test_youtube_live_connection(
+            client_secret_file=self.yt_secret_path,
+            state_file=self.yt_state_path,
+            transport=ok_transport,
+            now_fn=lambda: 2000.0,
+        )
+        self.assertTrue(direct_res["ok"])
+        self.assertEqual(direct_res["channel_title"], "My Channel")
 
 
 class TestSecurityGuards(_ConsoleGuideServerBase):
@@ -492,6 +708,70 @@ class TestSecurityGuards(_ConsoleGuideServerBase):
             self.assertEqual(st_bad, 400, f"Invalid JSON must be 400 on {ep}")
 
         self.assertFalse(os.path.exists(self.yt_secret_path))
+
+    def test_multi_value_origin_comma_and_multiline_rejected_403(self):
+        same_origin = f"http://127.0.0.1:{self.port}"
+        endpoints = (
+            "/api/youtube/live/client-secret",
+            "/api/twitch/connection-test",
+        )
+        for ep in endpoints:
+            # Comma-separated Origin containing null -> 403
+            st_c_null, _, _ = _http_request(
+                self.port,
+                "POST",
+                ep,
+                body={"client_id": "x", "client_secret": "y"},
+                headers={"Origin": f"{same_origin}, null"},
+            )
+            self.assertEqual(st_c_null, 403, f"Comma Origin with null must be 403 on {ep}")
+
+            # Comma-separated Origin containing evil origin -> 403
+            st_c_evil, _, _ = _http_request(
+                self.port,
+                "POST",
+                ep,
+                body={"client_id": "x", "client_secret": "y"},
+                headers={"Origin": f"{same_origin}, https://evil.example"},
+            )
+            self.assertEqual(st_c_evil, 403, f"Comma Origin with evil must be 403 on {ep}")
+
+            # Multi-line Origin headers containing null -> 403
+            st_m_null, _, _ = _http_request(
+                self.port,
+                "POST",
+                ep,
+                body={"client_id": "x", "client_secret": "y"},
+                multi_headers=[("Origin", same_origin), ("Origin", "null")],
+            )
+            self.assertEqual(st_m_null, 403, f"Multi-line Origin with null must be 403 on {ep}")
+
+            # Multi-line Origin headers containing evil origin -> 403
+            st_m_evil, _, _ = _http_request(
+                self.port,
+                "POST",
+                ep,
+                body={"client_id": "x", "client_secret": "y"},
+                multi_headers=[("Origin", same_origin), ("Origin", "https://evil.example")],
+            )
+            self.assertEqual(st_m_evil, 403, f"Multi-line Origin with evil must be 403 on {ep}")
+
+        self.assertFalse(os.path.exists(self.yt_secret_path))
+
+    def test_oauth_error_screens_guide_to_admin_integrations(self):
+        for path in (
+            "/api/twitch/auth",
+            "/api/youtube/auth",
+            "/api/youtube/callback?state=bad&code=abc",
+            "/api/twitcasting/auth",
+            "/api/twitcasting/callback?state=bad&code=abc",
+        ):
+            st, _, raw = _http_request(self.port, "GET", path)
+            body = raw.decode("utf-8", errors="replace")
+            self.assertEqual(st, 400, f"Expected 400 for {path}, got {st}")
+            self.assertIn("/admin/#integrations", body, f"Missing /admin/#integrations in {path}")
+            self.assertNotIn("/CommentViewer/settings.html", body)
+            self.assertNotIn("CommentViewer 管理ページ", body)
 
     def test_lan_with_valid_token_allowed_for_youtube_save_and_tests(self):
         token = server_config.get_or_create_api_token()
@@ -553,6 +833,200 @@ class TestUiStaticAndJsSyntax(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(proc.returncode, 0, f"node --check failed for {rel}: {proc.stderr}")
+
+    def test_admin_js_focus_preserves_dirty_inputs_and_stage_pill_and_epoch_guard(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not available")
+        admin_js_path = os.path.join(REPO_ROOT, "Admin", "js", "admin.js")
+        harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+
+function makeEl(id, tag = 'INPUT') {
+  const listeners = {};
+  return {
+    id,
+    tagName: tag,
+    value: '',
+    textContent: '',
+    placeholder: '',
+    className: '',
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute() {},
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, ev = {}) {
+      for (const fn of (listeners[type] || [])) fn({ target: this, preventDefault() {}, ...ev });
+    },
+  };
+}
+
+const elements = {};
+function getEl(id, tag) {
+  if (!elements[id]) elements[id] = makeEl(id, tag);
+  return elements[id];
+}
+
+// Pre-create select & key elements
+getEl('ext-yt-client-type', 'SELECT').value = 'web';
+
+const winListeners = {};
+let fetchImpl = null;
+
+const document = {
+  activeElement: null,
+  getElementById(id) { return getEl(id); },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl('anon-' + tag, tag.toUpperCase()); },
+  createTextNode(t) { return { textContent: t }; },
+  body: { appendChild() {}, removeChild() {} },
+};
+
+const window = {
+  location: { origin: 'http://localhost:8080', hostname: 'localhost', port: '8080', hash: '#integrations' },
+  addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+  dispatch(type) { for (const fn of (winListeners[type] || [])) fn({}); },
+  open() {},
+};
+
+const sandbox = {
+  window,
+  document,
+  fetch: (url, opts) => fetchImpl(url, opts),
+  console,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  BroadcastChannel: function() { this.onmessage = null; this.postMessage = () => {}; this.close = () => {}; },
+  FileReader: function() {},
+};
+
+function makeJsonResp(obj, status = 200) {
+  return { ok: status >= 200 && status < 300, status, json: async () => obj };
+}
+
+const baseCfg = {
+  server_port: 8080,
+  client_id: 'saved-tw-cid',
+  channel_name: 'saved-ch',
+  twitch_has_client_secret: true,
+  twitch_has_access_token: true,
+  twitcasting_client_id: 'saved-tc-cid',
+  twitcasting_has_client_credentials: true,
+  twitcasting_has_client_secret: true,
+  twitcasting_has_access_token: true,
+  twitcasting_user_id: 'saved-tc-user',
+  wizard_completed: true,
+};
+const baseYt = {
+  client_secret_configured: true,
+  client_id: 'saved-yt-cid',
+  client_type: 'web',
+  redirect_uri_warning: false,
+  has_refresh_token: true,
+  reauth_required: false,
+  state: 'authorized',
+};
+
+let pendingResolvers = [];
+fetchImpl = async (url, opts) => {
+  if (url === '/api/config') return makeJsonResp(baseCfg);
+  if (url === '/api/youtube/live/status') return makeJsonResp(baseYt);
+  if (url === '/api/twitch/connection-test') {
+    return new Promise((resolve) => pendingResolvers.push(resolve));
+  }
+  return makeJsonResp({ status: 'ok' });
+};
+
+vm.runInNewContext(code, sandbox);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Verify initial load populated fields
+  if (getEl('ext-twitch-client-id').value !== 'saved-tw-cid') throw new Error('initial twitch cid mismatch');
+  if (getEl('ext-yt-client-id').value !== 'saved-yt-cid') throw new Error('initial yt cid mismatch');
+
+  // 1. Run Twitch connection test -> OK
+  getEl('btn-ext-twitch-test').dispatch('click');
+  pendingResolvers.shift()(makeJsonResp({
+    ok: true,
+    stages: { credentials_configured: true, oauth_authorized: true, api_ok: true },
+    message: 'API 疎通 OK（@streamer）',
+  }));
+  await new Promise((r) => setImmediate(r));
+  if (!getEl('stage-twitch-api').textContent.includes('OK')) {
+    throw new Error('expected stage-twitch-api OK, got: ' + getEl('stage-twitch-api').textContent);
+  }
+
+  // 2. User edits unsaved Twitch secret & YouTube client_id, then window.focus fires
+  getEl('ext-twitch-client-secret').value = 'unsaved-secret-draft';
+  getEl('ext-twitch-client-secret').dispatch('input');
+  getEl('ext-yt-client-id').value = 'unsaved-yt-cid';
+  getEl('ext-yt-client-id').dispatch('input');
+
+  window.dispatch('focus');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  if (getEl('ext-twitch-client-secret').value !== 'unsaved-secret-draft') {
+    throw new Error('focus overwrote unsaved twitch secret!');
+  }
+  if (getEl('ext-yt-client-id').value !== 'unsaved-yt-cid') {
+    throw new Error('focus overwrote unsaved yt client_id!');
+  }
+  if (!getEl('stage-twitch-api').textContent.includes('OK')) {
+    throw new Error('focus rewound stage-twitch-api pill: ' + getEl('stage-twitch-api').textContent);
+  }
+
+  // 3. Epoch guard: two overlapping Twitch connection tests; older resolves AFTER newer
+  getEl('btn-ext-twitch-test').dispatch('click'); // req 1 (older)
+  getEl('btn-ext-twitch-test').dispatch('click'); // req 2 (newer)
+  const resolveOlder = pendingResolvers.shift();
+  const resolveNewer = pendingResolvers.shift();
+
+  // Newer resolves first with OK
+  resolveNewer(makeJsonResp({
+    ok: true,
+    stages: { credentials_configured: true, oauth_authorized: true, api_ok: true },
+    message: 'NEWER_OK',
+  }));
+  await new Promise((r) => setImmediate(r));
+
+  // Older resolves later with error -> MUST be ignored!
+  resolveOlder(makeJsonResp({
+    ok: false,
+    stages: { credentials_configured: true, oauth_authorized: false, api_ok: false },
+    error_category: 'auth_error',
+    error_label: 'OLD_STALE_ERR',
+    message: 'OLD_STALE_ERR',
+  }));
+  await new Promise((r) => setImmediate(r));
+
+  if (!getEl('stage-twitch-api').textContent.includes('OK')) {
+    throw new Error('stale older response overwrote newer OK pill: ' + getEl('stage-twitch-api').textContent);
+  }
+  console.log('ADMIN_JS_BEHAVIOR_OK');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness, admin_js_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"admin.js behavior test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("ADMIN_JS_BEHAVIOR_OK", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -620,15 +620,10 @@ def stop_optional_modules():
 
 
 def _settings_guide():
-    """設定変更の入口の案内文 (OAuth エラー画面用)。
-
-    フル構成では Controller の設定モーダルが入口だが、CommentViewer
-    パッケージ構成 (Controller 系モジュール無効時) には Controller が
-    存在しないため、設定ファイル twitch_config.json を案内する。
-    """
+    """設定変更の入口の案内文 (OAuth エラー画面用)。"""
     if _CONTROLLER_ENABLED:
-        return "Controller の「⚙️ Twitch設定」"
-    return "twitch_config.json"
+        return "Controller の「⚙️ Twitch設定」または統合管理画面 (/admin/#integrations) "
+    return "統合管理画面 (/admin/#integrations) "
 
 
 def _oauth_retry_guide_prefix():
@@ -638,8 +633,8 @@ def _oauth_retry_guide_prefix():
     チャンネル不一致は「認可をやり直してください」(従来文言をそのまま維持する)。
     """
     if _CONTROLLER_ENABLED:
-        return "Controller の「⚙️ Twitch設定」または CommentViewer 管理ページ (/CommentViewer/settings.html) から"
-    return "CommentViewer の管理ページ (/CommentViewer/settings.html) にある認可ボタンから"
+        return "Controller の「⚙️ Twitch設定」または統合管理画面 (/admin/#integrations) から"
+    return "統合管理画面 (/admin/#integrations) にある認可ボタンから"
 
 
 _comment_viewer_status_lock = threading.Lock()
@@ -1159,9 +1154,18 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
     def _all_origins(self):
         if hasattr(self.headers, "get_all"):
             vals = self.headers.get_all("Origin") or []
-            return [str(v).strip() for v in vals if v is not None]
-        raw = self.headers.get("Origin")
-        return [str(raw).strip()] if raw else []
+        else:
+            raw = self.headers.get("Origin")
+            vals = [raw] if raw is not None else []
+        origins = []
+        for v in vals:
+            if v is None:
+                continue
+            for part in str(v).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    origins.append(cleaned)
+        return origins
 
     def _is_null_origin(self):
         return any(o.lower() == "null" for o in self._all_origins())
@@ -2027,11 +2031,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         save_twitch_config({
                             "access_token": t_data.get("access_token", ""),
                             "refresh_token": t_data.get("refresh_token", "")
-                        })
+                        }, raise_on_error=True)
                         self.send_html("""
                         <html><body style="background:#111216;color:#10b981;font-family:sans-serif;padding:32px;text-align:center;">
                         <h2>✅ Twitch 全スコープ認可＆トークン保存が完了しました！</h2>
-                        <p style="color:#cbd5e1;">このタブを閉じて、Controller または CommentViewer に戻ってください。</p>
+                        <p style="color:#cbd5e1;">このタブを閉じて、統合管理画面（<code>/admin/#integrations</code>）に戻ってください。</p>
                         <script>
                           try {
                             const bc = new BroadcastChannel('obs_widgets_twitch_auth_v1');
@@ -2159,7 +2163,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ ローカルブラウザ専用です</h3>
-                <p style="color:#cbd5e1;">YouTube の Google 認可はサーバーを動かしている Mac 上のブラウザ（<code>http://localhost:8080/CommentViewer/settings.html</code>）から実行してください。</p>
+                <p style="color:#cbd5e1;">YouTube の Google 認可はサーバーを動かしている PC 上のブラウザ（<code>http://localhost:8080/admin/#integrations</code>）から実行してください。</p>
                 </body></html>
                 """, 403)
                 return
@@ -2170,7 +2174,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ クライアント設定が見つかりません</h3>
                 <p style="color:#cbd5e1;">{msg}</p>
-                <p style="color:#94a3b8;">統合管理画面（<code>/Admin/</code> → 外部連携）からクライアント JSON（<code>youtube_api_client_secret.json</code>）または Client ID / Secret を保存してからやり直してください。</p>
+                <p style="color:#94a3b8;">統合管理画面（<code>/admin/#integrations</code>）からクライアント JSON（<code>youtube_api_client_secret.json</code>）または Client ID / Secret を保存してからやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2184,7 +2188,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ クライアント設定が見つかりません</h3>
                 <p style="color:#cbd5e1;">{msg}</p>
-                <p style="color:#94a3b8;">統合管理画面（<code>/Admin/</code> → 外部連携）からクライアント JSON（<code>youtube_api_client_secret.json</code>）または Client ID / Secret を保存してからやり直してください。</p>
+                <p style="color:#94a3b8;">統合管理画面（<code>/admin/#integrations</code>）からクライアント JSON（<code>youtube_api_client_secret.json</code>）または Client ID / Secret を保存してからやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2223,7 +2227,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ 認可の検証に失敗しました</h3>
-                <p style="color:#cbd5e1;">認可フローの state が一致しないか有効期限切れです。CommentViewer 管理ページからやり直してください。</p>
+                <p style="color:#cbd5e1;">認可フローの state が一致しないか有効期限切れです。統合管理画面（<code>/admin/#integrations</code>）からやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2257,7 +2261,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             <html><body style="background:#111216;color:#10b981;font-family:sans-serif;padding:32px;text-align:center;">
             <h2>✅ YouTube 枠作成用 Google 認可が完了しました！</h2>
             <p style="color:#cbd5e1;">認可チャンネル: <strong>{safe_ch}</strong></p>
-            <p style="color:#94a3b8;">このタブを閉じて CommentViewer 管理ページに戻ってください。</p>
+            <p style="color:#94a3b8;">このタブを閉じて統合管理画面（<code>/admin/#integrations</code>）に戻ってください。</p>
             <script>
               try {{
                 const bc = new BroadcastChannel('obs_widgets_youtube_auth_v1');
@@ -2319,7 +2323,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ ローカルブラウザ専用です</h3>
-                <p style="color:#cbd5e1;">ツイキャスの認可はサーバーを動かしている PC 上のブラウザ（<code>http://localhost:8080/CommentViewer/settings.html</code>）から実行してください。</p>
+                <p style="color:#cbd5e1;">ツイキャスの認可はサーバーを動かしている PC 上のブラウザ（<code>http://localhost:8080/admin/#integrations</code>）から実行してください。</p>
                 </body></html>
                 """, 403)
                 return
@@ -2339,7 +2343,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ ツイキャスの Client ID / Client Secret が未設定です</h3>
-                <p style="color:#cbd5e1;">統合管理画面（<code>/Admin/</code> → 外部連携）で <code>twitcasting_client_id</code> と <code>twitcasting_client_secret</code> を保存してからやり直してください。</p>
+                <p style="color:#cbd5e1;">統合管理画面（<code>/admin/#integrations</code>）で <code>twitcasting_client_id</code> と <code>twitcasting_client_secret</code> を保存してからやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2378,7 +2382,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ 認可の検証に失敗しました</h3>
-                <p style="color:#cbd5e1;">認可フローの state が一致しないか有効期限切れです。CommentViewer 管理ページからやり直してください。</p>
+                <p style="color:#cbd5e1;">認可フローの state が一致しないか有効期限切れです。統合管理画面（<code>/admin/#integrations</code>）からやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2397,7 +2401,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ ツイキャスの Client ID / Client Secret が未設定です</h3>
-                <p style="color:#cbd5e1;"><code>twitch_config.json</code> の設定を確認してください。</p>
+                <p style="color:#cbd5e1;">統合管理画面（<code>/admin/#integrations</code>）で設定を確認してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2440,7 +2444,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 except ValueError:
                     pass
             try:
-                save_twitch_config(save_payload)
+                save_twitch_config(save_payload, raise_on_error=True)
             except ConfigCorruptError:
                 self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
@@ -2448,6 +2452,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 <p style="color:#cbd5e1;"><code>twitch_config.json</code> を修正してから再度認可を実行してください。</p>
                 </body></html>
                 """, 409)
+                return
+            except Exception:
+                self.send_html("""
+                <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
+                <h3>⚠️ トークンの保存に失敗しました</h3>
+                <p style="color:#cbd5e1;">設定ファイル (<code>twitch_config.json</code>) の書き込みに失敗しました。ディスク容量やアクセス権を確認してから再度認可を実行してください。</p>
+                </body></html>
+                """, 500)
                 return
             if _TWITCASTING_MANAGER is not None:
                 _TWITCASTING_MANAGER.force_reconnect()
@@ -2457,7 +2469,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             <html><body style="background:#111216;color:#10b981;font-family:sans-serif;padding:32px;text-align:center;">
             <h2>✅ ツイキャス認可＆トークン保存が完了しました！</h2>
             <p style="color:#cbd5e1;">アカウント: <strong>{display_account}</strong></p>
-            <p style="color:#94a3b8;">このタブを閉じて CommentViewer 管理ページに戻ってください。</p>
+            <p style="color:#94a3b8;">このタブを閉じて統合管理画面（<code>/admin/#integrations</code>）に戻ってください。</p>
             <script>
               try {{
                 const bc = new BroadcastChannel('obs_widgets_twitcasting_auth_v1');
@@ -3600,7 +3612,15 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     if len(cleaned_val) > 512:
                         self.send_json({"error": f"{cred_key} が長すぎます（512文字以内）"}, 400)
                         return
+                    if cleaned_val.upper().startswith("YOUR_"):
+                        self.send_json({"error": f"{cred_key} にプレースホルダ値 (YOUR_...) は指定できません"}, 400)
+                        return
                     req_data[cred_key] = cleaned_val
+            for ph_key in ("access_token", "refresh_token", "obs_password", "broadcaster_id", "channel_name"):
+                if ph_key in req_data and isinstance(req_data[ph_key], str):
+                    if req_data[ph_key].strip().upper().startswith("YOUR_"):
+                        self.send_json({"error": f"{ph_key} にプレースホルダ値 (YOUR_...) は指定できません"}, 400)
+                        return
             if "twitcasting_user_id" in req_data:
                 try:
                     if req_data["twitcasting_user_id"] is None:
@@ -3622,9 +3642,19 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         self.send_json({"error": str(exc)}, 400)
                         return
             try:
-                config = save_twitch_config(req_data, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+                config = save_twitch_config(
+                    req_data,
+                    allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS,
+                    raise_on_error=True,
+                )
             except ConfigCorruptError:
                 self._send_config_corrupt_error()
+                return
+            except Exception:
+                self.send_json(
+                    {"error": "設定ファイルの保存に失敗しました。ディスク容量やアクセス権を確認してください。"},
+                    500,
+                )
                 return
             if isinstance(vs_in, dict):
                 global _viewer_settings_seq
@@ -3876,23 +3906,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Not Found"}, 404)
                 return
             save_payload = {}
-            for cred_key in ("client_id", "client_secret", "twitcasting_client_id", "twitcasting_client_secret"):
-                if cred_key in req_data:
-                    raw_val = req_data[cred_key]
-                    if raw_val is None:
-                        req_data[cred_key] = ""
-                        continue
-                    if not isinstance(raw_val, str):
-                        self.send_json({"error": f"{cred_key} は文字列で指定してください"}, 400)
-                        return
-                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_val):
-                        self.send_json({"error": f"{cred_key} に制御文字は使用できません"}, 400)
-                        return
-                    cleaned_val = raw_val.strip()
-                    if len(cleaned_val) > 512:
-                        self.send_json({"error": f"{cred_key} が長すぎます（512文字以内）"}, 400)
-                        return
-                    req_data[cred_key] = cleaned_val
             if "twitcasting_user_id" in req_data:
                 raw_uid = req_data["twitcasting_user_id"]
                 if raw_uid is None:
@@ -3905,9 +3918,19 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         return
             if save_payload:
                 try:
-                    save_twitch_config(save_payload, allow_empty_keys=("twitcasting_user_id",))
+                    save_twitch_config(
+                        save_payload,
+                        allow_empty_keys=("twitcasting_user_id",),
+                        raise_on_error=True,
+                    )
                 except ConfigCorruptError:
                     self._send_config_corrupt_error()
+                    return
+                except Exception:
+                    self.send_json(
+                        {"error": "設定ファイルの保存に失敗しました。ディスク容量やアクセス権を確認してください。"},
+                        500,
+                    )
                     return
             _TWITCASTING_MANAGER.force_reconnect()
             self.send_json({"status": "reconnecting", **save_payload})
