@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>配信ウィジェット 統合管理画面</title>
+  <link rel="stylesheet" href="css/admin.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1>配信ウィジェット 管理画面</h1>
+        <span id="server-status-badge" class="pill pill-muted">確認中...</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-open-wizard" type="button" class="btn btn-secondary">ウィザード</button>
+        <a id="link-controller" class="btn btn-ghost" href="/Controller/" hidden>コントローラー</a>
+        <button id="btn-toggle-token" type="button" class="btn btn-ghost" hidden>トークン</button>
+      </div>
+    </header>
+
+    <section id="config-error-banner" class="alert alert-err" role="alert" hidden>
+      <strong>設定ファイル (data/twitch_config.json) を読み込めませんでした</strong>
+      <p id="config-error-detail"></p>
+    </section>
+
+    <section id="token-panel" class="card token-panel" hidden>
+      <div class="token-row">
+        <div>
+          <strong>API トークン入力（LAN 端末向け）</strong>
+          <p class="hint">別端末から設定を保存するには、サーバー側の API トークンを入力してください。</p>
+        </div>
+        <div class="inline-controls">
+          <input id="api-token-input" type="password" autocomplete="off" placeholder="API トークン">
+          <button id="btn-save-token" type="button" class="btn btn-primary">適用</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="toast-banner" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- 初回セットアップウィザード -->
+    <section id="wizard-section" class="card wizard-card" hidden aria-labelledby="wizard-title">
+      <div class="wizard-head">
+        <div>
+          <h2 id="wizard-title">初回セットアップウィザード</h2>
+          <p class="hint">使う機能を選んで OBS 接続と基本設定をまとめて準備できます。使わない機能も後からいつでも有効化できます。</p>
+        </div>
+        <button id="btn-close-wizard" type="button" class="btn btn-ghost">閉じる</button>
+      </div>
+
+      <ol class="wizard-steps" id="wizard-step-bar">
+        <li class="step-item active" data-step="1"><span class="step-num">1</span><span>機能選択</span></li>
+        <li class="step-item" data-step="2"><span class="step-num">2</span><span>OBS 接続</span></li>
+        <li class="step-item" data-step="3"><span class="step-num">3</span><span>基本設定</span></li>
+        <li class="step-item" data-step="4"><span class="step-num">4</span><span>OBS 登録</span></li>
+      </ol>
+
+      <!-- Step 1: 機能選択 -->
+      <div class="wizard-pane" data-wizard-pane="1">
+        <h3 class="pane-title">1. 使いたい機能を選んでください</h3>
+        <div class="wizard-group">
+          <div class="group-heading">
+            <span class="badge badge-free">登録不要</span>
+            <span>アカウント登録なしですぐ使える機能</span>
+          </div>
+          <div id="wizard-widgets-free" class="wizard-widget-grid"></div>
+        </div>
+        <div class="wizard-group">
+          <div class="group-heading">
+            <span class="badge badge-ext">外部連携が必要</span>
+            <span>配信プラットフォーム等の設定が必要な機能</span>
+          </div>
+          <div id="wizard-widgets-ext" class="wizard-widget-grid"></div>
+        </div>
+        <div class="wizard-footer">
+          <span class="hint">ここで選ばなかった機能も、管理画面トップから後から有効化できます。</span>
+          <div class="inline-controls">
+            <button id="btn-wiz-next-1" type="button" class="btn btn-primary">次へ（OBS 接続テスト）</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 2: OBS 接続テスト -->
+      <div class="wizard-pane" data-wizard-pane="2" hidden>
+        <h3 class="pane-title">2. OBS WebSocket 接続テスト</h3>
+        <p class="hint">OBS の「ツール → WebSocket サーバー設定」でサーバーを有効にして接続を確認します（時計など単体機能のみ使う場合はスキップできます）。</p>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="wiz-obs-port">OBS WebSocket ポート</label>
+            <input id="wiz-obs-port" type="number" min="1" max="65535" value="4455">
+          </div>
+          <div class="field">
+            <label for="wiz-obs-password">OBS WebSocket パスワード</label>
+            <input id="wiz-obs-password" type="password" autocomplete="off" placeholder="パスワード未設定の場合は空欄">
+            <span id="wiz-obs-pw-hint" class="hint"></span>
+          </div>
+        </div>
+        <div class="inline-controls">
+          <button id="btn-wiz-obs-test" type="button" class="btn btn-primary">接続テストを実行</button>
+          <button id="btn-wiz-obs-save" type="button" class="btn btn-secondary">ポート・パスワードを保存</button>
+        </div>
+        <div id="wiz-obs-result" class="obs-result" hidden></div>
+        <div class="wizard-footer">
+          <button id="btn-wiz-prev-2" type="button" class="btn btn-ghost">戻る</button>
+          <div class="inline-controls">
+            <button id="btn-wiz-skip-2" type="button" class="btn btn-ghost">スキップ</button>
+            <button id="btn-wiz-next-2" type="button" class="btn btn-primary">次へ（基本設定）</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 3: 基本初期設定 -->
+      <div class="wizard-pane" data-wizard-pane="3" hidden>
+        <h3 class="pane-title">3. 基本初期設定（任意）</h3>
+        <p class="hint">配信者名やチャンネル名を入力すると、対応する機能に自動で引き継がれます。空欄のまま次へ進むこともできます。</p>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="wiz-streamer-name">配信者名</label>
+            <input id="wiz-streamer-name" type="text" maxlength="100" placeholder="例: あなたの配信名">
+          </div>
+          <div class="field">
+            <label for="wiz-channel-name">Twitch チャンネル名</label>
+            <input id="wiz-channel-name" type="text" maxlength="100" placeholder="例: your_channel">
+          </div>
+          <div class="field">
+            <label for="wiz-youtube-handle">YouTube ハンドル</label>
+            <input id="wiz-youtube-handle" type="text" maxlength="100" placeholder="例: @your_channel">
+          </div>
+        </div>
+        <div class="wizard-footer">
+          <button id="btn-wiz-prev-3" type="button" class="btn btn-ghost">戻る</button>
+          <div class="inline-controls">
+            <button id="btn-wiz-next-3" type="button" class="btn btn-primary">保存して次へ（OBS 登録ガイド）</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 4: OBS ブラウザソース登録ガイド -->
+      <div class="wizard-pane" data-wizard-pane="4" hidden>
+        <h3 class="pane-title">4. OBS ブラウザソース登録ガイド</h3>
+        <p class="hint">OBS の「ソース → ＋ → ブラウザ」を追加し、下の URL と推奨サイズ（幅・高さ）を設定してください。</p>
+        <div id="wizard-obs-guide-list" class="guide-list"></div>
+        <div class="wizard-footer">
+          <button id="btn-wiz-prev-4" type="button" class="btn btn-ghost">戻る</button>
+          <div class="inline-controls">
+            <button id="btn-wiz-finish" type="button" class="btn btn-primary">セットアップを完了して管理画面へ</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- メインナビゲーション -->
+    <nav class="tab-bar" role="tablist" aria-label="管理画面セクション">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="dashboard">ダッシュボード</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="styles">見た目設定</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="ticker">お知らせバー</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="common">共通設定</button>
+    </nav>
+
+    <!-- タブ 1: ダッシュボード＆機能一覧 -->
+    <main id="tab-dashboard" class="tab-pane active">
+      <section class="card summary-card">
+        <div class="summary-main">
+          <div>
+            <h2>機能一覧</h2>
+            <p class="hint">各機能のオン／オフ切替、詳細設定ページへの移動、OBS ブラウザソース URL のコピーができます。初回ウィザードで使わなかった機能もここからいつでも有効化できます。</p>
+          </div>
+          <div class="summary-actions">
+            <span id="enabled-count-badge" class="pill pill-accent">有効: 0 / 9</span>
+            <button id="btn-rerun-wizard" type="button" class="btn btn-secondary">ウィザードを再実行</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="widget-cards-grid" class="widget-grid" aria-label="機能一覧"></section>
+    </main>
+
+    <!-- タブ 2: 見た目設定（フェーズ1: 時計・お知らせバー・スタンプ演出・コメント＆リスナー管理） -->
+    <section id="tab-styles" class="tab-pane" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>見た目設定（即時反映）</h2>
+            <p class="hint">保存すると OBS のソースを再読み込みせず数秒以内に反映されます。設定は <code>data/twitch_config.json</code> に保存されます。</p>
+          </div>
+          <div class="inline-controls">
+            <button id="btn-style-reset" type="button" class="btn btn-ghost">初期値に戻す</button>
+            <button id="btn-style-save" type="button" class="btn btn-primary">見た目を保存・即時反映</button>
+          </div>
+        </div>
+
+        <div class="style-selector" role="tablist" aria-label="見た目設定対象">
+          <button type="button" class="chip-btn active" data-style-widget="clock">時計</button>
+          <button type="button" class="chip-btn" data-style-widget="ticker">お知らせバー</button>
+          <button type="button" class="chip-btn" data-style-widget="stamp_alert">スタンプ演出</button>
+          <button type="button" class="chip-btn" data-style-widget="comment_viewer">コメント＆リスナー管理</button>
+        </div>
+
+        <div class="style-editor-layout">
+          <div class="style-controls">
+            <div class="field">
+              <label>プリセット</label>
+              <div id="style-preset-buttons" class="preset-row"></div>
+            </div>
+
+            <div id="style-fields-container" class="form-grid-2"></div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="style-custom-css">カスタム CSS（上級者向け）</label>
+                <span id="style-css-count" class="hint">0 / 4000</span>
+              </div>
+              <textarea id="style-custom-css" rows="4" maxlength="4000" placeholder="例: .clock-card { letter-spacing: 0.08em; }"></textarea>
+              <span class="hint">セキュリティのため <code>@import</code>・<code>url(...)</code>・<code>expression(...)</code> 等は使用できません。</span>
+            </div>
+          </div>
+
+          <div class="style-preview-box">
+            <div class="preview-header">
+              <span class="preview-label">簡易プレビュー</span>
+              <a id="link-preview-open" class="btn btn-sm btn-ghost" href="/Clock/Date.html" target="_blank" rel="noopener">実画面を開く</a>
+            </div>
+            <div id="style-preview-stage" class="preview-stage"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- タブ 3: お知らせバー編集 -->
+    <section id="tab-ticker" class="tab-pane" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>お知らせバー編集</h2>
+            <p class="hint">配信画面に流すテキスト・スクロール速度・定型文プリセットをここで編集・即時反映できます。</p>
+          </div>
+          <a class="btn btn-ghost" href="/Ticker/info.html" target="_blank" rel="noopener">表示画面を開く</a>
+        </div>
+
+        <div class="field">
+          <label for="ticker-text-input">現在表示するテキスト</label>
+          <textarea id="ticker-text-input" rows="2" maxlength="500" placeholder="配信へようこそ！コメントはお気軽にどうぞ"></textarea>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="ticker-speed-range">スクロール速度: <strong id="ticker-speed-label">80</strong> px/秒</label>
+            <input id="ticker-speed-range" type="range" min="20" max="240" step="5" value="80">
+          </div>
+          <div class="field align-end">
+            <button id="btn-ticker-apply" type="button" class="btn btn-primary">テキスト・速度を即時反映して保存</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="card-head">
+          <div>
+            <h3>定型文プリセット</h3>
+            <p class="hint">よく使うメッセージを登録しておくと、ワンクリックで切り替えられます。</p>
+          </div>
+          <div class="inline-controls">
+            <button id="btn-ticker-add-preset" type="button" class="btn btn-secondary">＋ プリセット追加</button>
+            <button id="btn-ticker-save-presets" type="button" class="btn btn-primary">プリセットを保存</button>
+          </div>
+        </div>
+
+        <div id="ticker-presets-list" class="preset-editor-list"></div>
+      </div>
+    </section>
+
+    <!-- タブ 4: 共通設定 -->
+    <section id="tab-common" class="tab-pane" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>OBS 接続・共通設定</h2>
+            <p class="hint">設定は <code>data/twitch_config.json</code> に保存されます。ファイルを直接手編集する必要はありません。</p>
+          </div>
+          <button id="btn-common-save" type="button" class="btn btn-primary">共通設定を保存</button>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="common-obs-port">OBS WebSocket ポート</label>
+            <input id="common-obs-port" type="number" min="1" max="65535" value="4455">
+          </div>
+          <div class="field">
+            <label for="common-obs-password">OBS WebSocket パスワード</label>
+            <input id="common-obs-password" type="password" autocomplete="off" placeholder="変更する場合のみ入力">
+            <span id="common-obs-pw-status" class="hint"></span>
+          </div>
+          <div class="field">
+            <label for="common-streamer-name">配信者名</label>
+            <input id="common-streamer-name" type="text" maxlength="100" placeholder="例: 配信者名">
+          </div>
+          <div class="field">
+            <label for="common-channel-name">Twitch チャンネル名</label>
+            <input id="common-channel-name" type="text" maxlength="100" placeholder="例: your_channel">
+          </div>
+          <div class="field">
+            <label for="common-youtube-handle">YouTube ハンドル</label>
+            <input id="common-youtube-handle" type="text" maxlength="100" placeholder="例: @your_channel">
+          </div>
+        </div>
+
+        <div class="inline-controls">
+          <button id="btn-common-obs-test" type="button" class="btn btn-secondary">OBS 接続テスト</button>
+        </div>
+        <div id="common-obs-result" class="obs-result" hidden></div>
+      </div>
+
+      <div class="card">
+        <h2>各機能の詳細設定ページ</h2>
+        <p class="hint">既存の詳細設定ページもそのまま利用できます。</p>
+        <div class="settings-links-grid">
+          <a class="link-card" href="/CommentViewer/settings.html">
+            <strong>コメント＆リスナー管理 設定</strong>
+            <span>読み上げ・翻訳・リスナー台帳・配信情報</span>
+          </a>
+          <a class="link-card" href="/PngTuber/settings.html">
+            <strong>PNGアバター 設定</strong>
+            <span>アバター画像・口パクしきい値・対象マイク</span>
+          </a>
+          <a class="link-card" href="/VoiceCommand/settings.html">
+            <strong>音声コマンド 設定</strong>
+            <span>ウェイクワード・音量・シーン操作マッピング</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="../shared/api-token.js"></script>
+  <script src="../shared/widget-style.js"></script>
+  <script src="js/admin.js"></script>
+</body>
+</html>

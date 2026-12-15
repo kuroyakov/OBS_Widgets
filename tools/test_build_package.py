@@ -56,6 +56,7 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
             "shared/env-config.example.local.js",
             "shared/obs-client.js",
             "shared/page-ready.js",
+            "shared/widget-style.js",
             "twitch-audio-panner/manifest.json",
             "twitch-audio-panner/generate_icons.py",
             ".github/workflows/checks.yml",

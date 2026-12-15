@@ -247,4 +247,10 @@
   setInterval(syncServerTicker, 3000);
   setTimeout(syncServerTicker, 1500);
 
+  if (window.OBSWidgetStyle && typeof window.OBSWidgetStyle.initWidgetStyleSync === 'function') {
+    window.OBSWidgetStyle.initWidgetStyleSync('ticker', {
+      onApplied: () => applyConstantSpeed()
+    });
+  }
+
 })();

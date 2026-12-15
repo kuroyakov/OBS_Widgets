@@ -12,6 +12,7 @@ import stat
 import sys
 import copy
 import json
+import math
 import secrets
 import shutil
 import tempfile
@@ -690,6 +691,140 @@ MAX_OBS_NAME_KEY_LEN = 64
 MAX_OBS_NAME_VALUE_LEN = 200
 MAX_STREAMER_NAME_LEN = 100
 MAX_OBS_PASSWORD_LEN = 256
+MAX_CUSTOM_CSS_LEN = 4000
+MAX_TICKER_TEXT_LEN = 500
+MAX_TICKER_PRESETS = 20
+MAX_TICKER_PRESET_LABEL_LEN = 40
+MAX_TICKER_BADGE_LEN = 24
+
+KNOWN_WIDGET_IDS = (
+    "comment_viewer",
+    "png_avatar",
+    "voice_command",
+    "screen_share_annotate",
+    "clock",
+    "ticker",
+    "stamp_alert",
+    "midi_keyboard",
+    "end_roll",
+)
+
+DEFAULT_ENABLED_WIDGETS = {
+    "comment_viewer": True,
+    "png_avatar": False,
+    "voice_command": False,
+    "screen_share_annotate": False,
+    "clock": True,
+    "ticker": True,
+    "stamp_alert": False,
+    "midi_keyboard": False,
+    "end_roll": False,
+}
+
+WIDGET_STYLE_KEYS = ("clock", "ticker", "stamp_alert", "comment_viewer")
+
+DEFAULT_WIDGET_STYLES = {
+    "clock": {
+        "preset": "default",
+        "text_color": "#ffffff",
+        "accent_color": "#ffffff",
+        "bg_color": "#12121a",
+        "bg_opacity": 0.82,
+        "date_font_size": 28,
+        "time_font_size": 46,
+        "border_radius": 14,
+        "position": "center",
+        "custom_css": "",
+    },
+    "ticker": {
+        "preset": "default",
+        "text_color": "#ffffff",
+        "accent_color": "#a970ff",
+        "bg_color": "#0f0f14",
+        "bg_opacity": 0.75,
+        "font_size": 46,
+        "bar_height": 56,
+        "position": "bottom",
+        "badge_text": "INFO",
+        "custom_css": "",
+    },
+    "stamp_alert": {
+        "preset": "default",
+        "stamp_size": 130,
+        "stop_left": 60,
+        "position": "left",
+        "duration_sec": 6.2,
+        "shadow_opacity": 0.85,
+        "custom_css": "",
+    },
+    "comment_viewer": {
+        "preset": "default",
+        "font_size": 18,
+        "text_color": "#ffffff",
+        "bg_color": "#0f172a",
+        "bg_opacity": 0.78,
+        "accent_color": "#a855f7",
+        "custom_css": "",
+    },
+}
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_DANGEROUS_CSS_PATTERNS = (
+    re.compile(r"@\s*import\b", re.IGNORECASE),
+    re.compile(r"\burl\s*\(", re.IGNORECASE),
+    re.compile(r"\bexpression\s*\(", re.IGNORECASE),
+    re.compile(r"\bjavascript\s*:", re.IGNORECASE),
+    re.compile(r"\bvbscript\s*:", re.IGNORECASE),
+    re.compile(r"\bbehavior\s*:", re.IGNORECASE),
+    re.compile(r"-moz-binding\s*:", re.IGNORECASE),
+    re.compile(r"<\s*/\s*style", re.IGNORECASE),
+    re.compile(r"<\s*script", re.IGNORECASE),
+)
+
+_WIDGET_STYLE_SCHEMAS = {
+    "clock": {
+        "preset": ("enum", ("default", "minimal", "neon", "pastel")),
+        "text_color": ("color",),
+        "accent_color": ("color",),
+        "bg_color": ("color",),
+        "bg_opacity": ("float", 0.0, 1.0),
+        "date_font_size": ("int", 12, 96),
+        "time_font_size": ("int", 16, 140),
+        "border_radius": ("int", 0, 48),
+        "position": ("enum", ("center", "top-left", "top-right", "bottom-left", "bottom-right")),
+        "custom_css": ("css",),
+    },
+    "ticker": {
+        "preset": ("enum", ("default", "minimal", "neon", "warm")),
+        "text_color": ("color",),
+        "accent_color": ("color",),
+        "bg_color": ("color",),
+        "bg_opacity": ("float", 0.0, 1.0),
+        "font_size": ("int", 16, 96),
+        "bar_height": ("int", 32, 140),
+        "position": ("enum", ("bottom", "top")),
+        "badge_text": ("str", MAX_TICKER_BADGE_LEN),
+        "custom_css": ("css",),
+    },
+    "stamp_alert": {
+        "preset": ("enum", ("default", "compact", "big", "minimal")),
+        "stamp_size": ("int", 48, 360),
+        "stop_left": ("int", 0, 600),
+        "position": ("enum", ("left", "right")),
+        "duration_sec": ("float", 2.0, 15.0),
+        "shadow_opacity": ("float", 0.0, 1.0),
+        "custom_css": ("css",),
+    },
+    "comment_viewer": {
+        "preset": ("enum", ("default", "comic")),
+        "font_size": ("int", 12, 48),
+        "text_color": ("color",),
+        "bg_color": ("color",),
+        "bg_opacity": ("float", 0.0, 1.0),
+        "accent_color": ("color",),
+        "custom_css": ("css",),
+    },
+}
 
 
 def _has_control_chars(text):
@@ -771,8 +906,176 @@ def validate_obs_password(value, *, max_len=MAX_OBS_PASSWORD_LEN):
     return value
 
 
+def _has_css_control_chars(text):
+    return any((ord(ch) < 0x20 and ch not in ("\n", "\r", "\t")) or ord(ch) == 0x7F for ch in text)
+
+
+def validate_hex_color(value, field_name):
+    """16進カラーコード (#RGB または #RRGGBB) を検証し小文字 #rrggbb に正規化する。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} は #RRGGBB 形式の文字列で指定してください")
+    cleaned = value.strip()
+    if not _HEX_COLOR_RE.match(cleaned):
+        raise ValueError(f"{field_name} は #RGB または #RRGGBB 形式で指定してください")
+    if len(cleaned) == 4:
+        return "#" + "".join(ch * 2 for ch in cleaned[1:]).lower()
+    return cleaned.lower()
+
+
+def validate_custom_css(value, field_name="custom_css"):
+    """カスタム CSS を型・長さ・制御文字・危険構文について検証する。"""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} は文字列で指定してください")
+    if _has_css_control_chars(value):
+        raise ValueError(f"{field_name} に制御文字は使用できません")
+    if len(value) > MAX_CUSTOM_CSS_LEN:
+        raise ValueError(f"{field_name} は {MAX_CUSTOM_CSS_LEN} 文字以内で指定してください")
+    for pat in _DANGEROUS_CSS_PATTERNS:
+        if pat.search(value):
+            raise ValueError(f"{field_name} に許可されていない構文が含まれています")
+    return value
+
+
+def validate_wizard_completed(value):
+    """wizard_completed を厳密な真偽値として検証する (文字列 'false' 等を拒否)。"""
+    if not isinstance(value, bool):
+        raise ValueError("wizard_completed は真偽値 (true/false) で指定してください")
+    return value
+
+
+def validate_enabled_widgets(value):
+    """enabled_widgets マップを検証する (未知ID・非bool値を拒否)。"""
+    if not isinstance(value, dict):
+        raise ValueError("enabled_widgets は JSON オブジェクトで指定してください")
+    normalized = {}
+    known_set = frozenset(KNOWN_WIDGET_IDS)
+    for k, v in value.items():
+        if not isinstance(k, str) or k not in known_set:
+            raise ValueError(f"enabled_widgets に未知の機能IDが含まれています: {k}")
+        if not isinstance(v, bool):
+            raise ValueError(f"enabled_widgets.{k} は真偽値 (true/false) で指定してください")
+        normalized[k] = v
+    return normalized
+
+
+def _validate_single_style_field(widget_key, key, raw_val, spec):
+    field_name = f"widget_styles.{widget_key}.{key}"
+    kind = spec[0]
+    if kind == "color":
+        return validate_hex_color(raw_val, field_name)
+    if kind == "enum":
+        allowed = spec[1]
+        if not isinstance(raw_val, str) or raw_val not in allowed:
+            raise ValueError(f"{field_name} は {', '.join(allowed)} のいずれかで指定してください")
+        return raw_val
+    if kind == "int":
+        lo, hi = spec[1], spec[2]
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+            raise ValueError(f"{field_name} は整数で指定してください")
+        if raw_val < lo or raw_val > hi:
+            raise ValueError(f"{field_name} は {lo}〜{hi} の範囲で指定してください")
+        return raw_val
+    if kind == "float":
+        lo, hi = spec[1], spec[2]
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise ValueError(f"{field_name} は数値で指定してください")
+        fval = float(raw_val)
+        if not math.isfinite(fval) or fval < lo or fval > hi:
+            raise ValueError(f"{field_name} は {lo}〜{hi} の範囲で指定してください")
+        return round(fval, 3)
+    if kind == "str":
+        max_len = spec[1]
+        if raw_val is None:
+            return ""
+        if not isinstance(raw_val, str):
+            raise ValueError(f"{field_name} は文字列で指定してください")
+        if _has_control_chars(raw_val):
+            raise ValueError(f"{field_name} に制御文字は使用できません")
+        cleaned = raw_val.strip()
+        if len(cleaned) > max_len:
+            raise ValueError(f"{field_name} は {max_len} 文字以内で指定してください")
+        return cleaned
+    if kind == "css":
+        return validate_custom_css(raw_val, field_name)
+    raise ValueError(f"不明な検証ルールです: {field_name}")
+
+
+def validate_widget_styles(value):
+    """widget_styles (clock / ticker / stamp_alert / comment_viewer) を厳密に検証する。"""
+    if not isinstance(value, dict):
+        raise ValueError("widget_styles は JSON オブジェクトで指定してください")
+    normalized = {}
+    for wkey, wval in value.items():
+        if not isinstance(wkey, str) or wkey not in _WIDGET_STYLE_SCHEMAS:
+            raise ValueError(f"widget_styles に未対応のウィジェットが含まれています: {wkey}")
+        if not isinstance(wval, dict):
+            raise ValueError(f"widget_styles.{wkey} は JSON オブジェクトで指定してください")
+        schema = _WIDGET_STYLE_SCHEMAS[wkey]
+        cleaned_w = {}
+        for k, raw_v in wval.items():
+            if not isinstance(k, str) or k not in schema:
+                raise ValueError(f"widget_styles.{wkey} に未対応の項目が含まれています: {k}")
+            cleaned_w[k] = _validate_single_style_field(wkey, k, raw_v, schema[k])
+        normalized[wkey] = cleaned_w
+    return normalized
+
+
+def validate_ticker_speed(value):
+    """お知らせバーのスクロール速度 (px/秒) を検証する。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("ticker_speed は 10〜400 の数値で指定してください")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 10 or fval > 400:
+        raise ValueError("ticker_speed は 10〜400 の範囲で指定してください")
+    return int(round(fval))
+
+
+def validate_current_ticker(value):
+    """お知らせバーの表示テキストを検証する。"""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("current_ticker は文字列で指定してください")
+    if _has_control_chars(value):
+        raise ValueError("current_ticker に制御文字は使用できません")
+    cleaned = value.strip()
+    if len(cleaned) > MAX_TICKER_TEXT_LEN:
+        raise ValueError(f"current_ticker は {MAX_TICKER_TEXT_LEN} 文字以内で指定してください")
+    return cleaned
+
+
+def validate_ticker_presets(value):
+    """お知らせバーの定型文プリセット一覧を検証する。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("ticker_presets は配列で指定してください")
+    if len(value) > MAX_TICKER_PRESETS:
+        raise ValueError(f"ticker_presets は最大 {MAX_TICKER_PRESETS} 件までです")
+    normalized = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ValueError(f"ticker_presets[{idx}] は JSON オブジェクトで指定してください")
+        raw_label = item.get("label", "")
+        raw_msg = item.get("msg", "")
+        if not isinstance(raw_label, str) or not isinstance(raw_msg, str):
+            raise ValueError(f"ticker_presets[{idx}] の label / msg は文字列で指定してください")
+        if _has_control_chars(raw_label) or _has_control_chars(raw_msg):
+            raise ValueError(f"ticker_presets[{idx}] に制御文字は使用できません")
+        label = raw_label.strip()
+        msg = raw_msg.strip()
+        if len(label) > MAX_TICKER_PRESET_LABEL_LEN:
+            raise ValueError(f"ticker_presets[{idx}].label は {MAX_TICKER_PRESET_LABEL_LEN} 文字以内で指定してください")
+        if len(msg) > MAX_TICKER_TEXT_LEN:
+            raise ValueError(f"ticker_presets[{idx}].msg は {MAX_TICKER_TEXT_LEN} 文字以内で指定してください")
+        normalized.append({"label": label, "msg": msg})
+    return normalized
+
+
 def validate_client_obs_config_updates(data):
-    """クライアントからの OBS 共通設定更新を検証・正規化した新しい辞書を返す。"""
+    """クライアントからの OBS 共通設定・管理画面設定更新を検証・正規化した新しい辞書を返す。"""
     if not isinstance(data, dict):
         return data
     validated = dict(data)
@@ -785,6 +1088,18 @@ def validate_client_obs_config_updates(data):
         validated["streamer_name"] = validate_streamer_name(validated["streamer_name"])
     if "obs_password" in validated:
         validated["obs_password"] = validate_obs_password(validated["obs_password"])
+    if "wizard_completed" in validated:
+        validated["wizard_completed"] = validate_wizard_completed(validated["wizard_completed"])
+    if "enabled_widgets" in validated:
+        validated["enabled_widgets"] = validate_enabled_widgets(validated["enabled_widgets"])
+    if "widget_styles" in validated:
+        validated["widget_styles"] = validate_widget_styles(validated["widget_styles"])
+    if "ticker_speed" in validated:
+        validated["ticker_speed"] = validate_ticker_speed(validated["ticker_speed"])
+    if "current_ticker" in validated:
+        validated["current_ticker"] = validate_current_ticker(validated["current_ticker"])
+    if "ticker_presets" in validated:
+        validated["ticker_presets"] = validate_ticker_presets(validated["ticker_presets"])
     return validated
 
 
@@ -820,6 +1135,33 @@ def _normalize_loaded_obs_fields(cfg):
     else:
         cfg["streamer_name"] = ""
 
+    raw_wiz = cfg.get("wizard_completed")
+    cfg["wizard_completed"] = raw_wiz if isinstance(raw_wiz, bool) else False
+
+    merged_enabled = dict(DEFAULT_ENABLED_WIDGETS)
+    raw_enabled = cfg.get("enabled_widgets")
+    if isinstance(raw_enabled, dict):
+        for wkey in KNOWN_WIDGET_IDS:
+            if isinstance(raw_enabled.get(wkey), bool):
+                merged_enabled[wkey] = raw_enabled[wkey]
+    cfg["enabled_widgets"] = merged_enabled
+
+    merged_styles = copy.deepcopy(DEFAULT_WIDGET_STYLES)
+    raw_styles = cfg.get("widget_styles")
+    if isinstance(raw_styles, dict):
+        for wkey in WIDGET_STYLE_KEYS:
+            raw_w = raw_styles.get(wkey)
+            if not isinstance(raw_w, dict):
+                continue
+            schema = _WIDGET_STYLE_SCHEMAS[wkey]
+            for k, spec in schema.items():
+                if k in raw_w:
+                    try:
+                        merged_styles[wkey][k] = _validate_single_style_field(wkey, k, raw_w[k], spec)
+                    except ValueError:
+                        pass
+    cfg["widget_styles"] = merged_styles
+
 
 def _load_twitch_config_uncached_with_status():
     with _CONFIG_LOCK:
@@ -848,6 +1190,9 @@ def _load_twitch_config_uncached_with_status():
             "twitcasting_token_expires_at": 0,
             "twitcasting_user_id": "",
             "pngtuber_source_name": "",
+            "wizard_completed": False,
+            "enabled_widgets": dict(DEFAULT_ENABLED_WIDGETS),
+            "widget_styles": copy.deepcopy(DEFAULT_WIDGET_STYLES),
             "viewer_settings": DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
         }
         if not os.path.exists(CONFIG_FILE):
@@ -923,6 +1268,9 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "youtube_video_id",
     "twitcasting_user_id",
     "pngtuber_source_name",
+    "wizard_completed",
+    "enabled_widgets",
+    "widget_styles",
     "viewer_settings",
 })
 
@@ -963,6 +1311,24 @@ def save_twitch_config(
             vs = current.get("viewer_settings", DEFAULT_COMMENT_VIEWER_SETTINGS.copy()).copy()
             vs.update(sanitized["viewer_settings"])
             sanitized["viewer_settings"] = vs
+
+        if "enabled_widgets" in sanitized and isinstance(sanitized["enabled_widgets"], dict):
+            ew = dict(DEFAULT_ENABLED_WIDGETS)
+            if isinstance(current.get("enabled_widgets"), dict):
+                ew.update(current["enabled_widgets"])
+            ew.update(sanitized["enabled_widgets"])
+            sanitized["enabled_widgets"] = ew
+
+        if "widget_styles" in sanitized and isinstance(sanitized["widget_styles"], dict):
+            ws = copy.deepcopy(DEFAULT_WIDGET_STYLES)
+            if isinstance(current.get("widget_styles"), dict):
+                for wkey in WIDGET_STYLE_KEYS:
+                    if isinstance(current["widget_styles"].get(wkey), dict):
+                        ws[wkey].update(current["widget_styles"][wkey])
+            for wkey, wval in sanitized["widget_styles"].items():
+                if wkey in ws and isinstance(wval, dict):
+                    ws[wkey].update(wval)
+            sanitized["widget_styles"] = ws
 
         current.update(sanitized)
 

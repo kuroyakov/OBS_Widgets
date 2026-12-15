@@ -1,8 +1,8 @@
 :root {
   --font-main: 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', -apple-system, BlinkMacSystemFont, sans-serif;
-  --card-bg: rgba(15, 17, 24, 0.84);
+  --card-bg: var(--cv-bg-color, rgba(15, 17, 24, 0.84));
   --card-border: rgba(255, 255, 255, 0.14);
-  --text-color: #ffffff;
+  --text-color: var(--cv-text-color, #ffffff);
   --emote-size: 32px;
   --max-width: 540px;
 }
@@ -147,10 +147,10 @@ html, body {
 }
 
 .comment-body {
-  font-size: 16px;
+  font-size: var(--cv-font-size, 16px);
   font-weight: 700;
   line-height: 1.45;
-  color: #f8fafc;
+  color: var(--cv-text-color, #f8fafc);
   text-shadow: 0 2px 5px rgba(0, 0, 0, 0.95);
   display: inline;
 }

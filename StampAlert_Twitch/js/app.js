@@ -321,4 +321,8 @@ const CONFIG = {
   }
 
   init();
+
+  if (window.OBSWidgetStyle && typeof window.OBSWidgetStyle.initWidgetStyleSync === 'function') {
+    window.OBSWidgetStyle.initWidgetStyleSync('stamp_alert');
+  }
 })();

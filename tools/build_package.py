@@ -36,7 +36,7 @@ FIXED_DATE = (2026, 1, 1, 0, 0, 0)
 PACKAGES = {
     "clock": {
         "dirs": ["Clock"],
-        "shared": [],
+        "shared": ["widget-style.js"],
         "extra": [],
         "title": "Clock（日付・デジタル時計ウィジェット）",
         "summary": "OBS の配信画面隅に配置する、日付・曜日・現在時刻（hh:mm）のデジタル時計オーバーレイです。",
@@ -54,7 +54,7 @@ PACKAGES = {
     },
     "stampalert-twitch": {
         "dirs": ["StampAlert_Twitch"],
-        "shared": ["env-config.js", "env-config.example.local.js"],
+        "shared": ["env-config.js", "env-config.example.local.js", "widget-style.js"],
         "extra": ["docs/COMMON_SETUP.md"],
         "title": "StampAlert_Twitch（Twitch スタンプカットインアラート）",
         "summary": "Twitch IRC チャットに直接接続し、スタンプ付きコメントを画面左端付近にカットイン表示するオーバーレイウィジェットです。",
@@ -100,7 +100,7 @@ PACKAGES = {
     "ticker": {
         "dirs": ["Ticker"],
         "shared": ["api-token.js", "env-config.js", "env-config.example.local.js",
-                   "obs-client.js", "page-ready.js"],
+                   "obs-client.js", "page-ready.js", "widget-style.js"],
         "extra": ["docs/COMMON_SETUP.md"],
         "title": "Ticker（配信情報スクロールティッカー）",
         "summary": "OBS 配信画面の上部・下部にお知らせテキストをシームレスにスクロール表示するティッカーウィジェットです。",

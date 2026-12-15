@@ -301,3 +301,13 @@ function applySettingsToUI(newSettings, saveRemote = true) {
 
 if (rngSpeed) rngSpeed.addEventListener('input', () => { if (lblSpeed) lblSpeed.textContent = Number(rngSpeed.value).toFixed(2); });
 if (rngVolume) rngVolume.addEventListener('input', () => { if (lblVolume) lblVolume.textContent = Number(rngVolume.value).toFixed(1); });
+
+if (window.OBSWidgetStyle && typeof window.OBSWidgetStyle.initWidgetStyleSync === 'function') {
+  window.OBSWidgetStyle.initWidgetStyleSync('comment_viewer', {
+    onApplied: (st) => {
+      if (!lockedUrlTheme && st && (st.preset === 'default' || st.preset === 'comic')) {
+        applyTheme(st.preset);
+      }
+    }
+  });
+}
