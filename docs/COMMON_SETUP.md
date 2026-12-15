@@ -83,6 +83,7 @@ OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `
    （Windows では `py server.py` または `python server.py` を使用してください。Python が未導入の場合は [python.org](https://www.python.org/downloads/windows/) から Python 3 を導入してください（`.msix` が開けない場合は PowerShell で `Add-AppxPackage .\python-manager-*.msix` と `py install --configure -y` を実行）。なお、`.py` が Python に関連付けられていれば `server.py` のダブルクリック起動も可能です。）
 3. `http://localhost:8080` で待ち受けが開始されれば起動完了です。ウィジェット利用中はターミナルを閉じずに起動したままにしてください（終了は `Ctrl+C`）。
 4. ブラウザで `http://localhost:8080/`（または `http://localhost:8080/admin/`）を開くと**統合管理画面**が表示されます。初回起動時は**初回セットアップウィザード**が自動で開くため、案内に沿って使う機能の選択・OBS 接続テスト・共通設定・OBS ブラウザソース URL のコピーを行ってください（ウィザードは管理画面右上のボタンからいつでも再実行できます）。
+5. Twitch / ツイキャス / YouTube 枠作成 API の外部連携が必要な場合は、統合管理画面の **「外部連携」タブ**（`http://localhost:8080/admin/#integrations`）を開いてください。画面内の手順ガイド・開発者コンソールへの直リンク・Redirect URI のワンクリックコピー・認証情報入力（YouTube は JSON ファイル選択/ドロップ対応）・OAuth 認可・接続テストをファイル手編集やサーバー再起動なしで完結できます（時計・お知らせバー・PNGアバター・音声コマンド・YouTube コメント読み取り等は開発者登録不要です）。
 
 ### 待ち受けポートを変更する場合
 

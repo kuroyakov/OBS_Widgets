@@ -84,6 +84,7 @@ except ImportError as e:
     _OBS_WS_CLIENT_ENABLED = False
 from .twitch_api import (
     validate_twitch_token,
+    test_twitch_connection,
     twitch_request,
     get_broadcaster_id_by_login,
     register_eventsub_subscriptions,
@@ -225,7 +226,9 @@ try:
         get_youtube_live_status as _get_youtube_live_status,
         inspect_client_secret as _yt_inspect_client_secret,
         list_channel_streams as _yt_list_channel_streams,
+        save_client_secret as _yt_save_client_secret,
         select_stream as _yt_select_stream,
+        test_youtube_live_connection as _yt_test_connection,
     )
     _YOUTUBE_LIVE_API_ENABLED = True
 except ImportError as e:
@@ -243,7 +246,9 @@ except ImportError as e:
     _get_youtube_live_status = None
     _yt_inspect_client_secret = None
     _yt_list_channel_streams = None
+    _yt_save_client_secret = None
     _yt_select_stream = None
+    _yt_test_connection = None
     _YOUTUBE_LIVE_API_ENABLED = False
 try:
     from .twitcasting_chat import (
@@ -252,6 +257,7 @@ try:
         build_twitcasting_authorization_url as _tc_build_authorization_url,
         build_twitcasting_redirect_uri as _tc_build_redirect_uri,
         exchange_twitcasting_code as _tc_exchange_code,
+        test_twitcasting_connection as _tc_test_connection,
         validate_twitcasting_user_id as _validate_twitcasting_user_id,
         verify_twitcasting_credentials as _tc_verify_credentials,
     )
@@ -268,6 +274,7 @@ except ImportError as e:
     _tc_build_authorization_url = None
     _tc_build_redirect_uri = None
     _tc_exchange_code = None
+    _tc_test_connection = None
     _validate_twitcasting_user_id = None
     _tc_verify_credentials = None
     _TWITCASTING_ENABLED = False
@@ -1149,8 +1156,15 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             pass
 
     # --- API トークン認証・Host/Origin 検証 (Issue #46 / #49) ---
+    def _all_origins(self):
+        if hasattr(self.headers, "get_all"):
+            vals = self.headers.get_all("Origin") or []
+            return [str(v).strip() for v in vals if v is not None]
+        raw = self.headers.get("Origin")
+        return [str(raw).strip()] if raw else []
+
     def _is_null_origin(self):
-        return (self.headers.get("Origin") or "").strip().lower() == "null"
+        return any(o.lower() == "null" for o in self._all_origins())
 
     def _is_valid_loopback_host(self):
         """ループバック HTTP リスナーで Host ヘッダを検証する (Issue #49)。
@@ -1190,9 +1204,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         return bool(expected) and hmac.compare_digest(provided, expected)
 
     def _is_cross_origin_without_token(self):
-        """Origin ヘッダがあり、同一オリジンでなく、有効な API トークンもない越境リクエストか。"""
-        origin = (self.headers.get("Origin") or "").strip()
-        return bool(origin) and not self._is_same_request_origin(origin) and not self._has_valid_api_token()
+        """Origin ヘッダがあり、同一オリジンでなく、有効な API トークンもない越境リクエストか（多値ヘッダ全件検査）。"""
+        origins = [o for o in self._all_origins() if o]
+        if not origins or self._has_valid_api_token():
+            return False
+        return any(not self._is_same_request_origin(o) for o in origins)
 
     def _can_write(self):
         """状態変更・機密取得を許可するか: Origin: null やトークンなし越境 Origin は拒否し、localhost 発信か有効なトークンを所持している場合のみ。"""
@@ -1694,6 +1710,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             net_info = get_lan_network_info() if get_lan_network_info is not None else {
                 "lan_ips": [], "local_hostname": ""
             }
+            server_port = getattr(self.server, "server_port", None) or PORT
+            tc_redirect_uri = (
+                _tc_build_redirect_uri(server_port)
+                if _tc_build_redirect_uri is not None
+                else f"http://localhost:{server_port}/api/twitcasting/callback"
+            )
+            can_write = self._can_write()
             payload = {
                 "status": "ok",
                 "config_status": self._visible_config_status(),
@@ -1703,10 +1726,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "youtube_video_id": config.get("youtube_video_id", ""),
                 "twitcasting_configured": bool(config.get("twitcasting_access_token") and config.get("twitcasting_user_id")),
                 "twitcasting_has_client_credentials": bool(config.get("twitcasting_client_id") and config.get("twitcasting_client_secret")),
+                "twitcasting_client_id": config.get("twitcasting_client_id", "") if can_write else "",
+                "twitcasting_has_client_secret": bool(config.get("twitcasting_client_secret")),
+                "twitcasting_has_access_token": bool(config.get("twitcasting_access_token")),
                 "twitcasting_user_id": config.get("twitcasting_user_id", ""),
                 "twitcasting_token_expires_at": _safe_int_config(config.get("twitcasting_token_expires_at"), 0),
                 "broadcaster_id": config.get("broadcaster_id", ""),
                 "client_id": config.get("client_id", ""),
+                "twitch_has_client_secret": bool(config.get("client_secret")),
+                "twitch_has_access_token": bool(config.get("access_token")),
+                "redirect_uris": {
+                    "twitch": _oauth_redirect_uri(self.headers.get("Host"), server_port),
+                    "twitcasting": tc_redirect_uri,
+                    "youtube": _YOUTUBE_REDIRECT_URI,
+                },
+                "server_port": server_port,
                 "obs_password": self._visible_obs_password(config),
                 "obs_password_configured": bool(config.get("obs_password") or read_env_local_obs_password()),
                 "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
@@ -2136,7 +2170,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ クライアント設定が見つかりません</h3>
                 <p style="color:#cbd5e1;">{msg}</p>
-                <p style="color:#94a3b8;"><code>docs/youtube_live_setup.md</code> の手順に従い、リポジトリ直下に <code>youtube_api_client_secret.json</code> を配置してください。</p>
+                <p style="color:#94a3b8;">統合管理画面（<code>/Admin/</code> → 外部連携）からクライアント JSON（<code>youtube_api_client_secret.json</code>）または Client ID / Secret を保存してからやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2150,7 +2184,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ クライアント設定が見つかりません</h3>
                 <p style="color:#cbd5e1;">{msg}</p>
-                <p style="color:#94a3b8;"><code>docs/youtube_live_setup.md</code> の手順に従い、リポジトリ直下に <code>youtube_api_client_secret.json</code> を配置してください。</p>
+                <p style="color:#94a3b8;">統合管理画面（<code>/Admin/</code> → 外部連携）からクライアント JSON（<code>youtube_api_client_secret.json</code>）または Client ID / Secret を保存してからやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -2305,7 +2339,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     self.send_html("""
                 <html><body style="background:#111216;color:#f87171;font-family:sans-serif;padding:24px;">
                 <h3>⚠️ ツイキャスの Client ID / Client Secret が未設定です</h3>
-                <p style="color:#cbd5e1;"><code>twitch_config.json</code> に <code>twitcasting_client_id</code> と <code>twitcasting_client_secret</code> を記入してからやり直してください。</p>
+                <p style="color:#cbd5e1;">統合管理画面（<code>/Admin/</code> → 外部連携）で <code>twitcasting_client_id</code> と <code>twitcasting_client_secret</code> を保存してからやり直してください。</p>
                 </body></html>
                 """, 400)
                 return
@@ -3069,6 +3103,60 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self._handle_obs_test(req_data)
             return
 
+        # 0-EXT. 外部連携の認証情報保存・疎通確認 API (Issue #155):
+        #   localhost または有効な API トークン＋同一オリジンのみ許可。LAN 未認証・越境 Origin・Origin: null は 403。
+        if parsed.path in (
+            "/api/twitch/connection-test",
+            "/api/twitcasting/connection-test",
+            "/api/youtube/live/client-secret",
+            "/api/youtube/live/connection-test",
+        ):
+            if self._is_null_origin() or self._is_cross_origin_without_token() or not self._can_write():
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            if not json_valid or not isinstance(req_data, dict):
+                self.send_json({"error": "Invalid JSON body"}, 400)
+                return
+            if parsed.path == "/api/twitch/connection-test":
+                self.send_json(test_twitch_connection())
+                return
+            if parsed.path == "/api/twitcasting/connection-test":
+                if not _TWITCASTING_ENABLED or _tc_test_connection is None:
+                    self.send_json({"error": "Not Found"}, 404)
+                    return
+                self.send_json(_tc_test_connection())
+                return
+            if parsed.path == "/api/youtube/live/client-secret":
+                if not _YOUTUBE_LIVE_API_ENABLED or _yt_save_client_secret is None:
+                    self.send_json({"error": "Not Found"}, 404)
+                    return
+                try:
+                    raw_json = req_data.get("raw_json")
+                    if raw_json is not None:
+                        live_status = _yt_save_client_secret(raw_json=raw_json)
+                    elif "client_id" in req_data or "client_secret" in req_data:
+                        live_status = _yt_save_client_secret(
+                            client_id=req_data.get("client_id"),
+                            client_secret=req_data.get("client_secret"),
+                            client_type=req_data.get("client_type", "web"),
+                        )
+                    else:
+                        self.send_json(
+                            {"error": "raw_json または client_id / client_secret を指定してください。"},
+                            400,
+                        )
+                        return
+                    self.send_json({"status": "saved", "live_status": live_status})
+                except Exception as exc:
+                    self._send_youtube_live_api_error(exc)
+                return
+            if parsed.path == "/api/youtube/live/connection-test":
+                if not _YOUTUBE_LIVE_API_ENABLED or _yt_test_connection is None:
+                    self.send_json({"error": "Not Found"}, 404)
+                    return
+                self.send_json(_yt_test_connection())
+                return
+
         # 0. 状態変更 POST の認証 (Issue #46 / #58 / #49)。
         #    Origin: null は拒否し、localhost 発信か有効なトークンが必須。
         #    対象外: /api/translate (無状態の計算のみで状態変更を伴わない)
@@ -3496,6 +3584,23 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 400)
                     return
+            for cred_key in ("client_id", "client_secret", "twitcasting_client_id", "twitcasting_client_secret"):
+                if cred_key in req_data:
+                    raw_val = req_data[cred_key]
+                    if raw_val is None:
+                        req_data[cred_key] = ""
+                        continue
+                    if not isinstance(raw_val, str):
+                        self.send_json({"error": f"{cred_key} は文字列で指定してください"}, 400)
+                        return
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_val):
+                        self.send_json({"error": f"{cred_key} に制御文字は使用できません"}, 400)
+                        return
+                    cleaned_val = raw_val.strip()
+                    if len(cleaned_val) > 512:
+                        self.send_json({"error": f"{cred_key} が長すぎます（512文字以内）"}, 400)
+                        return
+                    req_data[cred_key] = cleaned_val
             if "twitcasting_user_id" in req_data:
                 try:
                     if req_data["twitcasting_user_id"] is None:
@@ -3771,6 +3876,23 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Not Found"}, 404)
                 return
             save_payload = {}
+            for cred_key in ("client_id", "client_secret", "twitcasting_client_id", "twitcasting_client_secret"):
+                if cred_key in req_data:
+                    raw_val = req_data[cred_key]
+                    if raw_val is None:
+                        req_data[cred_key] = ""
+                        continue
+                    if not isinstance(raw_val, str):
+                        self.send_json({"error": f"{cred_key} は文字列で指定してください"}, 400)
+                        return
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_val):
+                        self.send_json({"error": f"{cred_key} に制御文字は使用できません"}, 400)
+                        return
+                    cleaned_val = raw_val.strip()
+                    if len(cleaned_val) > 512:
+                        self.send_json({"error": f"{cred_key} が長すぎます（512文字以内）"}, 400)
+                        return
+                    req_data[cred_key] = cleaned_val
             if "twitcasting_user_id" in req_data:
                 raw_uid = req_data["twitcasting_user_id"]
                 if raw_uid is None:

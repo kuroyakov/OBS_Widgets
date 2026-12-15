@@ -304,11 +304,21 @@
       <div id="scope-warning-box" class="scope-warning">
         <div style="font-weight:700;margin-bottom:4px;">⚠️ アラート取得用スコープが未認可です</div>
         <div style="font-size:11px;color:#fde68a;margin-bottom:8px;">
-          チャネポ・フォロー・サブスク等を EventSub で拾うには、全スコープ認可を行ってください。
+          チャネポ・フォロー・サブスク等を EventSub で拾うには、統合管理画面の外部連携から全スコープ認可を行ってください。
         </div>
-        <button type="button" id="btn-oauth-upgrade" class="btn btn-primary" style="width:100%;">
-          🔑 Twitch 全スコープを一括認可する
-        </button>
+        <a class="btn btn-primary" href="/admin/#integrations" style="display:block;text-align:center;text-decoration:none;">
+          🔑 統合管理画面（外部連携）で Twitch を再認可する
+        </a>
+      </div>
+
+      <div class="section" id="integrations-link-section">
+        <div class="section-title">🔗 外部連携設定（Twitch / ツイキャス / YouTube API）</div>
+        <div class="muted">
+          Client ID / Client Secret の入力、JSON 読み込み、OAuth 認可、接続テストは統合管理画面に集約されました。
+        </div>
+        <div class="row">
+          <a class="btn btn-primary" href="/admin/#integrations" style="text-decoration:none;">⚙️ 統合管理画面（外部連携）を開く</a>
+        </div>
       </div>
 
       <div class="section">
@@ -328,7 +338,7 @@
         </div>
         <div class="row" style="justify-content:space-between;">
           <span id="lbl-twitch-auth-status" class="muted">確認中...</span>
-          <button type="button" id="btn-twitch-auth" class="btn btn-primary" style="display:none;">🔑 Twitch 認可</button>
+          <a class="btn" href="/admin/#integrations" style="text-decoration:none;">🔗 連携設定</a>
         </div>
 
         <div id="twitch-channel-error-box" class="yt-live-error">
@@ -371,20 +381,17 @@
       </div>
 
       <div class="section" id="twitcasting-section">
-        <div class="section-title">🔵 ツイキャス（TwitCasting）接続設定</div>
+        <div class="section-title">🔵 ツイキャス（TwitCasting）接続操作</div>
         <div class="row" style="justify-content:space-between;">
           <span id="lbl-tc-status" class="muted">確認中...</span>
           <div class="row" style="gap:6px;">
-            <button type="button" id="btn-tc-auth" class="btn btn-primary" disabled>🔑 ツイキャス認可 / 再認可</button>
+            <a class="btn" href="/admin/#integrations" style="text-decoration:none;">🔗 連携・認可設定</a>
             <button type="button" id="btn-tc-reconnect" class="btn">🔄 再検出</button>
           </div>
         </div>
         <div id="lbl-tc-auth-reason" class="muted" style="display:none;"></div>
         <div id="tc-token-warning" class="yt-live-warning">
           <div id="lbl-tc-token-warning"></div>
-        </div>
-        <div id="tc-setup-guide" class="yt-live-guide" style="display:none;">
-          <code>data/twitch_config.json</code> に <code>twitcasting_client_id</code> / <code>twitcasting_client_secret</code> を記入してサーバーを再起動し、「🔑 ツイキャス認可 / 再認可」を実行してください（手順: <code>CommentViewer/README.md</code>）。
         </div>
         <div class="row">
           <input type="text" id="inp-tc-user-id" placeholder="ツイキャス screen_id または user_id（認可時に自動補完）">
@@ -393,18 +400,14 @@
       </div>
 
       <div class="section" id="yt-live-api-section">
-        <div class="section-title">🎬 YouTube 枠作成・自動開始（API 連携）</div>
+        <div class="section-title">🎬 YouTube 枠作成（日常操作）</div>
         <div class="row" style="justify-content:space-between;">
           <span id="lbl-yt-live-api-status" class="muted">確認中...</span>
-          <button type="button" id="btn-yt-live-auth" class="btn btn-primary" style="display:none;">🔑 Google 認可</button>
+          <a class="btn" href="/admin/#integrations" style="text-decoration:none;">🔗 API連携・認可設定</a>
         </div>
 
         <div id="yt-live-redirect-warning" class="scope-warning" style="padding:8px 10px;">
-          ⚠️ クライアント設定の <code>redirect_uris</code> に <code>http://localhost:8080/api/youtube/callback</code> が見つかりません。認可エラーになる場合は Google Cloud Console で登録してください。
-        </div>
-
-        <div id="yt-live-setup-guide" class="yt-live-guide" style="display:none;">
-          Google Cloud Console からダウンロードしたクライアント JSON を <code>data/youtube_api_client_secret.json</code> として配置し、サーバーを再起動すると枠作成機能が使えます（手順: <code>docs/youtube_live_setup.md</code>）。
+          ⚠️ クライアント設定の <code>redirect_uris</code> に <code>http://localhost:8080/api/youtube/callback</code> が見つかりません。統合管理画面の外部連携から設定を確認してください。
         </div>
 
         <div id="yt-live-error-box" class="yt-live-error">

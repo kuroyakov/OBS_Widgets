@@ -6,7 +6,7 @@
 
 | 名前 | 内容 |
 | :--- | :--- |
-| **Admin** | 統合管理画面・初回セットアップウィザード・OBS 接続テスト・ウィジェット見た目設定・お知らせバー編集 |
+| **Admin** | 統合管理画面・初回セットアップウィザード・外部連携ガイド（Twitch / ツイキャス / YouTube）・OBS 接続テスト・ウィジェット見た目設定・お知らせバー編集 |
 | **CommentViewer** | Twitch ＆ YouTube Live ＆ ツイキャス統合コメント＆アラートビュワー（自動翻訳・VOICEVOX 読み上げ・字幕連動） |
 | **PngTuber** | OBS の音声レベルに連動する口パク・瞬き付き PNGTuber オーバーレイ |
 | **Ticker** | 配信画面上部・下部のスクロールティッカー |
@@ -43,10 +43,10 @@ python3 server.py
 
 ### 設定
 
-- **統合管理画面・初回セットアップウィザード（推奨）**: `http://localhost:8080/`（または `http://localhost:8080/admin/`）から、機能の有効/無効切替、OBS 接続テスト、共通設定（OBS ポート/パスワード・配信者名・チャンネル名）、時計・お知らせバー・スタンプ演出・コメント＆リスナー管理の見た目設定（プリセット＋カスタム CSS）、お知らせバーの文面編集を行えます。
+- **統合管理画面・初回セットアップウィザード（推奨）**: `http://localhost:8080/`（または `http://localhost:8080/admin/`）から、機能の有効/無効切替、OBS 接続テスト、共通設定（OBS ポート/パスワード・配信者名・チャンネル名）、外部連携（Twitch / ツイキャス / YouTube 枠作成の認証情報入力・OAuth 認可・接続テスト）、時計・お知らせバー・スタンプ演出・コメント＆リスナー管理の見た目設定（プリセット＋カスタム CSS）、お知らせバーの文面編集を行えます。
 
-- Twitch / YouTube / ツイキャス連携: `twitch_config.example.json` を `data/twitch_config.json` にコピーして編集します（利用するプラットフォームの Client ID / Secret 等を記入してください。ツイキャス単体利用時は Twitch 用の記入・認可は不要です）。設定後、`CommentViewer/settings.html` から各プラットフォームの認可や Twitch のタイトル・カテゴリ確認・検索・変更を行えます。
-- YouTube 枠作成（API 連携・任意）: `CommentViewer/settings.html` から配信枠（任意でカテゴリ指定可）を作成して OBS/Aitum 送信開始で自動開始したい場合は、`data/youtube_api_client_secret.json` を配置して認可します（手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。
+- Twitch / YouTube / ツイキャス連携: 統合管理画面（`http://localhost:8080/admin/#integrations`）の「外部連携」タブに表示される手順ガイドに沿って、各プラットフォームの開発者コンソールで取得した Client ID / Client Secret を画面から入力・保存し、そのまま OAuth 認可と接続テストを実行できます（設定ファイルの手編集やサーバー再起動は不要で、保存先は `data/` に集約されます。なお、YouTube コメント読み取りのみの場合は開発者登録不要で、共通設定に YouTube ハンドルを入力するだけで利用できます）。配信中のタイトル・カテゴリ変更や枠作成などの日常操作は `CommentViewer/settings.html` から行えます。
+- YouTube 枠作成（API 連携・任意）: 統合管理画面の「外部連携」タブから Google Cloud のクライアント JSON ファイルを選択／ドロップ（または Client ID / Secret を手入力）して保存すると `data/youtube_api_client_secret.json` へ自動保存され、サーバー再起動なしで Google 認可・接続テストへ進めます（詳細手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。
 - PngTuber: サーバー起動後にブラウザで設定ページ（`http://localhost:8080/PngTuber/settings.html`）を開いて、画像（4枚1組）・しきい値・対象マイクを設定できます（`data/pngtuber_config.json` と `data/pngtuber_images/` に自動保存されます。手動編集する場合は `pngtuber_config.example.json` を `data/pngtuber_config.json` にコピーして使います。動作前提や詳細は [PngTuber/README.md](PngTuber/README.md) を参照）。
 - OBS 共通設定（パスワード・ポート・シーン名・ソース名・フィルタ名等）: 正本は `data/twitch_config.json` に一元保存され、各ウィジェットへ `GET /api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要。既存ファイルは初回起動時に `data/twitch_config.json` へ自動移行されます）。
 - **待ち受けポートの変更（既定 `8080` / TLS `8443` と競合する場合）**:

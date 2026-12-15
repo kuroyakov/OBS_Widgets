@@ -489,15 +489,15 @@ class TestConfigStatusHttp(unittest.TestCase):
 
 
 class TestSettingsUiConfigStatusBehavior(unittest.TestCase):
-    def test_settings_html_contains_banner_and_always_visible_disabled_tc_button(self):
+    def test_settings_html_contains_banner_and_admin_integrations_links(self):
         html_path = os.path.join(REPO_ROOT, "CommentViewer", "settings.html")
         with open(html_path, "r", encoding="utf-8") as f:
             html_text = f.read()
         self.assertIn('id="config-error-banner"', html_text)
         self.assertIn('id="config-error-detail"', html_text)
         self.assertIn('id="lbl-tc-auth-reason"', html_text)
-        self.assertIn('id="btn-tc-auth" class="btn btn-primary" disabled', html_text)
-        self.assertNotIn('id="btn-tc-auth" class="btn btn-primary" style="display:none;"', html_text)
+        self.assertIn('href="/admin/#integrations"', html_text)
+        self.assertNotIn('id="btn-tc-auth"', html_text)
 
     def test_settings_js_banner_tc_button_and_twitch_wording(self):
         node_bin = shutil.which("node")

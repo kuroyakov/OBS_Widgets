@@ -55,30 +55,27 @@ Google Cloud Console の **「Google Auth Platform」** 画面構成に沿って
 
 ---
 
-## 2. クライアント JSON の配置
+## 2. 統合管理画面からのクライアント JSON 登録（推奨）
 
-ダウンロードしたクライアント JSON ファイルを、`data/` フォルダ配下（配布パッケージの場合は展開先ルート直下の `data/`）に次の固定ファイル名で **1 ファイルだけ** 配置します（配置はこの 1 ファイルで完結します。旧ルート直下に置いた既存ファイルは初回起動時に `data/` へ自動移行されます）。
+1. `python3 server.py` でサーバーを起動し、ブラウザで統合管理画面の「外部連携」タブを開きます:
+   ```text
+   http://localhost:8080/admin/#integrations
+   ```
+2. 「🔴 YouTube 枠作成 API 連携」カードで、Google Cloud Console からダウンロードした JSON ファイルを **選択またはドラッグ＆ドロップ** して「JSON を検証して保存」をクリックします（補助として Client ID / Client Secret の手入力にも対応しています）。
+3. 検証が通ると、`data/youtube_api_client_secret.json` へ自動保存（`0o600` 権限・原子保存）されます。**ファイルの手編集やサーバーの再起動は不要**です。
 
-```text
-data/youtube_api_client_secret.json
-```
-
-- このファイルおよび認可状態ファイル `data/youtube_api_state.json` は `.gitignore` で除外されており、サーバーの静的配信ガードでも `403 Forbidden` で遮断されます。**GitHub 等へコミットしないでください。**
-- サーバー起動中だった場合は、配置後に `server.py` を再起動してください（OBS 自体の再起動は不要です）。
+- `data/youtube_api_client_secret.json` および認可状態ファイル `data/youtube_api_state.json` は `.gitignore` で除外されており、サーバーの静的配信ガードでも `403 Forbidden` で遮断されます。**GitHub 等へコミットしないでください。**
+- 旧ルート直下に置いた既存ファイルがある場合は初回起動時に `data/` へ自動移行されます。
 
 ---
 
-## 3. Mac ローカルブラウザからの Google 認可
+## 3. ローカルブラウザからの Google 認可と接続テスト
 
-1. `python3 server.py` でサーバーを起動します。
-2. サーバーを動かしている Mac 上のブラウザで管理ページを開きます:
-   ```text
-   http://localhost:8080/CommentViewer/settings.html
-   ```
-3. 「🎬 YouTube 枠作成・自動開始（API 連携）」セクションの **「🔑 Google 認可」** ボタンをクリックします。
-4. Google のログイン・同意画面で、配信に使用する YouTube チャンネルのアカウントを選び、権限（`youtube.force-ssl`）を許可します。
+1. サーバーを動かしている PC 上のブラウザで `http://localhost:8080/admin/#integrations` を開きます。
+2. 「🔴 YouTube 枠作成 API 連携」カードの **「Google 認可を開始」** ボタンをクリックします。
+3. Google のログイン・同意画面で、配信に使用する YouTube チャンネルのアカウントを選び、権限（`youtube.force-ssl`）を許可します。
    - 補足: `youtube.force-ssl` は機密スコープのため、個人用に「アプリを公開」した場合でも Google のアプリ審査未完了の状態では初回認可時に **「このアプリは Google で確認されていません」** という警告画面が表示されることがあります。自分のアプリであることを確認のうえ、画面の **「詳細」→「（アプリ名）（安全ではないページ）に移動」** から続行してください。
-5. 完了画面が表示されたらタブを閉じます。管理ページの状態が **「✅ 認可済み（チャンネル名）」** に変わります。
+4. 完了画面が表示されたらタブを閉じ、統合管理画面の **「接続テスト」** ボタンで「API 疎通 OK」を確認します。
 
 > [!TIP]
 > `data/twitch_config.json` に設定済みの YouTube チャンネルと異なるチャンネルで認可しようとした場合、保存は中止され警告ページが表示されます。正しいチャンネルの Google アカウントで認可をやり直してください。

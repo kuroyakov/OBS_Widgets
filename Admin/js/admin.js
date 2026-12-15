@@ -221,6 +221,9 @@
     activeStyleWidget: 'clock',
     wizardStep: 1,
     wizardDraftEnabled: {},
+    ytPendingJsonText: '',
+    ytPendingFileName: '',
+    ytLiveStatus: null,
   };
 
   function parseObsPortInput(rawValue) {
@@ -270,6 +273,247 @@
       showToast('コピーに失敗しました', true);
     }
     document.body.removeChild(ta);
+  }
+
+  async function apiPostJson(url, payload) {
+    const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    const res = await doFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 || res.status === 403) {
+      const panel = document.getElementById('token-panel');
+      if (panel) panel.hidden = false;
+      throw new Error('認証が必要です。LAN 端末の場合は API トークンを入力してください。');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `リクエストに失敗しました (${res.status})`);
+    }
+    return data;
+  }
+
+  function setStagePill(el, kind, text) {
+    if (!el) return;
+    el.textContent = text;
+    el.className = `stage-pill${kind ? ` stage-${kind}` : ''}`;
+  }
+
+  function renderIntegrationTestResult(targetEl, res) {
+    if (!targetEl) return;
+    targetEl.hidden = false;
+    const cls = res.ok ? 'ok' : (res.transient ? 'warn' : 'err');
+    targetEl.className = `obs-result ${cls}`;
+    targetEl.innerHTML = '';
+
+    const title = document.createElement('strong');
+    if (res.ok) {
+      title.textContent = `✅ ${res.message || 'API 疎通 OK'}`;
+    } else {
+      const tag = res.error_label || res.error_category || 'エラー';
+      const transientNote = res.transient ? '（一時障害・再試行可）' : '';
+      title.textContent = `⚠️ [${tag}]${transientNote}`;
+    }
+    targetEl.appendChild(title);
+
+    if (!res.ok && res.message) {
+      const p = document.createElement('p');
+      p.style.margin = '4px 0 0';
+      p.textContent = res.message;
+      targetEl.appendChild(p);
+    }
+
+    if (Array.isArray(res.missing_scopes) && res.missing_scopes.length > 0 && res.error_category === 'insufficient_scope') {
+      const p2 = document.createElement('p');
+      p2.className = 'hint';
+      p2.style.marginTop = '4px';
+      p2.textContent = `不足スコープ: ${res.missing_scopes.join(', ')}`;
+      targetEl.appendChild(p2);
+    }
+  }
+
+  function updatePlatformStages(platform, stages, res) {
+    const prefix = platform === 'twitcasting' ? 'tc' : (platform === 'youtube' ? 'yt' : 'twitch');
+    const elCreds = document.getElementById(`stage-${prefix}-creds`);
+    const elOauth = document.getElementById(`stage-${prefix}-oauth`);
+    const elApi = document.getElementById(`stage-${prefix}-api`);
+
+    const credsOk = Boolean(stages && stages.credentials_configured);
+    const oauthOk = Boolean(stages && stages.oauth_authorized);
+    const apiOk = Boolean(stages && stages.api_ok);
+
+    setStagePill(elCreds, credsOk ? 'ok' : '', credsOk ? '1. 認証情報: 設定済み' : '1. 認証情報: 未設定');
+    setStagePill(
+      elOauth,
+      oauthOk ? 'ok' : (res && res.error_category === 'auth_error' ? 'err' : ''),
+      oauthOk ? '2. OAuth 認可: 済み' : (res && res.error_category === 'auth_error' ? '2. OAuth 認可: 要再認可' : '2. OAuth 認可: 未認可')
+    );
+
+    if (res) {
+      if (apiOk) {
+        setStagePill(elApi, 'ok', '3. API 疎通: OK');
+      } else if (res.transient) {
+        setStagePill(elApi, 'warn', `3. API 疎通: ${res.error_label || '一時障害'}`);
+      } else {
+        setStagePill(elApi, 'err', `3. API 疎通: ${res.error_label || 'エラー'}`);
+      }
+    } else {
+      setStagePill(elApi, '', '3. API 疎通: 未実行');
+    }
+  }
+
+  function renderIntegrationsFromConfig(cfg) {
+    if (!cfg) return;
+    const redirects = cfg.redirect_uris || {};
+    const currentOrigin = window.location.origin || 'http://localhost:8080';
+    const serverPort = Number(cfg.server_port) || Number(window.location.port) || 8080;
+
+    const twRedirect = redirects.twitch || `${currentOrigin}/api/twitch/callback`;
+    const tcRedirect = redirects.twitcasting || `http://localhost:${serverPort}/api/twitcasting/callback`;
+    const ytRedirect = redirects.youtube || 'http://localhost:8080/api/youtube/callback';
+
+    const elTwUri = document.getElementById('ext-twitch-redirect-uri');
+    const elTcUri = document.getElementById('ext-tc-redirect-uri');
+    const elYtUri = document.getElementById('ext-yt-redirect-uri');
+    if (elTwUri) elTwUri.textContent = twRedirect;
+    if (elTcUri) elTcUri.textContent = tcRedirect;
+    if (elYtUri) elYtUri.textContent = ytRedirect;
+
+    const ytPortNote = document.getElementById('ext-yt-port-note');
+    if (ytPortNote) {
+      if (serverPort !== 8080) {
+        ytPortNote.textContent = `Google OAuth 仕様によりポート 8080 固定です（現在のポートは ${serverPort} のため、YouTube 認可時はポート 8080 で起動してください）。`;
+      } else {
+        ytPortNote.textContent = 'Google OAuth 仕様によりポート 8080 固定です。';
+      }
+    }
+
+    // Twitch fields (NEVER populate client_secret in plain text)
+    const twCh = document.getElementById('ext-twitch-channel');
+    const twCid = document.getElementById('ext-twitch-client-id');
+    const twCsec = document.getElementById('ext-twitch-client-secret');
+    const twSecStatus = document.getElementById('ext-twitch-secret-status');
+    if (twCh) twCh.value = cfg.channel_name || '';
+    if (twCid) twCid.value = cfg.client_id || '';
+    if (twCsec) {
+      twCsec.value = '';
+      twCsec.placeholder = cfg.twitch_has_client_secret
+        ? '設定済み（空欄で既存を保持・変更時のみ入力）'
+        : 'Client Secret を入力';
+    }
+    if (twSecStatus) {
+      twSecStatus.textContent = cfg.twitch_has_client_secret
+        ? '設定済みです（空欄のまま保存しても既存値は消えません）'
+        : '未設定です';
+    }
+    const twAuthBtn = document.getElementById('btn-ext-twitch-auth');
+    if (twAuthBtn) twAuthBtn.disabled = !cfg.client_id;
+
+    updatePlatformStages('twitch', {
+      credentials_configured: Boolean(cfg.client_id),
+      oauth_authorized: Boolean(cfg.twitch_has_access_token || cfg.configured),
+      api_ok: false,
+    }, null);
+
+    // TwitCasting fields (NEVER populate twitcasting_client_secret in plain text)
+    const tcCid = document.getElementById('ext-tc-client-id');
+    const tcCsec = document.getElementById('ext-tc-client-secret');
+    const tcSecStatus = document.getElementById('ext-tc-secret-status');
+    const tcUid = document.getElementById('ext-tc-user-id');
+    if (tcCid) tcCid.value = cfg.twitcasting_client_id || '';
+    if (tcCsec) {
+      tcCsec.value = '';
+      tcCsec.placeholder = cfg.twitcasting_has_client_secret
+        ? '設定済み（空欄で既存を保持・変更時のみ入力）'
+        : 'Client Secret を入力';
+    }
+    if (tcSecStatus) {
+      tcSecStatus.textContent = cfg.twitcasting_has_client_secret
+        ? '設定済みです（空欄のまま保存しても既存値は消えません）'
+        : '未設定です';
+    }
+    if (tcUid) tcUid.value = cfg.twitcasting_user_id || '';
+    const tcAuthBtn = document.getElementById('btn-ext-tc-auth');
+    if (tcAuthBtn) tcAuthBtn.disabled = !cfg.twitcasting_has_client_credentials;
+
+    updatePlatformStages('twitcasting', {
+      credentials_configured: Boolean(cfg.twitcasting_has_client_credentials),
+      oauth_authorized: Boolean(cfg.twitcasting_has_access_token || cfg.twitcasting_configured),
+      api_ok: false,
+    }, null);
+  }
+
+  function renderYouTubeLiveStatus(st) {
+    state.ytLiveStatus = st || null;
+    const cidEl = document.getElementById('ext-yt-client-id');
+    const csecEl = document.getElementById('ext-yt-client-secret');
+    const secStatusEl = document.getElementById('ext-yt-secret-status');
+    const ctypeEl = document.getElementById('ext-yt-client-type');
+    const warnEl = document.getElementById('ext-yt-redirect-warning');
+    const authBtn = document.getElementById('btn-ext-yt-auth');
+
+    const configured = Boolean(st && st.client_secret_configured);
+    const hasRefresh = Boolean(st && st.has_refresh_token && !st.reauth_required);
+    if (cidEl && st && typeof st.client_id === 'string') {
+      cidEl.value = st.client_id;
+    }
+    if (csecEl) {
+      csecEl.value = '';
+      csecEl.placeholder = configured
+        ? '設定済み（空欄で既存を保持・変更時のみ入力）'
+        : 'Client Secret を入力';
+    }
+    if (secStatusEl) {
+      secStatusEl.textContent = configured
+        ? '設定済みです（空欄のまま保存しても既存値は消えません）'
+        : '未設定です';
+    }
+    if (ctypeEl && st && (st.client_type === 'web' || st.client_type === 'installed')) {
+      ctypeEl.value = st.client_type;
+    }
+    if (warnEl) {
+      warnEl.hidden = !(st && st.redirect_uri_warning);
+    }
+    if (authBtn) {
+      authBtn.disabled = !configured;
+    }
+    updatePlatformStages('youtube', {
+      credentials_configured: configured,
+      oauth_authorized: hasRefresh,
+      api_ok: false,
+    }, null);
+  }
+
+  async function refreshYouTubeLiveStatus() {
+    try {
+      const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+      const res = await doFetch('/api/youtube/live/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      renderYouTubeLiveStatus(data);
+    } catch (e) {}
+  }
+
+  async function refreshAllIntegrations() {
+    const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    try {
+      const res = await doFetch('/api/config', { cache: 'no-store' });
+      if (res.ok) {
+        const cfg = await res.json();
+        state.config = cfg;
+        renderIntegrationsFromConfig(cfg);
+      }
+    } catch (e) {}
+    await refreshYouTubeLiveStatus();
+  }
+
+  function applyHashTab() {
+    const hash = (window.location.hash || '').replace(/^#/, '').trim();
+    const validTabs = ['dashboard', 'integrations', 'styles', 'ticker', 'common'];
+    if (validTabs.includes(hash)) {
+      switchTab(hash);
+    }
   }
 
   async function apiSaveConfig(payload) {
@@ -1021,7 +1265,8 @@
   async function loadInitialConfig() {
     const statusBadge = document.getElementById('server-status-badge');
     try {
-      const res = await fetch('/api/config', { cache: 'no-store' });
+      const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+      const res = await doFetch('/api/config', { cache: 'no-store' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const cfg = await res.json();
       state.config = cfg;
@@ -1087,10 +1332,13 @@
       document.getElementById('ticker-speed-label').textContent = String(spd);
 
       renderDashboard();
+      renderIntegrationsFromConfig(cfg);
+      refreshYouTubeLiveStatus();
       selectStyleWidget(state.activeStyleWidget);
       renderTickerPresets();
+      applyHashTab();
 
-      if (!cfg.wizard_completed) {
+      if (!cfg.wizard_completed && (window.location.hash || '') !== '#integrations') {
         openWizard();
       }
     } catch (err) {
@@ -1297,6 +1545,227 @@
         showToast('共通設定を保存しました');
       } catch (err) {
         showToast(err.message, true);
+      }
+    });
+
+    // External Integrations events (Issue #155)
+    window.addEventListener('hashchange', applyHashTab);
+
+    document.getElementById('btn-ext-refresh-all').addEventListener('click', async () => {
+      await refreshAllIntegrations();
+      showToast('外部連携の状態を更新しました');
+    });
+
+    document.getElementById('btn-copy-twitch-redirect').addEventListener('click', () => {
+      copyText(document.getElementById('ext-twitch-redirect-uri').textContent || '');
+    });
+    document.getElementById('btn-copy-tc-redirect').addEventListener('click', () => {
+      copyText(document.getElementById('ext-tc-redirect-uri').textContent || '');
+    });
+    document.getElementById('btn-copy-yt-redirect').addEventListener('click', () => {
+      copyText(document.getElementById('ext-yt-redirect-uri').textContent || '');
+    });
+
+    // Twitch save / auth / test
+    document.getElementById('btn-ext-twitch-save').addEventListener('click', async () => {
+      const channel = document.getElementById('ext-twitch-channel').value.trim();
+      const cid = document.getElementById('ext-twitch-client-id').value.trim();
+      const csec = document.getElementById('ext-twitch-client-secret').value.trim();
+      const payload = {};
+      if (channel !== '') payload.channel_name = channel;
+      if (cid !== '') payload.client_id = cid;
+      if (csec !== '') payload.client_secret = csec;
+      if (Object.keys(payload).length === 0) {
+        showToast('保存する項目を入力してください', true);
+        return;
+      }
+      try {
+        await apiSaveConfig(payload);
+        document.getElementById('ext-twitch-client-secret').value = '';
+        if (channel !== '') {
+          document.getElementById('common-channel-name').value = channel;
+        }
+        await refreshAllIntegrations();
+        showToast('Twitch 認証情報を保存しました');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-ext-twitch-auth').addEventListener('click', () => {
+      window.open('/api/twitch/auth', '_blank', 'noopener');
+    });
+
+    document.getElementById('btn-ext-twitch-test').addEventListener('click', async () => {
+      const resEl = document.getElementById('ext-twitch-result');
+      try {
+        const res = await apiPostJson('/api/twitch/connection-test', {});
+        updatePlatformStages('twitch', res.stages, res);
+        renderIntegrationTestResult(resEl, res);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // TwitCasting save / auth / test
+    document.getElementById('btn-ext-tc-save').addEventListener('click', async () => {
+      const cid = document.getElementById('ext-tc-client-id').value.trim();
+      const csec = document.getElementById('ext-tc-client-secret').value.trim();
+      const uid = document.getElementById('ext-tc-user-id').value.trim();
+      const payload = {};
+      if (cid !== '') payload.twitcasting_client_id = cid;
+      if (csec !== '') payload.twitcasting_client_secret = csec;
+      if (uid !== '') payload.twitcasting_user_id = uid;
+      if (Object.keys(payload).length === 0) {
+        showToast('保存する項目を入力してください', true);
+        return;
+      }
+      try {
+        await apiSaveConfig(payload);
+        document.getElementById('ext-tc-client-secret').value = '';
+        await refreshAllIntegrations();
+        showToast('ツイキャス認証情報を保存しました（再起動不要で認可へ進めます）');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-ext-tc-auth').addEventListener('click', () => {
+      window.open('/api/twitcasting/auth', '_blank', 'noopener');
+    });
+
+    document.getElementById('btn-ext-tc-test').addEventListener('click', async () => {
+      const resEl = document.getElementById('ext-tc-result');
+      try {
+        const res = await apiPostJson('/api/twitcasting/connection-test', {});
+        updatePlatformStages('twitcasting', res.stages, res);
+        renderIntegrationTestResult(resEl, res);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // YouTube JSON file select & drag-and-drop
+    const ytFileInput = document.getElementById('ext-yt-json-file');
+    const ytDropzone = document.getElementById('ext-yt-dropzone');
+    const ytFileNameEl = document.getElementById('ext-yt-file-name');
+    const ytSaveJsonBtn = document.getElementById('btn-ext-yt-save-json');
+
+    function handleYouTubeJsonFile(file) {
+      if (!file) return;
+      if (file.size > 65536) {
+        showToast('JSON ファイルが大きすぎます（64KB 以内）', true);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        state.ytPendingJsonText = String(reader.result || '');
+        state.ytPendingFileName = file.name || 'client_secret.json';
+        if (ytFileNameEl) {
+          ytFileNameEl.textContent = `選択中: ${state.ytPendingFileName}`;
+        }
+        if (ytSaveJsonBtn) ytSaveJsonBtn.disabled = false;
+      };
+      reader.onerror = () => {
+        showToast('ファイルの読み込みに失敗しました', true);
+      };
+      reader.readAsText(file, 'utf-8');
+    }
+
+    if (ytFileInput) {
+      ytFileInput.addEventListener('change', (ev) => {
+        const file = ev.target.files && ev.target.files[0];
+        handleYouTubeJsonFile(file);
+      });
+    }
+
+    if (ytDropzone) {
+      ['dragenter', 'dragover'].forEach((evtName) => {
+        ytDropzone.addEventListener(evtName, (ev) => {
+          ev.preventDefault();
+          ytDropzone.classList.add('dragover');
+        });
+      });
+      ['dragleave', 'drop'].forEach((evtName) => {
+        ytDropzone.addEventListener(evtName, (ev) => {
+          ev.preventDefault();
+          ytDropzone.classList.remove('dragover');
+        });
+      });
+      ytDropzone.addEventListener('drop', (ev) => {
+        const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        handleYouTubeJsonFile(file);
+      });
+    }
+
+    if (ytSaveJsonBtn) {
+      ytSaveJsonBtn.addEventListener('click', async () => {
+        if (!state.ytPendingJsonText) {
+          showToast('JSON ファイルを選択してください', true);
+          return;
+        }
+        try {
+          const data = await apiPostJson('/api/youtube/live/client-secret', {
+            raw_json: state.ytPendingJsonText,
+          });
+          state.ytPendingJsonText = '';
+          state.ytPendingFileName = '';
+          if (ytFileInput) ytFileInput.value = '';
+          if (ytFileNameEl) ytFileNameEl.textContent = '保存済み（再起動不要で Google 認可へ進めます）';
+          ytSaveJsonBtn.disabled = true;
+          renderYouTubeLiveStatus(data.live_status);
+          showToast('YouTube クライアント JSON を検証して保存しました');
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    document.getElementById('btn-ext-yt-save-manual').addEventListener('click', async () => {
+      const cid = document.getElementById('ext-yt-client-id').value.trim();
+      const csec = document.getElementById('ext-yt-client-secret').value.trim();
+      const ctype = document.getElementById('ext-yt-client-type').value || 'web';
+      if (!cid) {
+        showToast('Client ID を入力してください', true);
+        return;
+      }
+      const payload = { client_id: cid, client_type: ctype };
+      if (csec !== '') payload.client_secret = csec;
+      try {
+        const data = await apiPostJson('/api/youtube/live/client-secret', payload);
+        document.getElementById('ext-yt-client-secret').value = '';
+        renderYouTubeLiveStatus(data.live_status);
+        showToast('YouTube 認証情報を保存しました（再起動不要で認可へ進めます）');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-ext-yt-auth').addEventListener('click', () => {
+      window.open('/api/youtube/auth', '_blank', 'noopener');
+    });
+
+    document.getElementById('btn-ext-yt-test').addEventListener('click', async () => {
+      const resEl = document.getElementById('ext-yt-result');
+      try {
+        const res = await apiPostJson('/api/youtube/live/connection-test', {});
+        updatePlatformStages('youtube', res.stages, res);
+        renderIntegrationTestResult(resEl, res);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    try {
+      const ytBc = new BroadcastChannel('obs_widgets_youtube_auth_v1');
+      ytBc.onmessage = () => {
+        refreshYouTubeLiveStatus();
+      };
+    } catch (e) {}
+
+    window.addEventListener('focus', () => {
+      if (state.activeTab === 'integrations') {
+        refreshAllIntegrations();
       }
     });
   }

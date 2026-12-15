@@ -1266,6 +1266,8 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "x_share_prefix",
     "youtube_handle",
     "youtube_video_id",
+    "twitcasting_client_id",
+    "twitcasting_client_secret",
     "twitcasting_user_id",
     "pngtuber_source_name",
     "wizard_completed",

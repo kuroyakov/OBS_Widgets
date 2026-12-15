@@ -342,6 +342,32 @@
       ]
     },
     {
+      "bom-ref": "service:console.cloud.google.com",
+      "name": "console.cloud.google.com",
+      "endpoints": [
+        "https://console.cloud.google.com"
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:used_in",
+          "value": "Admin/index.html"
+        }
+      ]
+    },
+    {
+      "bom-ref": "service:dev.twitch.tv",
+      "name": "dev.twitch.tv",
+      "endpoints": [
+        "https://dev.twitch.tv"
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:used_in",
+          "value": "Admin/index.html"
+        }
+      ]
+    },
+    {
       "bom-ref": "service:eventsub.wss.twitch.tv",
       "name": "eventsub.wss.twitch.tv",
       "endpoints": [
@@ -468,6 +494,19 @@
         {
           "name": "obs_widgets:used_in",
           "value": "CommentViewer/js/translator-jimaku.js, jimakuChan-auto-lang/manifest.json, jimakuChan-auto-lang/page_bridge.js, server/translator.py"
+        }
+      ]
+    },
+    {
+      "bom-ref": "service:twitcasting.tv",
+      "name": "twitcasting.tv",
+      "endpoints": [
+        "https://twitcasting.tv"
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:used_in",
+          "value": "Admin/index.html"
         }
       ]
     },

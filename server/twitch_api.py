@@ -54,10 +54,162 @@ def validate_twitch_token(config=None, _retry_on_auth_fail=True):
             if refresh_twitch_token(config):
                 return validate_twitch_token(load_twitch_config(), _retry_on_auth_fail=False)
         if e.code != 401:
-            return {"valid": False, "error": f"HTTP {e.code}", "scopes": [], "missing_scopes": REQUIRED_SCOPES}
-        return {"valid": False, "scopes": [], "missing_scopes": REQUIRED_SCOPES}
+            return {
+                "valid": False,
+                "error": f"HTTP {e.code}",
+                "error_type": "http_error",
+                "status_code": int(e.code),
+                "scopes": [],
+                "missing_scopes": REQUIRED_SCOPES,
+            }
+        return {
+            "valid": False,
+            "error_type": "auth_error",
+            "status_code": 401,
+            "scopes": [],
+            "missing_scopes": REQUIRED_SCOPES,
+        }
     except Exception as e:
-        return {"valid": False, "error": str(e) or type(e).__name__, "scopes": [], "missing_scopes": REQUIRED_SCOPES}
+        return {
+            "valid": False,
+            "error": str(e) or type(e).__name__,
+            "error_type": "network_error",
+            "scopes": [],
+            "missing_scopes": REQUIRED_SCOPES,
+        }
+
+
+def test_twitch_connection(config=None, validate_fn=None):
+    """Twitch 連携の段階状態と API 疎通結果を T6 分類付きで返す（秘密情報は含めない）。"""
+    cfg = load_twitch_config() if config is None else config
+    client_id = str(cfg.get("client_id") or "").strip()
+    has_client_secret = bool(str(cfg.get("client_secret") or "").strip())
+    access_token = str(cfg.get("access_token") or "").strip().replace("oauth:", "")
+
+    stages = {
+        "credentials_configured": bool(client_id),
+        "has_client_secret": has_client_secret,
+        "oauth_authorized": bool(access_token),
+        "api_ok": False,
+    }
+
+    if not client_id:
+        return {
+            "status": "ok",
+            "platform": "twitch",
+            "ok": False,
+            "stages": stages,
+            "error_category": "unconfigured",
+            "error_label": "未設定",
+            "transient": False,
+            "message": "Twitch の Client ID が未設定です。手順に沿って Client ID を入力・保存してください。",
+            "login": "",
+            "missing_scopes": list(REQUIRED_SCOPES),
+        }
+
+    if not access_token:
+        return {
+            "status": "ok",
+            "platform": "twitch",
+            "ok": False,
+            "stages": stages,
+            "error_category": "unauthorized",
+            "error_label": "未認可",
+            "transient": False,
+            "message": "Twitch の OAuth 認可が未完了です。「Twitch 認可を開始」ボタンから認可してください。",
+            "login": "",
+            "missing_scopes": list(REQUIRED_SCOPES),
+        }
+
+    validator = validate_twitch_token if validate_fn is None else validate_fn
+    token_info = validator(cfg)
+
+    if token_info.get("valid"):
+        login = str(token_info.get("login") or "").strip()
+        missing = list(token_info.get("missing_scopes") or [])
+        if missing:
+            return {
+                "status": "ok",
+                "platform": "twitch",
+                "ok": False,
+                "stages": stages,
+                "error_category": "insufficient_scope",
+                "error_label": "スコープ不足",
+                "transient": False,
+                "message": f"必要な権限（スコープ）が {len(missing)} 件不足しています。再認可して全スコープを許可してください。",
+                "login": login,
+                "missing_scopes": missing,
+            }
+        stages["api_ok"] = True
+        who = f"（@{login}）" if login else ""
+        return {
+            "status": "ok",
+            "platform": "twitch",
+            "ok": True,
+            "stages": stages,
+            "error_category": "",
+            "error_label": "",
+            "transient": False,
+            "message": f"API 疎通 OK{who}",
+            "login": login,
+            "missing_scopes": [],
+        }
+
+    err_type = str(token_info.get("error_type") or "")
+    status_code = token_info.get("status_code")
+    if err_type == "network_error":
+        return {
+            "status": "ok",
+            "platform": "twitch",
+            "ok": False,
+            "stages": stages,
+            "error_category": "network_error",
+            "error_label": "ネットワークエラー",
+            "transient": True,
+            "message": "Twitch API に接続できませんでした。ネットワーク接続を確認し、時間をおいて再試行してください（設定は保持されています）。",
+            "login": "",
+            "missing_scopes": list(REQUIRED_SCOPES),
+        }
+    if err_type == "http_error" and isinstance(status_code, int) and (status_code == 429 or status_code >= 500):
+        return {
+            "status": "ok",
+            "platform": "twitch",
+            "ok": False,
+            "stages": stages,
+            "error_category": "network_error",
+            "error_label": "一時的なAPI障害",
+            "transient": True,
+            "message": f"Twitch 側で一時的なエラーが発生しています (HTTP {status_code})。時間をおいて再試行してください。",
+            "login": "",
+            "missing_scopes": list(REQUIRED_SCOPES),
+        }
+    if err_type == "auth_error" or status_code == 401 or (not err_type and not token_info.get("error")):
+        stages["oauth_authorized"] = False
+        return {
+            "status": "ok",
+            "platform": "twitch",
+            "ok": False,
+            "stages": stages,
+            "error_category": "auth_error",
+            "error_label": "認可エラー",
+            "transient": False,
+            "message": "アクセストークンが無効または期限切れです。「Twitch 認可を開始」から再認可してください。",
+            "login": "",
+            "missing_scopes": list(REQUIRED_SCOPES),
+        }
+
+    return {
+        "status": "ok",
+        "platform": "twitch",
+        "ok": False,
+        "stages": stages,
+        "error_category": "api_error",
+        "error_label": "APIエラー",
+        "transient": False,
+        "message": f"Twitch API 検証でエラーが発生しました ({token_info.get('error') or 'unknown'})。",
+        "login": "",
+        "missing_scopes": list(REQUIRED_SCOPES),
+    }
 
 
 def refresh_twitch_token(config=None):
