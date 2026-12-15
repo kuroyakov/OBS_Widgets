@@ -138,7 +138,9 @@ class TestWindowsSmokeHelpers(unittest.TestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", port))
-            srv.listen(1)
+            # Windows (Winsock) は listen(1) のバックログ上限を厳密に適用するため、
+            # accept() せずに 2 回連続で connect_ex すると 2 回目がキュー満杯で失敗する。
+            srv.listen(8)
             self.assertFalse(windows_smoke.is_port_free(port))
             with mock.patch.object(windows_smoke, "_is_windows", return_value=True):
                 self.assertFalse(windows_smoke.is_port_free(port))
