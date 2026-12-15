@@ -38,7 +38,12 @@ html, body {
   justify-content: center;
   filter: var(--stamp-shadow);
   will-change: transform, opacity;
-  animation: cutin-bounce-float-fade 6.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: cutin-bounce-float-fade var(--stamp-duration, 6.2s) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+body.stamp-pos-right .stamp-item {
+  left: auto;
+  right: var(--stop-left);
 }
 
 .stamp-img {

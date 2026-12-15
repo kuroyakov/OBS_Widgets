@@ -39,6 +39,38 @@ const CONFIG = {
     logDisplay.textContent = msg;
   }
 
+  function parseCssDurationMs(raw) {
+    if (typeof raw !== 'string') return null;
+    const first = raw.split(',')[0].trim();
+    if (!first) return null;
+    if (first.endsWith('ms')) {
+      const val = parseFloat(first.slice(0, -2));
+      return Number.isFinite(val) && val > 0 ? val : null;
+    }
+    if (first.endsWith('s')) {
+      const val = parseFloat(first.slice(0, -1));
+      return Number.isFinite(val) && val > 0 ? val * 1000 : null;
+    }
+    return null;
+  }
+
+  function resolveStampFallbackMs(item) {
+    const MARGIN_MS = 500;
+    const DEFAULT_DURATION_MS = 6200;
+    let durationMs = null;
+    try {
+      const computed = window.getComputedStyle(item);
+      durationMs = parseCssDurationMs(computed && computed.animationDuration);
+    } catch (_) {}
+    if (durationMs === null) {
+      try {
+        const rootVar = window.getComputedStyle(document.documentElement).getPropertyValue('--stamp-duration');
+        durationMs = parseCssDurationMs(rootVar);
+      } catch (_) {}
+    }
+    return Math.max(1000, Math.ceil((durationMs !== null ? durationMs : DEFAULT_DURATION_MS) + MARGIN_MS));
+  }
+
   /* ========================================================
    * 画像プリロード完了後に斜めカットイン
    * ======================================================== */
@@ -84,14 +116,14 @@ const CONFIG = {
         item.appendChild(img);
         stage.appendChild(item);
 
-        // CSS animationend と 強制削除タイマー(6.5秒) の二重ガードで確実にDOM解放
+        // CSS animationend と 強制削除タイマー(animationDuration + マージン) の二重ガードで確実にDOM解放
         let removed = false;
         const cleanup = () => {
           if (removed) return;
           removed = true;
           if (item.parentNode) item.remove();
         };
-        const fallbackTimer = setTimeout(cleanup, 6500);
+        const fallbackTimer = setTimeout(cleanup, resolveStampFallbackMs(item));
         item.addEventListener('animationend', () => {
           clearTimeout(fallbackTimer);
           cleanup();
@@ -321,4 +353,8 @@ const CONFIG = {
   }
 
   init();
+
+  if (window.OBSWidgetStyle && typeof window.OBSWidgetStyle.initWidgetStyleSync === 'function') {
+    window.OBSWidgetStyle.initWidgetStyleSync('stamp_alert');
+  }
 })();

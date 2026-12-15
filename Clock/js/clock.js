@@ -55,4 +55,8 @@
     setTimeout(loop, delay);
   }
   loop();
+
+  if (window.OBSWidgetStyle && typeof window.OBSWidgetStyle.initWidgetStyleSync === 'function') {
+    window.OBSWidgetStyle.initWidgetStyleSync('clock');
+  }
 })();

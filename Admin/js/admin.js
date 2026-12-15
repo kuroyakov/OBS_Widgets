@@ -1,0 +1,1306 @@
+/**
+ * 統合管理画面 & 初回セットアップウィザード (Admin/js/admin.js, Issue #154)
+ * - 確定機能名のみを UI に表示（旧パッケージ名は出さない）
+ * - OBS パスワード等の秘密情報は平文表示・ログ出力しない
+ * - 設定保存先は data/twitch_config.json (/api/twitch/save-config)
+ */
+(() => {
+  'use strict';
+
+  const WIDGET_CATALOG = [
+    {
+      id: 'clock',
+      name: '時計',
+      requiresExternal: false,
+      description: '日付・曜日・現在時刻を配信画面に表示します。',
+      obsUrl: '/Clock/Date.html',
+      obsSize: '320 × 140',
+      hasStyleEditor: true,
+      links: [],
+    },
+    {
+      id: 'ticker',
+      name: 'お知らせバー',
+      requiresExternal: false,
+      description: '配信のお知らせテキストを横スクロールで表示します。',
+      obsUrl: '/Ticker/info.html',
+      obsSize: '1920 × 80',
+      hasStyleEditor: true,
+      hasTickerTab: true,
+      links: [],
+    },
+    {
+      id: 'png_avatar',
+      name: 'PNGアバター',
+      requiresExternal: false,
+      description: 'マイク音量に合わせて口パク・瞬きするアバターを表示します。',
+      obsUrl: '/PngTuber/index.html',
+      obsSize: '600 × 600',
+      hasStyleEditor: false,
+      links: [{ label: '詳細設定', href: '/PngTuber/settings.html' }],
+    },
+    {
+      id: 'voice_command',
+      name: '音声コマンド',
+      requiresExternal: false,
+      description: '声のキーワードで OBS の音量・シーン・ミュートを操作します。',
+      obsUrl: '',
+      obsSize: 'ブラウザソース不要',
+      hasStyleEditor: false,
+      links: [{ label: '詳細設定', href: '/VoiceCommand/settings.html' }],
+    },
+    {
+      id: 'screen_share_annotate',
+      name: '安心画面共有＋注記',
+      requiresExternal: false,
+      description: 'モザイク保護付き画面共有とペン注記オーバーレイを使えます。',
+      obsUrl: '/ChatCanvas/overlay.html',
+      obsSize: '1920 × 1080',
+      hasStyleEditor: false,
+      links: [
+        { label: '安心画面共有', href: '/ChatCanvas/pad.html' },
+        { label: '注記ペン', href: '/WebCanvas/pad.html' },
+      ],
+    },
+    {
+      id: 'midi_keyboard',
+      name: 'MIDI鍵盤表示',
+      requiresExternal: false,
+      description: 'MIDI キーボードの演奏とコード名をリアルタイム表示します。',
+      obsUrl: '/KeyboardVisualizer/viewer.html',
+      obsSize: '1280 × 320',
+      hasStyleEditor: false,
+      links: [{ label: 'MIDI 入力画面', href: '/KeyboardVisualizer/keyboard.html' }],
+    },
+    {
+      id: 'comment_viewer',
+      name: 'コメント＆リスナー管理',
+      requiresExternal: true,
+      description: 'コメント・アラートの統合表示、翻訳・読み上げ、リスナー管理を行います。',
+      obsUrl: '/CommentViewer/index.html',
+      obsSize: '480 × 900',
+      hasStyleEditor: true,
+      links: [
+        { label: '詳細設定', href: '/CommentViewer/settings.html' },
+        { label: '配信者モード', href: '/CommentViewer/index.html?mode=streamer' },
+      ],
+    },
+    {
+      id: 'stamp_alert',
+      name: 'スタンプ演出',
+      requiresExternal: true,
+      description: 'チャットのスタンプを画面にカットイン表示します。',
+      obsUrl: '/StampAlert_Twitch/stamp-alert.html',
+      obsSize: '1920 × 1080',
+      hasStyleEditor: true,
+      links: [],
+    },
+    {
+      id: 'end_roll',
+      name: 'エンドロール',
+      requiresExternal: true,
+      description: '配信参加者を自動でまとめて映画風のエンドロールを流します。',
+      obsUrl: '/EndRoll/index.html',
+      obsSize: '1920 × 1080',
+      hasStyleEditor: false,
+      links: [],
+    },
+  ];
+
+  const DEFAULT_TICKER_PRESETS = [
+    { label: '開始挨拶', msg: 'ただいま配信開始準備中です。しばらくおまちください。' },
+    { label: '通常挨拶', msg: '配信へのご参加ありがとうございます！コメントやフォローはお気軽にどうぞ✨' },
+    { label: '離席中', msg: 'ただいま少し離席中です。すぐに戻りますので少々お待ちください☕' },
+    { label: '配信終了', msg: '本日の配信は終了しました。ご視聴ありがとうございました！次回もお楽しみに👋' },
+  ];
+
+  const STYLE_PRESETS = {
+    clock: {
+      default: { label: '標準', values: { preset: 'default', text_color: '#ffffff', accent_color: '#ffffff', bg_color: '#12121a', bg_opacity: 0.82, date_font_size: 28, time_font_size: 46, border_radius: 14, position: 'center' } },
+      minimal: { label: 'ミニマル', values: { preset: 'minimal', text_color: '#f8fafc', accent_color: '#94a3b8', bg_color: '#0f172a', bg_opacity: 0.45, date_font_size: 22, time_font_size: 38, border_radius: 8, position: 'top-right' } },
+      neon: { label: 'ネオン', values: { preset: 'neon', text_color: '#e0f2fe', accent_color: '#38bdf8', bg_color: '#090d1f', bg_opacity: 0.88, date_font_size: 28, time_font_size: 48, border_radius: 16, position: 'center' } },
+      pastel: { label: 'パステル', values: { preset: 'pastel', text_color: '#fff1f2', accent_color: '#f9a8d4', bg_color: '#3b1d3e', bg_opacity: 0.78, date_font_size: 26, time_font_size: 44, border_radius: 22, position: 'center' } },
+    },
+    ticker: {
+      default: { label: '標準', values: { preset: 'default', text_color: '#ffffff', accent_color: '#a970ff', bg_color: '#0f0f14', bg_opacity: 0.75, font_size: 46, bar_height: 56, position: 'bottom', badge_text: 'INFO' } },
+      minimal: { label: 'ミニマル', values: { preset: 'minimal', text_color: '#f8fafc', accent_color: '#64748b', bg_color: '#0f172a', bg_opacity: 0.65, font_size: 34, bar_height: 46, position: 'bottom', badge_text: 'NEWS' } },
+      neon: { label: 'ネオン', values: { preset: 'neon', text_color: '#e0f2fe', accent_color: '#06b6d4', bg_color: '#020617', bg_opacity: 0.85, font_size: 44, bar_height: 56, position: 'top', badge_text: 'LIVE' } },
+      warm: { label: 'ウォーム', values: { preset: 'warm', text_color: '#fffbeb', accent_color: '#f59e0b', bg_color: '#291507', bg_opacity: 0.82, font_size: 42, bar_height: 54, position: 'bottom', badge_text: 'INFO' } },
+    },
+    stamp_alert: {
+      default: { label: '標準', values: { preset: 'default', stamp_size: 130, stop_left: 60, position: 'left', duration_sec: 6.2, shadow_opacity: 0.85 } },
+      compact: { label: 'コンパクト', values: { preset: 'compact', stamp_size: 96, stop_left: 36, position: 'left', duration_sec: 4.5, shadow_opacity: 0.75 } },
+      big: { label: '大きめ', values: { preset: 'big', stamp_size: 190, stop_left: 80, position: 'left', duration_sec: 7.0, shadow_opacity: 0.9 } },
+      minimal: { label: '右端シンプル', values: { preset: 'minimal', stamp_size: 120, stop_left: 48, position: 'right', duration_sec: 5.0, shadow_opacity: 0.6 } },
+    },
+    comment_viewer: {
+      default: { label: 'スタンダード', values: { preset: 'default', font_size: 16, text_color: '#f8fafc', bg_color: '#0f1118', bg_opacity: 0.84, accent_color: '#a855f7' } },
+      comic: { label: 'コミック吹き出し', values: { preset: 'comic', font_size: 18, text_color: '#ffffff', bg_color: '#1e1b4b', bg_opacity: 0.9, accent_color: '#f59e0b' } },
+    },
+  };
+
+  const STYLE_FIELD_DEFS = {
+    clock: [
+      { key: 'text_color', label: '文字色', type: 'color' },
+      { key: 'accent_color', label: 'アクセント色', type: 'color' },
+      { key: 'bg_color', label: '背景色', type: 'color' },
+      { key: 'bg_opacity', label: '背景不透明度 (0〜1)', type: 'range', min: 0, max: 1, step: 0.05 },
+      { key: 'date_font_size', label: '日付サイズ (px)', type: 'number', min: 12, max: 96, step: 1 },
+      { key: 'time_font_size', label: '時刻サイズ (px)', type: 'number', min: 16, max: 140, step: 1 },
+      { key: 'border_radius', label: '角丸 (px)', type: 'number', min: 0, max: 48, step: 1 },
+      {
+        key: 'position',
+        label: '表示位置',
+        type: 'select',
+        options: [
+          ['center', '中央'],
+          ['top-left', '左上'],
+          ['top-right', '右上'],
+          ['bottom-left', '左下'],
+          ['bottom-right', '右下'],
+        ],
+      },
+    ],
+    ticker: [
+      { key: 'text_color', label: '文字色', type: 'color' },
+      { key: 'accent_color', label: 'アクセント色', type: 'color' },
+      { key: 'bg_color', label: '背景色', type: 'color' },
+      { key: 'bg_opacity', label: '背景不透明度 (0〜1)', type: 'range', min: 0, max: 1, step: 0.05 },
+      { key: 'font_size', label: '文字サイズ (px)', type: 'number', min: 16, max: 96, step: 1 },
+      { key: 'bar_height', label: 'バーの高さ (px)', type: 'number', min: 32, max: 140, step: 1 },
+      {
+        key: 'position',
+        label: '表示位置',
+        type: 'select',
+        options: [
+          ['bottom', '画面下'],
+          ['top', '画面上'],
+        ],
+      },
+      { key: 'badge_text', label: '左端バッジ文字（空で非表示）', type: 'text', maxLength: 24 },
+    ],
+    stamp_alert: [
+      { key: 'stamp_size', label: 'スタンプサイズ (px)', type: 'number', min: 48, max: 360, step: 2 },
+      { key: 'stop_left', label: '端からの余白 (px)', type: 'number', min: 0, max: 600, step: 4 },
+      {
+        key: 'position',
+        label: '表示側',
+        type: 'select',
+        options: [
+          ['left', '左端'],
+          ['right', '右端'],
+        ],
+      },
+      { key: 'duration_sec', label: '表示時間 (秒)', type: 'number', min: 2, max: 15, step: 0.2 },
+      { key: 'shadow_opacity', label: '影の濃さ (0〜1)', type: 'range', min: 0, max: 1, step: 0.05 },
+    ],
+    comment_viewer: [
+      { key: 'font_size', label: '文字サイズ (px)', type: 'number', min: 12, max: 48, step: 1 },
+      { key: 'text_color', label: '文字色', type: 'color' },
+      { key: 'bg_color', label: 'カード背景色', type: 'color' },
+      { key: 'bg_opacity', label: '背景不透明度 (0〜1)', type: 'range', min: 0, max: 1, step: 0.05 },
+      { key: 'accent_color', label: 'アクセント色', type: 'color' },
+    ],
+  };
+
+  const STYLE_OPEN_URLS = {
+    clock: '/Clock/Date.html',
+    ticker: '/Ticker/info.html',
+    stamp_alert: '/StampAlert_Twitch/stamp-alert.html',
+    comment_viewer: '/CommentViewer/index.html',
+  };
+
+  const state = {
+    config: null,
+    enabledWidgets: {},
+    savingWidgets: {},
+    widgetToggleEpoch: {},
+    widgetStyles: {},
+    tickerPresets: DEFAULT_TICKER_PRESETS.map((p) => ({ ...p })),
+    activeTab: 'dashboard',
+    activeStyleWidget: 'clock',
+    wizardStep: 1,
+    wizardDraftEnabled: {},
+  };
+
+  function parseObsPortInput(rawValue) {
+    const trimmed = String(rawValue ?? '').trim();
+    if (trimmed === '') return 4455;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : trimmed;
+  }
+
+  let toastTimer = null;
+
+  function showToast(message, isError = false) {
+    const el = document.getElementById('toast-banner');
+    if (!el) return;
+    el.textContent = message;
+    el.classList.toggle('is-err', Boolean(isError));
+    el.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.hidden = true;
+    }, 3500);
+  }
+
+  function fullObsUrl(path) {
+    if (!path) return '';
+    return `${window.location.origin}${path}`;
+  }
+
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('URL をコピーしました');
+        return;
+      }
+    } catch (e) {}
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('URL をコピーしました');
+    } catch (e) {
+      showToast('コピーに失敗しました', true);
+    }
+    document.body.removeChild(ta);
+  }
+
+  async function apiSaveConfig(payload) {
+    const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    const res = await doFetch('/api/twitch/save-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 || res.status === 403) {
+      const panel = document.getElementById('token-panel');
+      if (panel) panel.hidden = false;
+      throw new Error('認証が必要です。LAN 端末の場合は API トークンを入力してください。');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `保存に失敗しました (${res.status})`);
+    }
+    return data;
+  }
+
+  async function apiTestObs(port, password) {
+    const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    const body = { obs_ws_port: port };
+    if (password !== '') {
+      body.obs_password = password;
+    }
+    const res = await doFetch('/api/obs/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 || res.status === 403) {
+      const panel = document.getElementById('token-panel');
+      if (panel) panel.hidden = false;
+      throw new Error('OBS 接続テストの権限がありません（API トークンを設定してください）。');
+    }
+    if (!res.ok && data.ok === undefined) {
+      throw new Error(data.error || `テストに失敗しました (${res.status})`);
+    }
+    return data;
+  }
+
+  function renderObsTestResult(targetEl, res) {
+    if (!targetEl) return;
+    targetEl.hidden = false;
+    targetEl.className = `obs-result ${res.ok ? 'ok' : 'err'}`;
+    targetEl.innerHTML = '';
+
+    const title = document.createElement('strong');
+    if (res.ok) {
+      const scenes = Array.isArray(res.scenes) ? res.scenes : [];
+      const sources = Array.isArray(res.sources) ? res.sources : [];
+      title.textContent = `OBS に接続できました（ポート ${res.port} / シーン ${scenes.length} 件・ソース ${sources.length} 件）`;
+      targetEl.appendChild(title);
+      if (scenes.length > 0) {
+        const p = document.createElement('p');
+        p.className = 'hint';
+        p.style.marginTop = '6px';
+        p.textContent = `シーン候補: ${scenes.slice(0, 8).join(' / ')}${scenes.length > 8 ? ' ...' : ''}`;
+        targetEl.appendChild(p);
+      }
+      if (sources.length > 0) {
+        const p2 = document.createElement('p');
+        p2.className = 'hint';
+        p2.style.marginTop = '4px';
+        const names = sources.slice(0, 8).map((s) => s.name);
+        p2.textContent = `ソース候補: ${names.join(' / ')}${sources.length > 8 ? ' ...' : ''}`;
+        targetEl.appendChild(p2);
+      }
+    } else {
+      title.textContent = `接続失敗 (${res.reason || 'error'})`;
+      targetEl.appendChild(title);
+      const p = document.createElement('p');
+      p.style.margin = '4px 0 0';
+      p.textContent = res.message || 'OBS に接続できませんでした。';
+      targetEl.appendChild(p);
+    }
+  }
+
+  // --- Tabs ---
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      const isTarget = btn.dataset.tab === tabName;
+      btn.classList.toggle('active', isTarget);
+      btn.setAttribute('aria-selected', isTarget ? 'true' : 'false');
+    });
+    document.querySelectorAll('.tab-pane').forEach((pane) => {
+      const isTarget = pane.id === `tab-${tabName}`;
+      pane.hidden = !isTarget;
+      pane.classList.toggle('active', isTarget);
+    });
+  }
+
+  // --- Dashboard & Feature List ---
+  function renderDashboard() {
+    const grid = document.getElementById('widget-cards-grid');
+    if (!grid) return;
+    grid.innerHTML = '';
+
+    let enabledCount = 0;
+    for (const w of WIDGET_CATALOG) {
+      const isEnabled = Boolean(state.enabledWidgets[w.id]);
+      if (isEnabled) enabledCount += 1;
+
+      const card = document.createElement('article');
+      card.className = `widget-card ${isEnabled ? 'is-enabled' : 'is-disabled'}`;
+      card.dataset.widgetId = w.id;
+
+      const head = document.createElement('div');
+      head.className = 'widget-card-head';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'widget-title-wrap';
+
+      const title = document.createElement('h3');
+      title.className = 'widget-name';
+      title.textContent = w.name;
+      titleWrap.appendChild(title);
+
+      const badge = document.createElement('span');
+      badge.className = `badge ${w.requiresExternal ? 'badge-ext' : 'badge-free'}`;
+      badge.textContent = w.requiresExternal ? '外部連携が必要' : '登録不要';
+      titleWrap.appendChild(badge);
+
+      const isSaving = Boolean(state.savingWidgets[w.id]);
+      const toggleLabel = document.createElement('label');
+      toggleLabel.className = 'toggle-switch';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = isEnabled;
+      chk.disabled = isSaving;
+      chk.setAttribute('aria-label', `${w.name}を有効化`);
+      const chkSpan = document.createElement('span');
+      chkSpan.textContent = isSaving ? '保存中...' : (isEnabled ? '有効' : '無効');
+      chk.addEventListener('change', async () => {
+        if (state.savingWidgets[w.id]) {
+          chk.checked = Boolean(state.enabledWidgets[w.id]);
+          return;
+        }
+        const prevVal = Boolean(state.enabledWidgets[w.id]);
+        const nextVal = chk.checked;
+        const myEpoch = (state.widgetToggleEpoch[w.id] || 0) + 1;
+        state.widgetToggleEpoch[w.id] = myEpoch;
+        state.savingWidgets[w.id] = true;
+        state.enabledWidgets[w.id] = nextVal;
+        renderDashboard();
+        try {
+          await apiSaveConfig({ enabled_widgets: { [w.id]: nextVal } });
+          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
+          showToast(`${w.name}を${nextVal ? '有効' : '無効'}にしました`);
+        } catch (err) {
+          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
+          state.enabledWidgets[w.id] = prevVal;
+          showToast(err.message, true);
+        } finally {
+          if (state.widgetToggleEpoch[w.id] === myEpoch) {
+            state.savingWidgets[w.id] = false;
+            renderDashboard();
+          }
+        }
+      });
+      toggleLabel.appendChild(chk);
+      toggleLabel.appendChild(chkSpan);
+
+      head.appendChild(titleWrap);
+      head.appendChild(toggleLabel);
+      card.appendChild(head);
+
+      const desc = document.createElement('p');
+      desc.className = 'widget-desc';
+      desc.textContent = w.description;
+      card.appendChild(desc);
+
+      if (w.obsUrl) {
+        const urlBox = document.createElement('div');
+        urlBox.className = 'obs-url-box';
+
+        const meta = document.createElement('div');
+        meta.className = 'obs-url-meta';
+        const metaLabel = document.createElement('span');
+        metaLabel.textContent = 'OBS ブラウザソース';
+        const metaSize = document.createElement('span');
+        metaSize.textContent = `推奨: ${w.obsSize}`;
+        meta.appendChild(metaLabel);
+        meta.appendChild(metaSize);
+        urlBox.appendChild(meta);
+
+        const row = document.createElement('div');
+        row.className = 'obs-url-row';
+        const urlFull = fullObsUrl(w.obsUrl);
+        const urlSpan = document.createElement('span');
+        urlSpan.className = 'obs-url-text';
+        urlSpan.textContent = urlFull;
+        urlSpan.title = urlFull;
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn btn-sm btn-secondary';
+        copyBtn.textContent = 'コピー';
+        copyBtn.addEventListener('click', () => copyText(urlFull));
+        row.appendChild(urlSpan);
+        row.appendChild(copyBtn);
+        urlBox.appendChild(row);
+        card.appendChild(urlBox);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'widget-actions';
+
+      if (w.hasStyleEditor) {
+        const btnStyle = document.createElement('button');
+        btnStyle.type = 'button';
+        btnStyle.className = 'btn btn-sm btn-secondary';
+        btnStyle.textContent = '見た目設定';
+        btnStyle.addEventListener('click', () => {
+          selectStyleWidget(w.id);
+          switchTab('styles');
+        });
+        actions.appendChild(btnStyle);
+      }
+
+      if (w.hasTickerTab) {
+        const btnTicker = document.createElement('button');
+        btnTicker.type = 'button';
+        btnTicker.className = 'btn btn-sm btn-secondary';
+        btnTicker.textContent = '文面を編集';
+        btnTicker.addEventListener('click', () => switchTab('ticker'));
+        actions.appendChild(btnTicker);
+      }
+
+      for (const link of w.links) {
+        const a = document.createElement('a');
+        a.className = 'btn btn-sm btn-ghost';
+        a.href = link.href;
+        a.textContent = link.label;
+        actions.appendChild(a);
+      }
+
+      if (actions.children.length > 0) {
+        card.appendChild(actions);
+      }
+
+      grid.appendChild(card);
+    }
+
+    const badgeEl = document.getElementById('enabled-count-badge');
+    if (badgeEl) {
+      badgeEl.textContent = `有効: ${enabledCount} / ${WIDGET_CATALOG.length}`;
+    }
+  }
+
+  // --- First-Run Setup Wizard ---
+  function openWizard() {
+    const sec = document.getElementById('wizard-section');
+    if (!sec) return;
+    state.wizardDraftEnabled = { ...state.enabledWidgets };
+    state.wizardStep = 1;
+    sec.hidden = false;
+    renderWizardWidgets();
+    setWizardStep(1);
+    if (typeof sec.scrollIntoView === 'function') {
+      sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  function closeWizard() {
+    const sec = document.getElementById('wizard-section');
+    if (sec) sec.hidden = true;
+  }
+
+  function setWizardStep(step) {
+    state.wizardStep = step;
+    document.querySelectorAll('#wizard-step-bar .step-item').forEach((item) => {
+      const s = Number(item.dataset.step);
+      item.classList.toggle('active', s === step);
+      item.classList.toggle('done', s < step);
+    });
+    document.querySelectorAll('[data-wizard-pane]').forEach((pane) => {
+      pane.hidden = Number(pane.dataset.wizardPane) !== step;
+    });
+    if (step === 4) {
+      renderWizardObsGuide();
+    }
+  }
+
+  function renderWizardWidgets() {
+    const freeWrap = document.getElementById('wizard-widgets-free');
+    const extWrap = document.getElementById('wizard-widgets-ext');
+    if (!freeWrap || !extWrap) return;
+    freeWrap.innerHTML = '';
+    extWrap.innerHTML = '';
+
+    for (const w of WIDGET_CATALOG) {
+      const label = document.createElement('label');
+      label.className = 'wizard-widget-opt';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = Boolean(state.wizardDraftEnabled[w.id]);
+      chk.addEventListener('change', () => {
+        state.wizardDraftEnabled[w.id] = chk.checked;
+      });
+      const textDiv = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.style.display = 'block';
+      strong.style.fontSize = '13px';
+      strong.textContent = w.name;
+      const small = document.createElement('span');
+      small.className = 'hint';
+      small.textContent = w.description;
+      textDiv.appendChild(strong);
+      textDiv.appendChild(small);
+
+      label.appendChild(chk);
+      label.appendChild(textDiv);
+      (w.requiresExternal ? extWrap : freeWrap).appendChild(label);
+    }
+  }
+
+  function renderWizardObsGuide() {
+    const list = document.getElementById('wizard-obs-guide-list');
+    if (!list) return;
+    list.innerHTML = '';
+    const selected = WIDGET_CATALOG.filter((w) => state.wizardDraftEnabled[w.id] && w.obsUrl);
+    if (selected.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'hint';
+      p.textContent = 'ブラウザソース登録が必要な機能は選択されていません（後から管理画面トップでいつでも追加できます）。';
+      list.appendChild(p);
+      return;
+    }
+    for (const w of selected) {
+      const item = document.createElement('div');
+      item.className = 'guide-item';
+      const urlFull = fullObsUrl(w.obsUrl);
+      const top = document.createElement('div');
+      top.className = 'obs-url-meta';
+      const nameStrong = document.createElement('strong');
+      nameStrong.style.color = '#e2e8f0';
+      nameStrong.textContent = w.name;
+      const sizeSpan = document.createElement('span');
+      sizeSpan.textContent = `推奨サイズ: ${w.obsSize}`;
+      top.appendChild(nameStrong);
+      top.appendChild(sizeSpan);
+
+      const row = document.createElement('div');
+      row.className = 'obs-url-row';
+      const urlSpan = document.createElement('span');
+      urlSpan.className = 'obs-url-text';
+      urlSpan.textContent = urlFull;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-sm btn-secondary';
+      btn.textContent = 'URL コピー';
+      btn.addEventListener('click', () => copyText(urlFull));
+      row.appendChild(urlSpan);
+      row.appendChild(btn);
+
+      item.appendChild(top);
+      item.appendChild(row);
+      list.appendChild(item);
+    }
+  }
+
+  // --- Style Editor ---
+  function getActiveStyleObj() {
+    const wkey = state.activeStyleWidget;
+    if (!state.widgetStyles[wkey]) {
+      state.widgetStyles[wkey] = { ...STYLE_PRESETS[wkey].default.values, custom_css: '' };
+    }
+    return state.widgetStyles[wkey];
+  }
+
+  function selectStyleWidget(wkey) {
+    if (!STYLE_FIELD_DEFS[wkey]) return;
+    state.activeStyleWidget = wkey;
+    document.querySelectorAll('[data-style-widget]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.styleWidget === wkey);
+    });
+    const openLink = document.getElementById('link-preview-open');
+    if (openLink && STYLE_OPEN_URLS[wkey]) {
+      openLink.href = STYLE_OPEN_URLS[wkey];
+    }
+    renderStyleEditor();
+  }
+
+  function renderStyleEditor() {
+    const wkey = state.activeStyleWidget;
+    const styleObj = getActiveStyleObj();
+    const presetsWrap = document.getElementById('style-preset-buttons');
+    const fieldsWrap = document.getElementById('style-fields-container');
+    const cssInput = document.getElementById('style-custom-css');
+    const cssCount = document.getElementById('style-css-count');
+    if (!presetsWrap || !fieldsWrap || !cssInput) return;
+
+    presetsWrap.innerHTML = '';
+    const presets = STYLE_PRESETS[wkey] || {};
+    Object.entries(presets).forEach(([pkey, pdef]) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `chip-btn ${styleObj.preset === pkey ? 'active' : ''}`;
+      btn.textContent = pdef.label;
+      btn.addEventListener('click', () => {
+        Object.assign(styleObj, pdef.values);
+        renderStyleEditor();
+      });
+      presetsWrap.appendChild(btn);
+    });
+
+    fieldsWrap.innerHTML = '';
+    for (const def of STYLE_FIELD_DEFS[wkey]) {
+      const field = document.createElement('div');
+      field.className = 'field';
+      const label = document.createElement('label');
+      label.textContent = def.label;
+      const inputId = `style-field-${wkey}-${def.key}`;
+      label.htmlFor = inputId;
+      field.appendChild(label);
+
+      if (def.type === 'color') {
+        const row = document.createElement('div');
+        row.className = 'color-input-row';
+        const picker = document.createElement('input');
+        picker.type = 'color';
+        picker.id = inputId;
+        picker.value = styleObj[def.key] || '#ffffff';
+        const text = document.createElement('input');
+        text.type = 'text';
+        text.value = styleObj[def.key] || '#ffffff';
+        text.maxLength = 7;
+        picker.addEventListener('input', () => {
+          styleObj[def.key] = picker.value;
+          text.value = picker.value;
+          renderStylePreview();
+        });
+        text.addEventListener('input', () => {
+          const v = text.value.trim();
+          styleObj[def.key] = v;
+          if (/^#[0-9a-fA-F]{6}$/.test(v)) picker.value = v;
+          renderStylePreview();
+        });
+        row.appendChild(picker);
+        row.appendChild(text);
+        field.appendChild(row);
+      } else if (def.type === 'range') {
+        const inp = document.createElement('input');
+        inp.type = 'range';
+        inp.id = inputId;
+        inp.min = String(def.min);
+        inp.max = String(def.max);
+        inp.step = String(def.step);
+        inp.value = String(styleObj[def.key] ?? def.max);
+        const valSpan = document.createElement('span');
+        valSpan.className = 'hint';
+        valSpan.textContent = `${Math.round(Number(inp.value) * 100)}%`;
+        inp.addEventListener('input', () => {
+          const num = Number(inp.value);
+          styleObj[def.key] = num;
+          valSpan.textContent = `${Math.round(num * 100)}%`;
+          renderStylePreview();
+        });
+        field.appendChild(inp);
+        field.appendChild(valSpan);
+      } else if (def.type === 'number') {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.id = inputId;
+        inp.min = String(def.min);
+        inp.max = String(def.max);
+        inp.step = String(def.step || 1);
+        inp.value = String(styleObj[def.key] ?? def.min);
+        inp.addEventListener('input', () => {
+          const num = Number(inp.value);
+          if (Number.isFinite(num)) {
+            styleObj[def.key] = def.step && def.step < 1 ? num : Math.round(num);
+            renderStylePreview();
+          }
+        });
+        field.appendChild(inp);
+      } else if (def.type === 'select') {
+        const sel = document.createElement('select');
+        sel.id = inputId;
+        for (const [optVal, optLabel] of def.options) {
+          const opt = document.createElement('option');
+          opt.value = optVal;
+          opt.textContent = optLabel;
+          sel.appendChild(opt);
+        }
+        sel.value = styleObj[def.key] || def.options[0][0];
+        sel.addEventListener('change', () => {
+          styleObj[def.key] = sel.value;
+          renderStylePreview();
+        });
+        field.appendChild(sel);
+      } else {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.id = inputId;
+        if (def.maxLength) inp.maxLength = def.maxLength;
+        inp.value = String(styleObj[def.key] ?? '');
+        inp.addEventListener('input', () => {
+          styleObj[def.key] = inp.value;
+          renderStylePreview();
+        });
+        field.appendChild(inp);
+      }
+
+      fieldsWrap.appendChild(field);
+    }
+
+    cssInput.value = styleObj.custom_css || '';
+    if (cssCount) cssCount.textContent = `${cssInput.value.length} / 4000`;
+    renderStylePreview();
+  }
+
+  function hexToRgbaPreview(hex, opacity) {
+    const clean = String(hex || '#0f172a').replace('#', '');
+    if (clean.length !== 6) return `rgba(15, 23, 42, ${opacity ?? 0.8})`;
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${opacity ?? 0.8})`;
+  }
+
+  function renderStylePreview() {
+    const stage = document.getElementById('style-preview-stage');
+    if (!stage) return;
+    const wkey = state.activeStyleWidget;
+    const s = getActiveStyleObj();
+    stage.innerHTML = '';
+
+    if (wkey === 'clock') {
+      const card = document.createElement('div');
+      card.style.padding = '10px 18px';
+      card.style.borderRadius = `${s.border_radius ?? 14}px`;
+      card.style.background = hexToRgbaPreview(s.bg_color, s.bg_opacity);
+      card.style.border = '2px solid rgba(255,255,255,0.22)';
+      card.style.textAlign = 'center';
+      card.style.color = s.text_color || '#ffffff';
+      const accentColor = s.accent_color || '#ffffff';
+      const d = document.createElement('div');
+      d.style.fontSize = `${Math.min(28, Math.max(12, Math.round((s.date_font_size || 28) * 0.7)))}px`;
+      d.style.fontWeight = '700';
+      d.appendChild(document.createTextNode('12/15 '));
+      const dDay = document.createElement('span');
+      dDay.style.color = accentColor;
+      dDay.textContent = '(火)';
+      d.appendChild(dDay);
+      const t = document.createElement('div');
+      t.style.fontSize = `${Math.min(44, Math.max(18, Math.round((s.time_font_size || 46) * 0.75)))}px`;
+      t.style.fontWeight = '700';
+      t.style.fontFamily = 'ui-monospace, monospace';
+      t.appendChild(document.createTextNode('21'));
+      const tColon = document.createElement('span');
+      tColon.style.color = accentColor;
+      tColon.textContent = ':';
+      t.appendChild(tColon);
+      t.appendChild(document.createTextNode('30'));
+      card.appendChild(d);
+      card.appendChild(t);
+      stage.appendChild(card);
+    } else if (wkey === 'ticker') {
+      const bar = document.createElement('div');
+      bar.style.width = '100%';
+      bar.style.height = `${Math.min(68, Math.max(32, s.bar_height || 56))}px`;
+      bar.style.background = hexToRgbaPreview(s.bg_color, s.bg_opacity);
+      bar.style.display = 'flex';
+      bar.style.alignItems = 'center';
+      bar.style.overflow = 'hidden';
+      bar.style.borderRadius = '6px';
+      if ((s.badge_text || '').trim()) {
+        const badge = document.createElement('div');
+        badge.style.background = s.accent_color || '#a970ff';
+        badge.style.color = '#fff';
+        badge.style.padding = '0 12px';
+        badge.style.height = '100%';
+        badge.style.display = 'flex';
+        badge.style.alignItems = 'center';
+        badge.style.fontWeight = '800';
+        badge.textContent = s.badge_text.trim();
+        bar.appendChild(badge);
+      }
+      const txt = document.createElement('div');
+      txt.style.padding = '0 12px';
+      txt.style.color = s.text_color || '#ffffff';
+      txt.style.fontSize = `${Math.min(24, Math.max(12, Math.round((s.font_size || 46) * 0.45)))}px`;
+      txt.style.fontWeight = '700';
+      txt.style.whiteSpace = 'nowrap';
+      txt.textContent = '配信へのご参加ありがとうございます！ ◆';
+      bar.appendChild(txt);
+      stage.appendChild(bar);
+    } else if (wkey === 'stamp_alert') {
+      const wrap = document.createElement('div');
+      wrap.style.width = '100%';
+      wrap.style.display = 'flex';
+      wrap.style.justifyContent = s.position === 'right' ? 'flex-end' : 'flex-start';
+      const box = document.createElement('div');
+      const sz = Math.min(120, Math.max(40, Math.round((s.stamp_size || 130) * 0.65)));
+      box.style.width = `${sz}px`;
+      box.style.height = `${sz}px`;
+      box.style.borderRadius = '16px';
+      box.style.background = 'linear-gradient(135deg, #a855f7, #38bdf8)';
+      box.style.display = 'flex';
+      box.style.alignItems = 'center';
+      box.style.justifyContent = 'center';
+      box.style.fontSize = `${Math.round(sz * 0.5)}px`;
+      box.style.filter = `drop-shadow(0 6px 14px rgba(0, 0, 0, ${s.shadow_opacity ?? 0.85}))`;
+      box.textContent = '✨';
+      wrap.appendChild(box);
+      stage.appendChild(wrap);
+    } else if (wkey === 'comment_viewer') {
+      const card = document.createElement('div');
+      card.style.width = '100%';
+      card.style.padding = '10px 14px';
+      card.style.borderRadius = s.preset === 'comic' ? '18px' : '10px';
+      card.style.background = hexToRgbaPreview(s.bg_color, s.bg_opacity);
+      card.style.border = `2px solid ${s.accent_color || '#a855f7'}`;
+      card.style.color = s.text_color || '#ffffff';
+      const user = document.createElement('div');
+      user.style.fontSize = '12px';
+      user.style.fontWeight = '700';
+      user.style.color = s.accent_color || '#a855f7';
+      user.textContent = 'リスナーA';
+      const msg = document.createElement('div');
+      msg.style.fontSize = `${Math.min(26, Math.max(12, s.font_size || 16))}px`;
+      msg.style.fontWeight = '700';
+      msg.textContent = 'こんにちは！配信楽しみにしています！';
+      card.appendChild(user);
+      card.appendChild(msg);
+      stage.appendChild(card);
+    }
+  }
+
+  async function saveActiveStyle() {
+    const wkey = state.activeStyleWidget;
+    const styleObj = { ...getActiveStyleObj() };
+    const cssInput = document.getElementById('style-custom-css');
+    if (cssInput) styleObj.custom_css = cssInput.value;
+
+    const payload = { widget_styles: { [wkey]: styleObj } };
+    if (wkey === 'comment_viewer' && (styleObj.preset === 'default' || styleObj.preset === 'comic')) {
+      payload.viewer_settings = { theme: styleObj.preset };
+    }
+
+    try {
+      await apiSaveConfig(payload);
+      state.widgetStyles[wkey] = styleObj;
+      if (window.OBSWidgetStyle && typeof window.OBSWidgetStyle.broadcastStyleUpdate === 'function') {
+        window.OBSWidgetStyle.broadcastStyleUpdate(wkey, styleObj);
+      }
+      if (wkey === 'comment_viewer') {
+        try {
+          const cvCh = new BroadcastChannel('obs_widgets_comment_viewer_v1');
+          cvCh.postMessage({ type: 'update_settings', settings: { theme: styleObj.preset } });
+          cvCh.close();
+        } catch (e) {}
+      }
+      showToast('見た目設定を保存し、即時反映しました');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  // --- Ticker Editor ---
+  function broadcastTicker(text, speed) {
+    try {
+      const ch = new BroadcastChannel('stream_ticker_broadcast_v1');
+      ch.postMessage({ type: 'UPDATE_TICKER', text, speed });
+      ch.close();
+    } catch (e) {}
+    try {
+      localStorage.setItem('stream_ticker_message_v1', text);
+      localStorage.setItem('stream_ticker_speed_v1', String(speed));
+    } catch (e) {}
+  }
+
+  function renderTickerPresets() {
+    const list = document.getElementById('ticker-presets-list');
+    if (!list) return;
+    list.innerHTML = '';
+
+    state.tickerPresets.forEach((preset, idx) => {
+      const row = document.createElement('div');
+      row.className = 'preset-row-card';
+
+      const inpLabel = document.createElement('input');
+      inpLabel.type = 'text';
+      inpLabel.maxLength = 40;
+      inpLabel.placeholder = 'ラベル';
+      inpLabel.value = preset.label || '';
+      inpLabel.addEventListener('input', () => {
+        state.tickerPresets[idx].label = inpLabel.value;
+      });
+
+      const inpMsg = document.createElement('input');
+      inpMsg.type = 'text';
+      inpMsg.maxLength = 500;
+      inpMsg.placeholder = 'お知らせメッセージ';
+      inpMsg.value = preset.msg || '';
+      inpMsg.addEventListener('input', () => {
+        state.tickerPresets[idx].msg = inpMsg.value;
+      });
+
+      const btns = document.createElement('div');
+      btns.className = 'inline-controls';
+
+      const btnUse = document.createElement('button');
+      btnUse.type = 'button';
+      btnUse.className = 'btn btn-sm btn-secondary';
+      btnUse.textContent = '表示';
+      btnUse.addEventListener('click', async () => {
+        const txt = (state.tickerPresets[idx].msg || '').trim();
+        if (!txt) return;
+        const textEl = document.getElementById('ticker-text-input');
+        const speedEl = document.getElementById('ticker-speed-range');
+        if (textEl) textEl.value = txt;
+        const speed = Number(speedEl ? speedEl.value : 80);
+        try {
+          await apiSaveConfig({ current_ticker: txt, ticker_speed: speed });
+          broadcastTicker(txt, speed);
+          showToast(`「${state.tickerPresets[idx].label || '定型文'}」をお知らせバーへ反映しました`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn btn-sm btn-danger';
+      btnDel.textContent = '削除';
+      btnDel.disabled = state.tickerPresets.length <= 1;
+      btnDel.addEventListener('click', () => {
+        state.tickerPresets.splice(idx, 1);
+        renderTickerPresets();
+      });
+
+      btns.appendChild(btnUse);
+      btns.appendChild(btnDel);
+
+      row.appendChild(inpLabel);
+      row.appendChild(inpMsg);
+      row.appendChild(btns);
+      list.appendChild(row);
+    });
+  }
+
+  // --- Initial Load ---
+  async function loadInitialConfig() {
+    const statusBadge = document.getElementById('server-status-badge');
+    try {
+      const res = await fetch('/api/config', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const cfg = await res.json();
+      state.config = cfg;
+
+      if (statusBadge) {
+        statusBadge.textContent = '接続中';
+        statusBadge.className = 'pill pill-ok';
+      }
+
+      if (cfg.config_status && cfg.config_status.status === 'corrupt') {
+        const banner = document.getElementById('config-error-banner');
+        const detail = document.getElementById('config-error-detail');
+        if (banner) banner.hidden = false;
+        if (detail) detail.textContent = cfg.config_status.error || 'JSON 構文を確認してください。';
+      }
+
+      const linkController = document.getElementById('link-controller');
+      if (linkController) {
+        linkController.hidden = !cfg.controller_enabled;
+      }
+
+      const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+      const tokenToggle = document.getElementById('btn-toggle-token');
+      if (tokenToggle) {
+        tokenToggle.hidden = isLocal;
+      }
+
+      state.enabledWidgets = Object.assign({}, cfg.enabled_widgets || {});
+      state.widgetStyles = JSON.parse(JSON.stringify(cfg.widget_styles || {}));
+
+      if (Array.isArray(cfg.ticker_presets) && cfg.ticker_presets.length > 0) {
+        state.tickerPresets = cfg.ticker_presets.map((p) => ({
+          label: String(p.label || ''),
+          msg: String(p.msg || ''),
+        }));
+      }
+
+      // Common & Wizard fields (NEVER populate obs_password in plain text!)
+      const port = cfg.obs_ws_port || 4455;
+      const pwConfigured = Boolean(cfg.obs_password_configured);
+      const pwNote = pwConfigured
+        ? '設定済みです（変更する場合のみ新しいパスワードを入力してください）'
+        : '未設定です（OBS 側でパスワード認証が有効な場合は入力してください）';
+
+      document.getElementById('common-obs-port').value = String(port);
+      document.getElementById('common-obs-password').value = '';
+      document.getElementById('common-obs-pw-status').textContent = pwNote;
+      document.getElementById('common-streamer-name').value = cfg.streamer_name || '';
+      document.getElementById('common-channel-name').value = cfg.channel_name || '';
+      document.getElementById('common-youtube-handle').value = cfg.youtube_handle || '';
+
+      document.getElementById('wiz-obs-port').value = String(port);
+      document.getElementById('wiz-obs-password').value = '';
+      document.getElementById('wiz-obs-pw-hint').textContent = pwNote;
+      document.getElementById('wiz-streamer-name').value = cfg.streamer_name || '';
+      document.getElementById('wiz-channel-name').value = cfg.channel_name || '';
+      document.getElementById('wiz-youtube-handle').value = cfg.youtube_handle || '';
+
+      // Ticker editor
+      document.getElementById('ticker-text-input').value = cfg.current_ticker || DEFAULT_TICKER_PRESETS[1].msg;
+      const spd = Number(cfg.ticker_speed) || 80;
+      document.getElementById('ticker-speed-range').value = String(spd);
+      document.getElementById('ticker-speed-label').textContent = String(spd);
+
+      renderDashboard();
+      selectStyleWidget(state.activeStyleWidget);
+      renderTickerPresets();
+
+      if (!cfg.wizard_completed) {
+        openWizard();
+      }
+    } catch (err) {
+      if (statusBadge) {
+        statusBadge.textContent = '未接続';
+        statusBadge.className = 'pill pill-err';
+      }
+      showToast('サーバー設定の読み込みに失敗しました', true);
+    }
+  }
+
+  // --- Event Bindings ---
+  function bindEvents() {
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    document.querySelectorAll('[data-style-widget]').forEach((btn) => {
+      btn.addEventListener('click', () => selectStyleWidget(btn.dataset.styleWidget));
+    });
+
+    document.getElementById('btn-open-wizard').addEventListener('click', openWizard);
+    document.getElementById('btn-rerun-wizard').addEventListener('click', openWizard);
+    document.getElementById('btn-close-wizard').addEventListener('click', closeWizard);
+
+    document.getElementById('btn-toggle-token').addEventListener('click', () => {
+      const panel = document.getElementById('token-panel');
+      if (panel) panel.hidden = !panel.hidden;
+    });
+
+    document.getElementById('btn-save-token').addEventListener('click', () => {
+      const val = (document.getElementById('api-token-input').value || '').trim();
+      if (typeof window.setWidgetApiToken === 'function') {
+        window.setWidgetApiToken(val);
+      }
+      document.getElementById('api-token-input').value = '';
+      document.getElementById('token-panel').hidden = true;
+      showToast('API トークンを適用しました');
+    });
+
+    // Wizard navigation
+    document.getElementById('btn-wiz-next-1').addEventListener('click', () => setWizardStep(2));
+    document.getElementById('btn-wiz-prev-2').addEventListener('click', () => setWizardStep(1));
+    document.getElementById('btn-wiz-skip-2').addEventListener('click', () => setWizardStep(3));
+    document.getElementById('btn-wiz-next-2').addEventListener('click', () => setWizardStep(3));
+    document.getElementById('btn-wiz-prev-3').addEventListener('click', () => setWizardStep(2));
+    document.getElementById('btn-wiz-prev-4').addEventListener('click', () => setWizardStep(3));
+
+    document.getElementById('btn-wiz-obs-test').addEventListener('click', async () => {
+      const port = parseObsPortInput(document.getElementById('wiz-obs-port').value);
+      const pw = document.getElementById('wiz-obs-password').value;
+      const resEl = document.getElementById('wiz-obs-result');
+      try {
+        const res = await apiTestObs(port, pw);
+        renderObsTestResult(resEl, res);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-wiz-obs-save').addEventListener('click', async () => {
+      const port = parseObsPortInput(document.getElementById('wiz-obs-port').value);
+      const pw = document.getElementById('wiz-obs-password').value;
+      const payload = { obs_ws_port: port };
+      if (pw !== '') payload.obs_password = pw;
+      try {
+        await apiSaveConfig(payload);
+        document.getElementById('wiz-obs-password').value = '';
+        document.getElementById('common-obs-port').value = String(port);
+        if (pw !== '') {
+          const note = '設定済みです（変更する場合のみ新しいパスワードを入力してください）';
+          document.getElementById('wiz-obs-pw-hint').textContent = note;
+          document.getElementById('common-obs-pw-status').textContent = note;
+        }
+        showToast('OBS 接続設定を保存しました');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-wiz-next-3').addEventListener('click', async () => {
+      const payload = {
+        streamer_name: document.getElementById('wiz-streamer-name').value.trim(),
+        channel_name: document.getElementById('wiz-channel-name').value.trim(),
+        youtube_handle: document.getElementById('wiz-youtube-handle').value.trim(),
+      };
+      try {
+        await apiSaveConfig(payload);
+        document.getElementById('common-streamer-name').value = payload.streamer_name;
+        document.getElementById('common-channel-name').value = payload.channel_name;
+        document.getElementById('common-youtube-handle').value = payload.youtube_handle;
+        setWizardStep(4);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-wiz-finish').addEventListener('click', async () => {
+      try {
+        await apiSaveConfig({
+          enabled_widgets: { ...state.wizardDraftEnabled },
+          wizard_completed: true,
+        });
+        for (const w of WIDGET_CATALOG) {
+          state.widgetToggleEpoch[w.id] = (state.widgetToggleEpoch[w.id] || 0) + 1;
+          state.savingWidgets[w.id] = false;
+        }
+        state.enabledWidgets = { ...state.wizardDraftEnabled };
+        closeWizard();
+        renderDashboard();
+        showToast('初回セットアップを完了しました！');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Style Editor events
+    document.getElementById('style-custom-css').addEventListener('input', (ev) => {
+      const s = getActiveStyleObj();
+      s.custom_css = ev.target.value;
+      document.getElementById('style-css-count').textContent = `${ev.target.value.length} / 4000`;
+    });
+
+    document.getElementById('btn-style-save').addEventListener('click', saveActiveStyle);
+    document.getElementById('btn-style-reset').addEventListener('click', () => {
+      const wkey = state.activeStyleWidget;
+      state.widgetStyles[wkey] = { ...STYLE_PRESETS[wkey].default.values, custom_css: '' };
+      renderStyleEditor();
+      showToast('初期値に戻しました（保存ボタンで反映されます）');
+    });
+
+    // Ticker Editor events
+    const speedRange = document.getElementById('ticker-speed-range');
+    speedRange.addEventListener('input', () => {
+      document.getElementById('ticker-speed-label').textContent = speedRange.value;
+    });
+
+    document.getElementById('btn-ticker-apply').addEventListener('click', async () => {
+      const text = document.getElementById('ticker-text-input').value.trim();
+      const speed = Number(speedRange.value) || 80;
+      try {
+        await apiSaveConfig({ current_ticker: text, ticker_speed: speed });
+        broadcastTicker(text, speed);
+        showToast('お知らせバーを即時反映して保存しました');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-ticker-add-preset').addEventListener('click', () => {
+      if (state.tickerPresets.length >= 20) {
+        showToast('プリセットは最大 20 件までです', true);
+        return;
+      }
+      state.tickerPresets.push({ label: `定型文 ${state.tickerPresets.length + 1}`, msg: '' });
+      renderTickerPresets();
+    });
+
+    document.getElementById('btn-ticker-save-presets').addEventListener('click', async () => {
+      try {
+        await apiSaveConfig({ ticker_presets: state.tickerPresets });
+        try {
+          localStorage.setItem('stream_ticker_presets_v2', JSON.stringify(state.tickerPresets));
+        } catch (e) {}
+        showToast('定型文プリセットを保存しました');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    // Common Settings events
+    document.getElementById('btn-common-obs-test').addEventListener('click', async () => {
+      const port = parseObsPortInput(document.getElementById('common-obs-port').value);
+      const pw = document.getElementById('common-obs-password').value;
+      const resEl = document.getElementById('common-obs-result');
+      try {
+        const res = await apiTestObs(port, pw);
+        renderObsTestResult(resEl, res);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('btn-common-save').addEventListener('click', async () => {
+      const port = parseObsPortInput(document.getElementById('common-obs-port').value);
+      const pw = document.getElementById('common-obs-password').value;
+      const payload = {
+        obs_ws_port: port,
+        streamer_name: document.getElementById('common-streamer-name').value.trim(),
+        channel_name: document.getElementById('common-channel-name').value.trim(),
+        youtube_handle: document.getElementById('common-youtube-handle').value.trim(),
+      };
+      if (pw !== '') {
+        payload.obs_password = pw;
+      }
+      try {
+        await apiSaveConfig(payload);
+        document.getElementById('common-obs-password').value = '';
+        if (pw !== '') {
+          const note = '設定済みです（変更する場合のみ新しいパスワードを入力してください）';
+          document.getElementById('common-obs-pw-status').textContent = note;
+          document.getElementById('wiz-obs-pw-hint').textContent = note;
+        }
+        showToast('共通設定を保存しました');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  }
+
+  bindEvents();
+  loadInitialConfig();
+})();

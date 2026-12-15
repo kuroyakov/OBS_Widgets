@@ -6,6 +6,7 @@
 
 | 名前 | 内容 |
 | :--- | :--- |
+| **Admin** | 統合管理画面・初回セットアップウィザード・OBS 接続テスト・ウィジェット見た目設定・お知らせバー編集 |
 | **CommentViewer** | Twitch ＆ YouTube Live ＆ ツイキャス統合コメント＆アラートビュワー（自動翻訳・VOICEVOX 読み上げ・字幕連動） |
 | **PngTuber** | OBS の音声レベルに連動する口パク・瞬き付き PNGTuber オーバーレイ |
 | **Ticker** | 配信画面上部・下部のスクロールティッカー |
@@ -36,9 +37,13 @@ cd OBS_Widgets
 python3 server.py
 ```
 
-ブラウザソースの URL は `http://localhost:8080/<WidgetName>/` の形式です。
+サーバー起動後、ブラウザで `http://localhost:8080/`（または `http://localhost:8080/admin/`）を開くと**統合管理画面**が表示され、初回アクセス時は**セットアップウィザード**が自動で開きます（使う機能の選択、OBS WebSocket 接続テスト、配信者名・チャンネル設定、OBS ブラウザソース URL コピーを案内します）。
+
+ブラウザソースの URL は `http://localhost:8080/<WidgetName>/` の形式です（統合管理画面の各機能カードからワンクリックでコピーできます）。
 
 ### 設定
+
+- **統合管理画面・初回セットアップウィザード（推奨）**: `http://localhost:8080/`（または `http://localhost:8080/admin/`）から、機能の有効/無効切替、OBS 接続テスト、共通設定（OBS ポート/パスワード・配信者名・チャンネル名）、時計・お知らせバー・スタンプ演出・コメント＆リスナー管理の見た目設定（プリセット＋カスタム CSS）、お知らせバーの文面編集を行えます。
 
 - Twitch / YouTube / ツイキャス連携: `twitch_config.example.json` を `data/twitch_config.json` にコピーして編集します（利用するプラットフォームの Client ID / Secret 等を記入してください。ツイキャス単体利用時は Twitch 用の記入・認可は不要です）。設定後、`CommentViewer/settings.html` から各プラットフォームの認可や Twitch のタイトル・カテゴリ確認・検索・変更を行えます。
 - YouTube 枠作成（API 連携・任意）: `CommentViewer/settings.html` から配信枠（任意でカテゴリ指定可）を作成して OBS/Aitum 送信開始で自動開始したい場合は、`data/youtube_api_client_secret.json` を配置して認可します（手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。

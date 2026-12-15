@@ -59,8 +59,29 @@ from .config import (
     read_env_local_obs_password,
     read_env_local_obs_names,
     validate_client_obs_config_updates,
+    validate_obs_ws_port,
+    validate_obs_password,
+    DEFAULT_ENABLED_WIDGETS,
+    DEFAULT_WIDGET_STYLES,
 )
 _DEFAULT_OBS_WS_UPSTREAM_PORT = OBS_WS_UPSTREAM_PORT
+
+try:
+    from .obs_ws import (
+        ObsWebSocketClient as _ObsWebSocketClient,
+        ObsWsError as _ObsWsError,
+    )
+    _OBS_WS_CLIENT_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "obs_ws.py")):
+        print(
+            f"[handler] 警告: server/obs_ws.py は存在しますが import に失敗しました"
+            f" (OBS 接続テスト API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _ObsWebSocketClient = None
+    _ObsWsError = Exception
+    _OBS_WS_CLIENT_ENABLED = False
 from .twitch_api import (
     validate_twitch_token,
     twitch_request,
@@ -959,6 +980,7 @@ def _parse_multipart_file_upload(content_type, body_bytes):
 
 # 静的配信を許可するウィジェットディレクトリ（大文字・小文字を区別した完全一致, Issue #52 / SPEC.md §1・§4）
 ALLOWED_STATIC_DIRS = frozenset({
+    "Admin",
     "ChatCanvas",
     "Clock",
     "CommentViewer",
@@ -1527,7 +1549,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
-        unquoted_path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+        parsed_head = urllib.parse.urlparse(self.path)
+        unquoted_path = urllib.parse.unquote(parsed_head.path)
+        if unquoted_path == "/admin":
+            try:
+                self.send_response(302)
+                self.send_header("Location", "/admin/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if unquoted_path.startswith("/admin/"):
+            rewritten = "/Admin/" + unquoted_path[len("/admin/"):]
+            self.path = urllib.parse.quote(rewritten, safe="/:@-._~") + (f"?{parsed_head.query}" if parsed_head.query else "")
+            unquoted_path = rewritten
         if self._is_static_blocked(unquoted_path) or not self._is_static_request_allowed(unquoted_path):
             try:
                 self.send_response(403)
@@ -1584,8 +1620,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
 
-        # 0-A2. iPad Safari のブックマーク互換リダイレクト
-        #   - ルート "/" または旧コントローラーURL -> "/Controller/"
+        # 0-A2. iPad Safari のブックマーク互換リダイレクト & 統合管理画面ルーティング (Issue #154)
+        #   - Private (_CONTROLLER_ENABLED=True): "/" -> "/Controller/" を維持、"/admin/" でも管理画面を提供
+        #   - Public (_CONTROLLER_ENABLED=False): "/" -> "/Admin/"（統合管理画面）
         #   - 旧 WebCanvas 単体サーバー時代のパス "/pad.html" -> "/WebCanvas/pad.html"
         if unquoted_path in (
             "/",
@@ -1597,10 +1634,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/Ticker/controller.html"
         ):
             self.send_response(302)
-            # Controller 系が無効な配布構成では CommentViewer を既定にする (Issue #150 PR-3)
-            self.send_header("Location", "/Controller/" if _CONTROLLER_ENABLED else "/CommentViewer/")
+            self.send_header("Location", "/Controller/" if _CONTROLLER_ENABLED else "/Admin/")
             self.end_headers()
             return
+
+        if unquoted_path == "/admin":
+            self.send_response(302)
+            self.send_header("Location", "/admin/")
+            self.end_headers()
+            return
+
+        if unquoted_path.startswith("/admin/"):
+            rewritten = "/Admin/" + unquoted_path[len("/admin/"):]
+            self.path = urllib.parse.quote(rewritten, safe="/:@-._~") + (f"?{parsed.query}" if parsed.query else "")
+            parsed = urllib.parse.urlparse(self.path)
+            unquoted_path = rewritten
 
         if unquoted_path in ("/pad.html", "/WebCanvas", "/WebCanvas/"):
             self.send_response(302)
@@ -1660,6 +1708,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "broadcaster_id": config.get("broadcaster_id", ""),
                 "client_id": config.get("client_id", ""),
                 "obs_password": self._visible_obs_password(config),
+                "obs_password_configured": bool(config.get("obs_password") or read_env_local_obs_password()),
                 "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
                 "streamer_name": config.get("streamer_name", ""),
                 "pngtuber_source_name": config.get("pngtuber_source_name", ""),
@@ -1668,6 +1717,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "title_templates": config.get("title_templates"),
                 "ticker_presets": config.get("ticker_presets"),
                 "x_share_prefix": config.get("x_share_prefix"),
+                "wizard_completed": bool(config.get("wizard_completed", False)),
+                "enabled_widgets": config.get("enabled_widgets", DEFAULT_ENABLED_WIDGETS),
+                "widget_styles": config.get("widget_styles", DEFAULT_WIDGET_STYLES),
+                "controller_enabled": bool(_CONTROLLER_ENABLED),
                 "viewer_settings": config.get("viewer_settings", DEFAULT_COMMENT_VIEWER_SETTINGS),
                 "presets": CATEGORY_PRESETS,
                 "lan_ips": net_info["lan_ips"],
@@ -2715,6 +2768,121 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         super().do_GET()
 
+    def _handle_obs_test(self, req_data):
+        """POST /api/obs/test: OBS WebSocket v5 への接続テストを実行し、シーン/ソース候補または失敗理由を返す。"""
+        if not _OBS_WS_CLIENT_ENABLED or _ObsWebSocketClient is None:
+            self.send_json({
+                "ok": False,
+                "reason": "unavailable",
+                "message": "OBS 接続テストモジュールが利用できません。",
+            }, 503)
+            return
+
+        config = load_twitch_config()
+        raw_port = req_data.get("obs_ws_port")
+        if raw_port is None or raw_port == "":
+            port = config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT)
+        else:
+            try:
+                port = validate_obs_ws_port(raw_port)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+
+        use_empty_password = bool(req_data.get("use_empty_password") is True)
+        if "obs_password" in req_data and req_data["obs_password"] is not None:
+            try:
+                pw_input = validate_obs_password(req_data["obs_password"])
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            if pw_input != "" or use_empty_password:
+                password = pw_input
+            else:
+                password = config.get("obs_password", "") or read_env_local_obs_password()
+        else:
+            password = "" if use_empty_password else (config.get("obs_password", "") or read_env_local_obs_password())
+
+        try:
+            with _ObsWebSocketClient(
+                host=OBS_WS_UPSTREAM_HOST,
+                port=port,
+                password=password,
+                timeout=3.0,
+            ) as client:
+                raw_scenes = client.get_scene_list()
+                raw_inputs = client.get_input_list()
+        except Exception as exc:
+            reason, message = self._classify_obs_test_error(exc)
+            self.send_json({
+                "ok": False,
+                "reason": reason,
+                "message": message,
+                "port": port,
+            })
+            return
+
+        scenes = []
+        if isinstance(raw_scenes, list):
+            for s in raw_scenes:
+                if isinstance(s, dict) and isinstance(s.get("sceneName"), str) and s["sceneName"]:
+                    scenes.append(s["sceneName"])
+        sources = []
+        if isinstance(raw_inputs, list):
+            for inp in raw_inputs:
+                if isinstance(inp, dict) and isinstance(inp.get("inputName"), str) and inp["inputName"]:
+                    sources.append({
+                        "name": inp["inputName"],
+                        "kind": str(inp.get("inputKind") or ""),
+                    })
+
+        self.send_json({
+            "ok": True,
+            "port": port,
+            "scenes": scenes,
+            "sources": sources,
+        })
+
+    @staticmethod
+    def _classify_obs_test_error(exc):
+        """OBS 接続テストの例外をユーザー向けの失敗理由へ分類する（秘密情報は含めない）。"""
+        msg = str(exc or "")
+        msg_lower = msg.lower()
+        cause = getattr(exc, "__cause__", None)
+        code = getattr(exc, "code", None)
+
+        if code == 4009 or "code=4009" in msg_lower or "authentication" in msg_lower or "認証" in msg:
+            return (
+                "auth_failed",
+                "OBS WebSocket のパスワードが一致しません。OBS の「ツール → WebSocket サーバー設定」のパスワードを確認してください。",
+            )
+        if isinstance(cause, (socket.timeout, TimeoutError)) or isinstance(exc, (socket.timeout, TimeoutError)) or "タイムアウト" in msg or "timed out" in msg_lower:
+            return (
+                "timeout",
+                "OBS への接続がタイムアウトしました。OBS が応答しているか、ポート番号を確認してください。",
+            )
+        if (
+            isinstance(cause, ConnectionRefusedError)
+            or isinstance(exc, ConnectionRefusedError)
+            or "接続できません" in msg
+            or "connection refused" in msg_lower
+            or isinstance(cause, OSError)
+            or isinstance(exc, OSError)
+        ):
+            return (
+                "not_running",
+                "OBS に接続できませんでした。OBS が起動していることと、「ツール → WebSocket サーバー設定」で WebSocket サーバーが有効になっていることを確認してください。",
+            )
+        if "ハンドシェイク" in msg or "code=4008" in msg_lower or "code=4007" in msg_lower or "hello" in msg_lower or "identify" in msg_lower:
+            return (
+                "protocol_error",
+                "OBS WebSocket のプロトコルエラーです。OBS Studio 28 以降（WebSocket v5）を使用しているか確認してください。",
+            )
+        return (
+            "connection_error",
+            "OBS への接続に失敗しました。OBS の状態と接続設定を確認してください。",
+        )
+
     def do_POST(self):
         if not self._is_valid_loopback_host():
             self.send_json({"error": "Forbidden"}, 403)
@@ -2888,6 +3056,18 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         except Exception:
             req_data = {}
             json_valid = False
+
+        # 0-OBS. OBS WebSocket 接続テスト API (Issue #154):
+        #   localhost または有効な API トークンのみ許可。LAN 未認証や不正 Origin は 403。
+        if parsed.path == "/api/obs/test":
+            if self._is_null_origin() or self._is_cross_origin_without_token() or not self._can_write():
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            if not json_valid or not isinstance(req_data, dict):
+                self.send_json({"error": "Invalid JSON body"}, 400)
+                return
+            self._handle_obs_test(req_data)
+            return
 
         # 0. 状態変更 POST の認証 (Issue #46 / #58 / #49)。
         #    Origin: null は拒否し、localhost 発信か有効なトークンが必須。
