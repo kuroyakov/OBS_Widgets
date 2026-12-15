@@ -1,6 +1,6 @@
 name: release
 
-# 配布パッケージのビルドと Release (Issue #146 / #147)。
+# 配布パッケージのビルドと Release (Issue #146 / #147 / #158)。
 # 通常はタグ <package>-vX.Y.Z の push で起動する。
 # workflow_dispatch は動作確認用 (dry_run=true なら Release を作らず
 # ZIP を artifact として残すだけ)。
@@ -26,6 +26,7 @@ on:
           - commentviewer
           - voicecommand
           - chatcanvas
+          - obs-widgets
       version:
         description: "version (X.Y.Z)"
         required: true
@@ -36,11 +37,18 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      pkg: ${{ steps.meta.outputs.pkg }}
+      ver: ${{ steps.meta.outputs.ver }}
+      dry: ${{ steps.meta.outputs.dry }}
+      tag: ${{ steps.meta.outputs.tag }}
+      std_sha256: ${{ steps.build_pkg.outputs.std_sha256 }}
+      win64_sha256: ${{ steps.build_pkg.outputs.win64_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,10 +91,21 @@ jobs:
       # ビルドには個人情報スキャンのゲート (例外なし) が含まれる。
       # ヒットしたパッケージはここで失敗し、Release は作られない。
       - name: Build package
+        id: build_pkg
         env:
           PKG: ${{ steps.meta.outputs.pkg }}
           VER: ${{ steps.meta.outputs.ver }}
-        run: python3 tools/build_package.py "$PKG" "$VER" --out dist
+        run: |
+          python3 tools/build_package.py "$PKG" "$VER" --out dist
+          std_sha="$(sha256sum "dist/${PKG}-v${VER}.zip" | awk '{print $1}')"
+          echo "std_sha256=${std_sha}" >> "$GITHUB_OUTPUT"
+          if [ "$PKG" = "obs-widgets" ]; then
+            python3 tools/build_package.py "$PKG" "$VER" --embed-python --out dist
+            win_sha="$(sha256sum "dist/${PKG}-v${VER}-win64.zip" | awk '{print $1}')"
+            echo "win64_sha256=${win_sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "win64_sha256=" >> "$GITHUB_OUTPUT"
+          fi
 
       # リリースパッケージ単独スモーク E2E (Issue #43)。
       # ZIP 展開→セットアップ再現→サーバー起動→ページ疎通に失敗した場合、
@@ -123,16 +142,92 @@ jobs:
           name: ${{ steps.meta.outputs.tag }}
           path: dist/
 
-      - name: Create release
-        if: steps.meta.outputs.dry != 'true'
+  # obs-widgets リリース時は Windows Embeddable Python 同梱 ZIP の決定論性と
+  # 実動作スモークを windows-latest で検証してから Release を作成する (Issue #158)。
+  windows-smoke:
+    runs-on: windows-latest
+    needs: build
+    if: needs.build.outputs.pkg == 'obs-widgets'
+    timeout-minutes: 15
+    steps:
+      - name: Disable Git autocrlf for deterministic cross-OS checkout
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build obs-widgets Windows ZIP and verify cross-OS determinism
+        env:
+          VER: ${{ needs.build.outputs.ver }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.win64_sha256 }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/build_package.py obs-widgets "$env:VER" --embed-python --out dist
+          $zipPath = "dist/obs-widgets-v$($env:VER)-win64.zip"
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actual -ne $env:EXPECTED_SHA256) {
+            throw "Deterministic ZIP SHA256 mismatch across OS: expected $($env:EXPECTED_SHA256), got $actual"
+          }
+
+      - name: Run Windows Embeddable Python smoke test
+        env:
+          VER: ${{ needs.build.outputs.ver }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -u tools/windows_smoke.py --zip "dist/obs-widgets-v$($env:VER)-win64.zip"
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build, windows-smoke]
+    if: >-
+      always()
+      && needs.build.result == 'success'
+      && ((needs.build.outputs.pkg == 'obs-widgets' && needs.windows-smoke.result == 'success')
+          || (needs.build.outputs.pkg != 'obs-widgets' && needs.windows-smoke.result == 'skipped'))
+      && needs.build.outputs.dry != 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Rebuild verified release artifacts and create release
         env:
           GH_TOKEN: ${{ github.token }}
-          REL_TAG: ${{ steps.meta.outputs.tag }}
-          PKG: ${{ steps.meta.outputs.pkg }}
-          VER: ${{ steps.meta.outputs.ver }}
+          REL_TAG: ${{ needs.build.outputs.tag }}
+          PKG: ${{ needs.build.outputs.pkg }}
+          VER: ${{ needs.build.outputs.ver }}
+          EXPECTED_STD_SHA256: ${{ needs.build.outputs.std_sha256 }}
+          EXPECTED_WIN64_SHA256: ${{ needs.build.outputs.win64_sha256 }}
           TARGET_SHA: ${{ github.sha }}
           REPO_NAME: ${{ github.repository }}
         run: |
+          python3 tools/build_package.py "$PKG" "$VER" --out dist
+          actual_std="$(sha256sum "dist/${PKG}-v${VER}.zip" | awk '{print $1}')"
+          if [ "$actual_std" != "$EXPECTED_STD_SHA256" ]; then
+            echo "std ZIP SHA256 mismatch: expected $EXPECTED_STD_SHA256, got $actual_std" >&2
+            exit 1
+          fi
+          if [ "$PKG" = "obs-widgets" ]; then
+            python3 tools/build_package.py "$PKG" "$VER" --embed-python --out dist
+            actual_win="$(sha256sum "dist/${PKG}-v${VER}-win64.zip" | awk '{print $1}')"
+            if [ "$actual_win" != "$EXPECTED_WIN64_SHA256" ]; then
+              echo "win64 ZIP SHA256 mismatch: expected $EXPECTED_WIN64_SHA256, got $actual_win" >&2
+              exit 1
+            fi
+          fi
           prev_tag="$(git tag --list "${PKG}-v*" --sort=-v:refname | grep -Fxv "$REL_TAG" | head -n 1 || true)"
           python3 tools/build_package.py "$PKG" "$VER" --release-notes --repo "$REPO_NAME" --prev-tag "$prev_tag" --target "$TARGET_SHA" > dist/RELEASE_NOTES.md
           cd dist

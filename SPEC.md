@@ -106,7 +106,6 @@
 
 - パッケージ定義は `tools/build_package.py` が持ち、タグ `<package>-vX.Y.Z` の
   push で release ワークフローが ZIP をビルドして Release に添付します。
-- 同梱ファイルは git 管理対象のみです。個人設定や第三者素材などの git 管理外
-  ファイルは構造的にパッケージへ入りません。
-- ZIP 化の前に個人情報スキャン（`tools/privacy_scan.py`）を例外なしで適用し、
-  ヒットしたらビルドを中止します。
+- 統合パッケージ `obs-widgets` は全ウィジェット・統合管理画面（`Admin/`）・OBS 自動起動 Lua ランチャー（`obs_widgets_launcher.lua`）・統合サーバー一式を含みます。Windows 向けビルド（`--embed-python`）では `tools/embed_python_manifest.json` に固定された Windows Embeddable Python ZIP を SHA-256 検証および ZipSlip / シンボリックリンク防御付きで `python/` 配下へ展開同梱し、`obs-widgets-vX.Y.Z-win64.zip` として決定論的 ZIP を出力します。
+- 同梱ファイルは git 管理対象のみです（`--embed-python` 時の検証済み `python/` ランタイムを除く）。個人設定や第三者素材などの git 管理外ファイルは構造的にパッケージへ入りません。
+- ZIP 化の前にリポジトリ由来ファイル全体へ個人情報スキャン（`tools/privacy_scan.py`）を例外なしで適用し、ヒットしたらビルドを中止します（`--embed-python` の展開はリポジトリ側スキャン通過後に分離して実行します）。

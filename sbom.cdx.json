@@ -99,6 +99,55 @@
       ]
     },
     {
+      "type": "application",
+      "bom-ref": "pkg:generic/python@3.14.11?arch=amd64&os=windows",
+      "name": "python",
+      "version": "3.14.11",
+      "purl": "pkg:generic/python@3.14.11?arch=amd64&os=windows",
+      "cpe": "cpe:2.3:a:python:python:3.14.11:*:*:*:*:*:*:*",
+      "scope": "required",
+      "description": "Python Embeddable Package (Windows x64) bundled into obs-widgets Windows release ZIP (--embed-python).",
+      "licenses": [
+        {
+          "license": {
+            "id": "PSF-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
+        }
+      ],
+      "properties": [
+        {
+          "name": "obs_widgets:arch",
+          "value": "amd64"
+        },
+        {
+          "name": "obs_widgets:filename",
+          "value": "python-3.14.11-embed-amd64.zip"
+        },
+        {
+          "name": "obs_widgets:manifest",
+          "value": "tools/embed_python_manifest.json"
+        },
+        {
+          "name": "obs_widgets:platform",
+          "value": "win64"
+        },
+        {
+          "name": "obs_widgets:source",
+          "value": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip"
+        },
+        {
+          "name": "obs_widgets:target_dir",
+          "value": "python"
+        }
+      ]
+    },
+    {
       "type": "library",
       "bom-ref": "pkg:pypi/playwright@1.65.2",
       "name": "playwright",
@@ -218,7 +267,7 @@
         },
         {
           "name": "obs_widgets:stdlib:hmac",
-          "value": "server/handler.py"
+          "value": "server/handler.py, tools/build_package.py"
         },
         {
           "name": "obs_widgets:stdlib:html",
@@ -234,7 +283,7 @@
         },
         {
           "name": "obs_widgets:stdlib:json",
-          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_ws.py, server/pngtuber_audio.py, server/subtitle_mute_link.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/voice_command.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/ci_coverage_check.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py"
+          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_ws.py, server/pngtuber_audio.py, server/subtitle_mute_link.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/voice_command.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/build_package.py, tools/ci_coverage_check.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:secrets",
@@ -242,11 +291,11 @@
         },
         {
           "name": "obs_widgets:stdlib:shutil",
-          "value": "server/config.py, tools/e2e_smoke.py"
+          "value": "server/config.py, tools/build_package.py, tools/e2e_smoke.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:socket",
-          "value": "server.py, server/handler.py, server/obs_ws.py, tools/e2e_smoke.py"
+          "value": "server.py, server/handler.py, server/obs_ws.py, tools/e2e_smoke.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:ssl",
@@ -254,15 +303,15 @@
         },
         {
           "name": "obs_widgets:stdlib:subprocess",
-          "value": "server.py, tools/build_package.py, tools/ci_coverage_check.py, tools/e2e_smoke.py, tools/sbom_audit.py, tools/sbom_cve_issue.py"
+          "value": "server.py, tools/build_package.py, tools/ci_coverage_check.py, tools/e2e_smoke.py, tools/sbom_audit.py, tools/sbom_cve_issue.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:tempfile",
-          "value": "server/comment_viewer_users.py, server/config.py, tools/build_package.py, tools/e2e_smoke.py, tools/sbom_cve_issue.py"
+          "value": "server/comment_viewer_users.py, server/config.py, tools/build_package.py, tools/e2e_smoke.py, tools/sbom_cve_issue.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:urllib",
-          "value": "server/extensions.py, server/handler.py, server/pngtuber_audio.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/e2e_smoke.py"
+          "value": "server/extensions.py, server/handler.py, server/pngtuber_audio.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/voicevox.py, server/youtube_chat.py, server/youtube_live_api.py, tools/build_package.py, tools/e2e_smoke.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:zipfile",

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "name": "python",
+  "display_name": "Python Embeddable Package (Windows x64)",
+  "version": "3.14.11",
+  "arch": "amd64",
+  "platform": "win64",
+  "filename": "python-3.14.11-embed-amd64.zip",
+  "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+  "sha256": "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964",
+  "target_dir": "python",
+  "license": "PSF-2.0",
+  "purl": "pkg:generic/python@3.14.11?arch=amd64&os=windows",
+  "cpe": "cpe:2.3:a:python:python:3.14.11:*:*:*:*:*:*:*"
+}

@@ -140,6 +140,20 @@ CONSOLE_ERROR_ALLOWLIST = {
             "外部 CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
         ),
     ],
+    "obs-widgets": [
+        (
+            re.compile(r"Failed to load resource: net::ERR_FAILED"),
+            "外部 Google Fonts / CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
+        ),
+        (
+            re.compile(r"Failed to load resource: net::ERR_CONNECTION_REFUSED"),
+            "任意のローカル VOICEVOX Engine (127.0.0.1:50021) がテスト環境では未起動のため",
+        ),
+        (
+            re.compile(r"Failed to load resource: the server responded with a status of 401"),
+            "twitch_config.example.json の未認可状態では /api/twitch/eventsub/subscribe が 401 を返す想定挙動",
+        ),
+    ],
 }
 
 # ローカル file:// / localhost リソースの読み込み失敗許容リスト
@@ -178,6 +192,12 @@ LOCAL_RESOURCE_FAILURE_ALLOWLIST = {
             "任意のローカル VOICEVOX Engine がテスト環境では未起動のため",
         ),
     ],
+    "obs-widgets": [
+        (
+            re.compile(r"^http://127\.0\.0\.1:50021/"),
+            "任意のローカル VOICEVOX Engine がテスト環境では未起動のため",
+        ),
+    ],
 }
 
 # サーバー応答 (>= 400) の明示許容リスト: (HTTP status, URL regex, reason)
@@ -190,6 +210,13 @@ HTTP_ERROR_ALLOWLIST = {
         ),
     ],
     "commentviewer": [
+        (
+            401,
+            re.compile(r"/api/twitch/eventsub/subscribe$"),
+            "twitch_config.example.json の未認可状態では 401 Unauthorized を返す想定挙動のため",
+        ),
+    ],
+    "obs-widgets": [
         (
             401,
             re.compile(r"/api/twitch/eventsub/subscribe$"),
@@ -328,6 +355,32 @@ PACKAGE_SPECS = {
             {
                 "path": "ChatCanvas/pad.html",
                 "selectors": ["#toolbar", "#select-source", "#preview-canvas", "#btn-share"],
+            },
+        ],
+    },
+    "obs-widgets": {
+        "server": True,
+        "mock_obs_ws": True,
+        "pages": [
+            {
+                "path": "Admin/index.html",
+                "selectors": ["#server-status-badge", "#widget-cards-grid", "#tab-dashboard"],
+            },
+            {
+                "path": "Clock/Date.html",
+                "selectors": ["#date-text", "#day-text", "#h1", "#m1"],
+            },
+            {
+                "path": "Ticker/info.html",
+                "selectors": ["#ticker-wrap", ".ticker-badge", "#ticker-item"],
+            },
+            {
+                "path": "CommentViewer/index.html",
+                "selectors": ["#viewer-stage"],
+            },
+            {
+                "path": "ChatCanvas/overlay.html",
+                "selectors": ["#stage", "#shared-image"],
             },
         ],
     },

@@ -37,6 +37,14 @@ python3 tools/sbom_audit.py --generate-sbom
 | :--- | :--- | :--- | :--- | :--- |
 | **certifi** | 未固定 | **任意**（フォールバック） | `server/config.py` | システム CA ストアが使えない環境向けの動的フォールバック。環境側に導入されている場合のみ参照される。 |
 
+### Windows 配布 ZIP 同梱ランタイム（Embeddable Python）
+
+| コンポーネント | バージョン | アーキテクチャ / ファイル名 | 取得元 | SHA-256 / ライセンス | 定義ファイル | 脆弱性・事案時の対応 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Python Embeddable Package (Windows x64)** | `3.14.11` | `amd64` / `python-3.14.11-embed-amd64.zip` (`python/` 配下へ同梱) | `https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip` | `52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964` / `PSF-2.0` | `tools/embed_python_manifest.json`（`--embed-python` ビルド時のみ検証同梱） | Python 本体の CVE 公開時はマニフェストのバージョン・URL・SHA-256 を更新し、`sbom.cdx.json` 再生成と再リリースを行う。 |
+
+> **Trivy SBOM スキャンの適用範囲メモ**: `sbom.cdx.json` には `purl` (`pkg:generic/python@3.14.11?arch=amd64&os=windows`)・`cpe` (`cpe:2.3:a:python:python:3.14.11:*:*:*:*:*:*:*`)・SHA-256 ハッシュを記録していますが、Trivy の CycloneDX SBOM スキャン（実測: Trivy v0.77.0）は `pkg:generic` および `cpe` 単体に対する CVE マッチを行わない仕様のため、CPython 本体の脆弱性監視は python.org のセキュリティリリース情報や CPE 対応スキャナでの定期確認を併用します。
+
 ---
 
 ## 2. 外部通信先エンドポイント（セキュリティ事案・障害時の注意喚起用）
@@ -76,15 +84,15 @@ Python 本体に脆弱性（CVE）が公表された際、以下のモジュー�
 | :--- | :--- | :--- |
 | `http` (`http.server`, `http.client`) | HTTP リクエストスマグリング、ヘッダインジェクション、DoS | `server.py`, `server/handler.py` |
 | `ssl` | 証明書検証バイパス、TLS ダウングレード、メモリリーク | `server.py`, `server/config.py`, `server/handler.py` |
-| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitcasting_chat.py`, `server/twitch_api.py`, `server/voicevox.py`, `server/youtube_chat.py`, `server/youtube_live_api.py`, `tools/e2e_smoke.py` |
-| `socket` | ネットワーク境界、バインド制御、タイムアウト | `server.py`, `server/handler.py`, `server/obs_ws.py`, `tools/e2e_smoke.py` |
+| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitcasting_chat.py`, `server/twitch_api.py`, `server/voicevox.py`, `server/youtube_chat.py`, `server/youtube_live_api.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/windows_smoke.py` |
+| `socket` | ネットワーク境界、バインド制御、タイムアウト | `server.py`, `server/handler.py`, `server/obs_ws.py`, `tools/e2e_smoke.py`, `tools/windows_smoke.py` |
 | `ipaddress` | プライベート IP / SSRF 判定ロジック | `server/handler.py`, `server/voicevox.py` |
-| `subprocess` | コマンドインジェクション、PATH 解決 | `server.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/sbom_audit.py` |
+| `subprocess` | コマンドインジェクション、PATH 解決 | `server.py`, `tools/build_package.py`, `tools/ci_coverage_check.py`, `tools/e2e_smoke.py`, `tools/sbom_audit.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
 | `zipfile` / `zlib` | Zip Slip（パストラバーサル）、Zip Bomb | `tools/build_package.py`, `tools/e2e_smoke.py`, `twitch-audio-panner/generate_icons.py` |
-| `tempfile` / `shutil` | 一時ファイル競合、シンボリックリンク攻撃 | `tools/build_package.py`, `tools/e2e_smoke.py` |
+| `tempfile` / `shutil` | 一時ファイル競合、シンボリックリンク攻撃 | `server/comment_viewer_users.py`, `server/config.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
 | `hashlib` / `hmac` / `secrets` | 認証トークン生成、WebSocket 署名・定数時間比較 | `server/config.py`, `server/handler.py`, `server/obs_ws.py`, `tools/build_package.py`, `tools/e2e_smoke.py` |
 | `html` | XSS エスケープ処理 | `server/handler.py` |
-| `json` | 深さ制限・巨大ペイロードによる DoS | `server/*.py`, `tools/e2e_smoke.py`, `tools/privacy_scan.py`, `tools/sbom_audit.py` |
+| `json` | 深さ制限・巨大ペイロードによる DoS | `server/*.py`, `tools/build_package.py`, `tools/ci_coverage_check.py`, `tools/e2e_smoke.py`, `tools/privacy_scan.py`, `tools/sbom_audit.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
 
 ---
 

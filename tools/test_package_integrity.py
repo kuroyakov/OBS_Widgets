@@ -145,6 +145,24 @@ class TestBuildPackageIntegrity(unittest.TestCase):
             "e2e_smoke.PACKAGE_SPECS keys do not match build_package.PACKAGES keys",
         )
 
+    def test_obs_widgets_includes_all_runtime_server_modules_admin_and_launcher(self):
+        items = build_package.collect("obs-widgets")
+        zip_paths = {zip_rel for _, zip_rel in items}
+        self.assertIn("Admin/index.html", zip_paths)
+        self.assertIn("obs_widgets_launcher.lua", zip_paths)
+        self.assertIn("server.py", zip_paths)
+        self.assertIn("README.md", zip_paths)
+        self.assertIn("LICENSE", zip_paths)
+
+        # 全非テスト server/*.py が同梱され、テストファイルは混入しないこと
+        server_files = build_package.tracked_files(["server"])
+        expected_runtime = {
+            p for p in server_files if p.endswith(".py") and not Path(p).name.startswith("test_")
+        }
+        test_files = {p for p in server_files if Path(p).name.startswith("test_")}
+        self.assertTrue(expected_runtime.issubset(zip_paths), f"missing runtime modules: {expected_runtime - zip_paths}")
+        self.assertEqual(test_files & zip_paths, set(), f"test files leaked into obs-widgets: {test_files & zip_paths}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

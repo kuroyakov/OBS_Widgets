@@ -3,7 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -170,6 +170,136 @@ class TestSbomAudit(unittest.TestCase):
             # 台帳に追記すれば整合すること
             docs.write_text("cdn.jsdelivr.net\ntesseract.js 7.0.0\n", encoding="utf-8")
             self.assertEqual(sbom_audit.check_drift(root, sbom_path, docs), [])
+
+    def test_detects_embed_python_manifest_and_docs_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "tools").mkdir()
+            sha = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
+            (root / "tools" / "embed_python_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "name": "python",
+                        "display_name": "Python Embeddable Package (Windows x64)",
+                        "version": "3.14.11",
+                        "arch": "amd64",
+                        "platform": "win64",
+                        "filename": "python-3.14.11-embed-amd64.zip",
+                        "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+                        "sha256": sha,
+                        "target_dir": "python",
+                        "license": "PSF-2.0",
+                        "purl": "pkg:generic/python@3.14.11?arch=amd64&os=windows",
+                        "cpe": "cpe:2.3:a:python:python:3.14.11:*:*:*:*:*:*:*",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            docs = root / "docs" / "DEPENDENCIES.md"
+            docs.write_text("# Dependencies\n", encoding="utf-8")
+
+            scan = sbom_audit.scan_repository(root)
+            self.assertEqual(len(scan["embedded_runtimes"]), 1)
+            # マニフェストの URL はビルド時取得でありランタイム external_domains に混入しないこと
+            self.assertNotIn("www.python.org", scan["external_domains"])
+
+            sbom = sbom_audit.build_cyclonedx_sbom(scan)
+            comp = next(
+                (c for c in sbom["components"] if c["bom-ref"] == "pkg:generic/python@3.14.11?arch=amd64&os=windows"),
+                None,
+            )
+            self.assertIsNotNone(comp)
+            self.assertEqual(comp["cpe"], "cpe:2.3:a:python:python:3.14.11:*:*:*:*:*:*:*")
+            self.assertEqual(comp["hashes"], [{"alg": "SHA-256", "content": sha}])
+            self.assertEqual(comp["licenses"], [{"license": {"id": "PSF-2.0"}}])
+
+            sbom_path = root / "sbom.cdx.json"
+            sbom_path.write_text(json.dumps(sbom, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            errors = sbom_audit.check_drift(root, sbom_path, docs)
+            self.assertTrue(any("python-3.14.11-embed-amd64.zip" in e for e in errors))
+
+            docs.write_text(
+                f"python-3.14.11-embed-amd64.zip 3.14.11 {sha}\n",
+                encoding="utf-8",
+            )
+            # URL / ライセンス未記載もドリフトとして検知されること
+            errors_partial = sbom_audit.check_drift(root, sbom_path, docs)
+            self.assertTrue(any("python-3.14.11-embed-amd64.zip" in e for e in errors_partial))
+
+            docs.write_text(
+                f"python-3.14.11-embed-amd64.zip 3.14.11 {sha} "
+                "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip PSF-2.0\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(sbom_audit.check_drift(root, sbom_path, docs), [])
+
+    def test_embed_python_manifest_fails_closed_on_corruption_and_missing(self):
+        base_manifest = {
+            "schema_version": 1,
+            "name": "python",
+            "display_name": "Python Embeddable Package (Windows x64)",
+            "version": "3.14.11",
+            "arch": "amd64",
+            "platform": "win64",
+            "filename": "python-3.14.11-embed-amd64.zip",
+            "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            "sha256": "a" * 64,
+            "target_dir": "python",
+            "license": "PSF-2.0",
+        }
+        bad_payloads = [
+            ("broken-json", b"{not valid json"),
+            ("invalid-utf8", b"\xff\xfe\xfd"),
+            ("non-object", b"[]"),
+            ("missing-sha256", json.dumps({k: v for k, v in base_manifest.items() if k != "sha256"}).encode("utf-8")),
+            ("invalid-sha256", json.dumps(dict(base_manifest, sha256="not-hex")).encode("utf-8")),
+            ("non-https-url", json.dumps(dict(base_manifest, url="http://www.python.org/python.zip")).encode("utf-8")),
+            ("invalid-optional", json.dumps(dict(base_manifest, license=123)).encode("utf-8")),
+        ]
+        for label, raw_bytes in bad_payloads:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "docs").mkdir()
+                    (root / "tools").mkdir()
+                    (root / "tools" / "embed_python_manifest.json").write_bytes(raw_bytes)
+                    docs = root / "docs" / "DEPENDENCIES.md"
+                    docs.write_text("# Dependencies\n", encoding="utf-8")
+                    sbom_path = root / "sbom.cdx.json"
+
+                    with self.assertRaises(ValueError):
+                        sbom_audit.scan_repository(root)
+
+                    errors = sbom_audit.check_drift(root, sbom_path, docs)
+                    self.assertTrue(
+                        any("embed_python_manifest.json" in e for e in errors),
+                        f"expected manifest error for {label}, got {errors}",
+                    )
+
+                    # --generate-sbom も fail-closed で終了コード 1 を返し、破損 SBOM を書き込まないこと
+                    err_buf = io.StringIO()
+                    with (
+                        mock.patch.object(sbom_audit, "REPO_ROOT", root),
+                        redirect_stderr(err_buf),
+                    ):
+                        rc = sbom_audit.main(["--generate-sbom", "--sbom-path", str(sbom_path)])
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(sbom_path.exists())
+                    self.assertIn("ERROR:", err_buf.getvalue())
+
+        # tools/build_package.py が存在するのに embed_python_manifest.json が欠落している場合も fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "tools").mkdir()
+            (root / "tools" / "build_package.py").write_text("# placeholder\n", encoding="utf-8")
+            (root / "docs" / "DEPENDENCIES.md").write_text("# Dependencies\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                sbom_audit.scan_repository(root)
+            errors = sbom_audit.check_drift(root, root / "sbom.cdx.json", root / "docs" / "DEPENDENCIES.md")
+            self.assertTrue(any("embed_python_manifest.json" in e for e in errors))
 
     def test_cli_main_generate_and_check(self):
         with tempfile.TemporaryDirectory() as tmp:

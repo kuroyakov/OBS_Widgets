@@ -86,3 +86,47 @@ jobs:
 
       - name: Audit workflows (zizmor)
         run: /tmp/zizmor-venv/bin/zizmor --persona=regular --no-online-audits .github/workflows/
+
+  # Windows Embeddable Python 配布 ZIP の自動スモーク検証 (Issue #158)。
+  # 日本語＋空白パス展開・pythonw.exe 起動・/Admin/ 疎通・認証付きシャットダウン・
+  # OBS_WIDGETS_OWNER_PID watchdog 自動停止・非残留を windows-latest で検証する。
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Disable Git autocrlf for deterministic cross-OS checkout
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Windows unit tests
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m unittest tools/test_windows_smoke.py tools/test_build_package.py server/test_windows_server.py
+
+      - name: Build obs-widgets Windows ZIP (with Embeddable Python)
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/build_package.py obs-widgets 0.0.0 --embed-python --out dist
+
+      - name: Run Windows Embeddable Python smoke test
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -u tools/windows_smoke.py --zip dist/obs-widgets-v0.0.0-win64.zip

@@ -19,9 +19,12 @@
 
 ```text
 <展開先フォルダ>/
+├── Admin/               # 統合管理画面（統合パッケージ obs-widgets のみ）
 ├── <WidgetDir>/         # 各ウィジェット本体（例: CommentViewer/, Ticker/ など）
 ├── shared/              # 共通設定・通信スクリプト（相対パス ../shared/ で参照）
 ├── docs/                # 共通セットアップガイド等
+├── obs_widgets_launcher.lua  # OBS 自動起動 Lua ランチャー（統合パッケージ obs-widgets のみ）
+├── python/              # 同梱 Embeddable Python（Windows 同梱版 -win64.zip のみ）
 ├── server.py            # ローカル統合サーバー（サーバー同梱パッケージのみ）
 ├── server/              # サーバーモジュール群（サーバー同梱パッケージのみ）
 └── LICENSE
@@ -75,6 +78,9 @@ OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `
 
 ### 起動手順
 
+- **Windows 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip`）の場合（推奨）**:
+  - `python/` フォルダに Embeddable Python が同梱されているため、Python の別途インストールは不要です。OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録すると、OBS 起動時に自動で窓なし起動し、OBS 終了時に自動停止します。
+- **手動起動（macOS / Linux / 単体ウィジェットパッケージ）の場合**:
 1. ターミナル（Windows の場合はコマンドプロンプトまたは PowerShell）を開き、展開したパッケージのルートフォルダへ移動します。
 2. 以下を実行してサーバーを起動します（Python 3 標準ライブラリのみで動作し、`pip install` は不要です）。
    ```bash

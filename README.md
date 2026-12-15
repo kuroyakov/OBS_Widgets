@@ -23,11 +23,20 @@
 
 各ウィジェットの導入手順はそれぞれのフォルダ内の `README.md` が正本です。OBS WebSocket・サーバー起動・API トークン確認・Chrome 拡張読み込みなどの共通手順は [docs/COMMON_SETUP.md](docs/COMMON_SETUP.md) にまとめています。
 
+## セットアップ（配布パッケージ利用時）
+
+### 統合パッケージを使う（推奨）
+
+Releases から統合パッケージ（`obs-widgets-vX.Y.Z`）をダウンロードして任意のフォルダへ展開してください。
+
+- **Windows (64-bit)**: `obs-widgets-vX.Y.Z-win64.zip` をダウンロードして展開します。`python/` フォルダに Windows Embeddable Python が同梱されているため、**別途 Python をインストールする必要はありません**。
+  1. OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ内の `obs_widgets_launcher.lua` を登録します。
+  2. OBS 起動時にローカルサーバーがバックグラウンド（窓なし）で自動起動し、OBS 終了時に自動停止します。
+  3. スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/Admin/`）を開き、初回セットアップウィザードに沿って設定します。
+- **macOS / Linux（または Python 導入済みの環境）**: `obs-widgets-vX.Y.Z.zip` をダウンロードして展開し、OBS の「ツール → スクリプト」へ `obs_widgets_launcher.lua` を登録するか、展開フォルダで `python3 server.py` を起動してください。
+- **単体ウィジェット配布パッケージ**: 特定のウィジェットだけを利用したい場合は、各ウィジェット名の ZIP を展開し、同梱の README（および [docs/COMMON_SETUP.md](docs/COMMON_SETUP.md)）を参照してください。
+
 ## 使い方
-
-### 配布パッケージを使う（推奨）
-
-Releases から使いたいウィジェットの ZIP をダウンロードし、展開して OBS のブラウザソースに指定します。パッケージには必要なサーバー一式が同梱されています。
 
 ### リポジトリから動かす
 

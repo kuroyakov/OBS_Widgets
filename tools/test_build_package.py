@@ -5,11 +5,18 @@
     python3 -m unittest tools/test_build_package.py
 """
 
+import hashlib
+import io
+import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
+import zipfile
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -195,6 +202,550 @@ class TestDirectoryPrefixExclude(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 build_package.collect("sample")
+
+
+def _make_fake_embed_zip(path: Path, entries: dict[str, bytes], *, date_time=(2026, 12, 8, 13, 54, 26)) -> str:
+    """テスト用の疑似 Embeddable Python ZIP を生成し、その SHA256 を返す。"""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            info = zipfile.ZipInfo(name, date_time=date_time)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+            zf.writestr(info, data)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class TestObsWidgetsAndEmbedPython(unittest.TestCase):
+    def test_default_manifest_matches_issue_158_pin(self):
+        # 本番経路 (manifest_path=None) で既定マニフェスト定数を検証 (REVIEW_PITFALLS T7)
+        manifest = build_package.load_embed_python_manifest()
+        self.assertEqual(manifest["version"], "3.14.11")
+        self.assertEqual(manifest["arch"], "amd64")
+        self.assertEqual(manifest["platform"], "win64")
+        self.assertEqual(manifest["filename"], "python-3.14.11-embed-amd64.zip")
+        self.assertEqual(
+            manifest["sha256"],
+            "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964",
+        )
+        self.assertEqual(manifest["target_dir"], "python")
+        self.assertTrue(manifest["url"].startswith("https://www.python.org/ftp/python/3.14.11/"))
+
+    def test_obs_widgets_release_notes_lists_both_win64_and_standard_zips(self):
+        notes = build_package.render_release_notes("obs-widgets", "1.2.3", repo="kuroyakov/OBS_Widgets")
+        self.assertIn("obs-widgets-v1.2.3-win64.zip", notes)
+        self.assertIn("obs-widgets-v1.2.3.zip", notes)
+
+    def test_manifest_validation_rejects_invalid_fields(self):
+        base = {
+            "version": "3.14.11",
+            "arch": "amd64",
+            "platform": "win64",
+            "filename": "python-3.14.11-embed-amd64.zip",
+            "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            "sha256": "a" * 64,
+            "target_dir": "python",
+        }
+        bad_cases = [
+            {"url": "http://www.python.org/ftp/python/3.14.11/python.zip"},
+            {"sha256": "not-a-sha256"},
+            {"target_dir": "../escape"},
+            {"target_dir": "sub/dir"},
+            {"filename": "../python.zip"},
+            {"platform": "WIN/64"},
+            {"version": "latest"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, patch in enumerate(bad_cases):
+                with self.subTest(patch=patch):
+                    cfg = dict(base, **patch)
+                    mp = Path(tmp) / f"manifest_{idx}.json"
+                    mp.write_text(json.dumps(cfg), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        build_package.load_embed_python_manifest(mp)
+
+    def test_safe_extract_zip_blocks_zipslip_symlink_collisions_and_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. ../ ZipSlip (外側にファイルが作成されていないこともアサート)
+            z_slip = root / "slip.zip"
+            with zipfile.ZipFile(z_slip, "w") as zf:
+                zf.writestr("../escaped.txt", b"boom")
+            dest = root / "out_slip"
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_slip, dest)
+            self.assertFalse((root / "escaped.txt").exists())
+
+            # 2. バックスラッシュ ZipSlip
+            z_bs = root / "bs.zip"
+            with zipfile.ZipFile(z_bs, "w") as zf:
+                zf.writestr("..\\escaped_bs.txt", b"boom")
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_bs, root / "out_bs")
+            self.assertFalse((root / "escaped_bs.txt").exists())
+
+            # 3. 絶対パス / Windows ドライブ文字
+            for bad_name in ("/etc/passwd", "C:evil.exe", "D:/evil.exe"):
+                z_abs = root / f"abs_{abs(hash(bad_name))}.zip"
+                with zipfile.ZipFile(z_abs, "w") as zf:
+                    zf.writestr(bad_name, b"x")
+                with self.assertRaises(ValueError):
+                    build_package.safe_extract_zip(z_abs, root / f"out_{abs(hash(bad_name))}")
+
+            # 4. シンボリックリンクおよび特殊ファイル (FIFO)
+            z_sym = root / "sym.zip"
+            with zipfile.ZipFile(z_sym, "w") as zf:
+                info = zipfile.ZipInfo("link.txt")
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(info, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_sym, root / "out_sym")
+
+            z_fifo = root / "fifo.zip"
+            with zipfile.ZipFile(z_fifo, "w") as zf:
+                info = zipfile.ZipInfo("pipe.fifo")
+                info.external_attr = (stat.S_IFIFO | 0o600) << 16
+                zf.writestr(info, b"")
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_fifo, root / "out_fifo")
+
+            # 4b. S_IFMT 未設定の permission のみエントリ (ZipFile.writestr 既定 0o600) は通常ファイルとして展開可能
+            z_perm_only = root / "perm_only.zip"
+            with zipfile.ZipFile(z_perm_only, "w") as zf:
+                zf.writestr("plain.txt", b"hello")
+            out_perm = root / "out_perm_only"
+            self.assertEqual(build_package.safe_extract_zip(z_perm_only, out_perm), 1)
+            self.assertEqual((out_perm / "plain.txt").read_bytes(), b"hello")
+
+            # 5. 大文字小文字衝突 (Windows NTFS 対策)
+            z_case = root / "case.zip"
+            with zipfile.ZipFile(z_case, "w") as zf:
+                zf.writestr("Python.exe", b"A")
+                zf.writestr("python.exe", b"B")
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_case, root / "out_case")
+
+            # 6. サイズ上限 (Zip Bomb 防御)
+            z_bomb = root / "bomb.zip"
+            _make_fake_embed_zip(z_bomb, {"python.exe": b"0" * 2048, "pythonw.exe": b"1"})
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_bomb, root / "out_bomb", max_bytes=1024)
+
+            # 7. ファイル数上限
+            z_many = root / "many.zip"
+            _make_fake_embed_zip(z_many, {"a.txt": b"1", "b.txt": b"2", "c.txt": b"3"})
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(z_many, root / "out_many", max_files=2)
+
+            # 8. 必須ファイル欠落 (pythonw.exe なし)
+            z_missing = root / "missing.zip"
+            _make_fake_embed_zip(z_missing, {"python.exe": b"exe"})
+            with self.assertRaises(ValueError):
+                build_package.safe_extract_zip(
+                    z_missing,
+                    root / "out_missing",
+                    required_files=build_package.EMBED_PYTHON_REQUIRED_FILES,
+                )
+
+    def _make_mini_repo(self, repo: Path, *, extra_files: dict[str, str] | None = None):
+        _git(repo, "init")
+        files = {
+            "LICENSE": "MIT License\n",
+            "server.py": "print('server')\n",
+            "Admin/index.html": "<html><body>Admin</body></html>\n",
+            "shared/api-token.js": "// token\n",
+        }
+        if extra_files:
+            files.update(extra_files)
+        for rel, body in files.items():
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "chore: init mini repo")
+
+    def test_embed_python_sha256_privacy_separation_and_determinism(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            self._make_mini_repo(repo)
+
+            # Embeddable Python ZIP に PSF LICENSE.txt (メールアドレス含有) を含めても
+            # privacy_scan 分離によりリポジトリ側がクリーンならビルド成功すること
+            fake_psf_email = "psf-license" + "@" + "python.org"
+            embed_entries = {
+                "python.exe": b"MZ_FAKE_PYTHON",
+                "pythonw.exe": b"MZ_FAKE_PYTHONW",
+                "python314._pth": b"python314.zip\r\n.\r\n",
+                "LICENSE.txt": f"Python Software Foundation\nContact: {fake_psf_email}\n".encode("utf-8"),
+            }
+            embed_zip_1 = root / "embed1.zip"
+            embed_zip_2 = root / "embed2.zip"
+            sha1 = _make_fake_embed_zip(embed_zip_1, embed_entries, date_time=(2026, 12, 8, 13, 54, 26))
+            sha2 = _make_fake_embed_zip(embed_zip_2, embed_entries, date_time=(2026, 12, 9, 10, 0, 0))
+            self.assertNotEqual(sha1, sha2)
+
+            manifest1 = root / "manifest1.json"
+            manifest2 = root / "manifest2.json"
+            for mp, digest in ((manifest1, sha1), (manifest2, sha2)):
+                mp.write_text(
+                    json.dumps(
+                        {
+                            "version": "3.14.11",
+                            "arch": "amd64",
+                            "platform": "win64",
+                            "filename": "python-3.14.11-embed-amd64.zip",
+                            "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+                            "sha256": digest,
+                            "target_dir": "python",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            fake_packages = {
+                "obs-widgets": {
+                    "dirs": ["Admin"],
+                    "shared": "ALL",
+                    "extra": ["server.py"],
+                    "title": "OBS_Widgets",
+                    "summary": "Unified",
+                    "runtime": "Windows bundled",
+                    "readme": "LICENSE",
+                }
+            }
+
+            out1 = root / "out1"
+            out2 = root / "out2"
+            with (
+                mock.patch.object(build_package, "REPO", repo),
+                mock.patch.dict(build_package.PACKAGES, fake_packages, clear=True),
+            ):
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    rc1 = build_package.main(
+                        [
+                            "obs-widgets",
+                            "1.0.0",
+                            "--out",
+                            str(out1),
+                            "--embed-python",
+                            "--embed-python-manifest",
+                            str(manifest1),
+                            "--embed-python-zip",
+                            str(embed_zip_1),
+                        ]
+                    )
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = build_package.main(
+                        [
+                            "obs-widgets",
+                            "1.0.0",
+                            "--out",
+                            str(out2),
+                            "--embed-python",
+                            "--embed-python-manifest",
+                            str(manifest2),
+                            "--embed-python-zip",
+                            str(embed_zip_2),
+                        ]
+                    )
+
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            zip1 = out1 / "obs-widgets-v1.0.0-win64.zip"
+            zip2 = out2 / "obs-widgets-v1.0.0-win64.zip"
+            self.assertTrue(zip1.is_file())
+            self.assertTrue(zip2.is_file())
+            # 入力 Embeddable ZIP の mtime が異なっても出力 ZIP は完全一致 (決定論 ZIP)
+            self.assertEqual(zip1.read_bytes(), zip2.read_bytes())
+
+            with zipfile.ZipFile(zip1, "r") as zf:
+                infos = zf.infolist()
+                names = [i.filename for i in infos]
+                self.assertEqual(names, sorted(names))
+                self.assertIn("obs-widgets-v1.0.0-win64/python/pythonw.exe", names)
+                self.assertIn("obs-widgets-v1.0.0-win64/python/LICENSE.txt", names)
+                self.assertIn("obs-widgets-v1.0.0-win64/server.py", names)
+                for info in infos:
+                    self.assertEqual(info.date_time, build_package.FIXED_DATE)
+                    self.assertEqual(info.create_system, 3)
+
+            # SHA256 不一致時は失敗し、出力 ZIP を作成しないこと
+            out_bad = root / "out_bad_sha"
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(build_package, "REPO", repo),
+                mock.patch.dict(build_package.PACKAGES, fake_packages, clear=True),
+                redirect_stderr(err_buf),
+            ):
+                rc_bad = build_package.main(
+                    [
+                        "obs-widgets",
+                        "1.0.0",
+                        "--out",
+                        str(out_bad),
+                        "--embed-python",
+                        "--embed-python-manifest",
+                        str(manifest1),
+                        "--embed-python-zip",
+                        str(embed_zip_2),
+                    ]
+                )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("SHA256 mismatch", err_buf.getvalue())
+            self.assertFalse((out_bad / "obs-widgets-v1.0.0-win64.zip").exists())
+
+            # --embed-python-zip 単体指定は exit 2 で拒否
+            err_buf2 = io.StringIO()
+            with (
+                mock.patch.object(build_package, "REPO", repo),
+                mock.patch.dict(build_package.PACKAGES, fake_packages, clear=True),
+                redirect_stderr(err_buf2),
+            ):
+                rc_flag = build_package.main(
+                    [
+                        "obs-widgets",
+                        "1.0.0",
+                        "--out",
+                        str(root / "out_flag"),
+                        "--embed-python-zip",
+                        str(embed_zip_1),
+                    ]
+                )
+            self.assertEqual(rc_flag, 2)
+            self.assertFalse((root / "out_flag" / "obs-widgets-v1.0.0.zip").exists())
+
+    def test_embed_python_rejects_repo_privacy_hit_and_target_dir_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            embed_zip = root / "embed.zip"
+            sha = _make_fake_embed_zip(embed_zip, {"python.exe": b"P", "pythonw.exe": b"W"})
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "version": "3.14.11",
+                        "arch": "amd64",
+                        "platform": "win64",
+                        "filename": "python-3.14.11-embed-amd64.zip",
+                        "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+                        "sha256": sha,
+                        "target_dir": "python",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. リポジトリファイルに個人情報が含まれる場合は --embed-python でも失敗し ZIP 非生成
+            repo_priv = root / "repo_priv"
+            repo_priv.mkdir()
+            fake_leak = "leak" + "@" + "example.com"
+            self._make_mini_repo(repo_priv, extra_files={"Admin/leak.txt": f"{fake_leak}\n"})
+            fake_packages = {
+                "obs-widgets": {
+                    "dirs": ["Admin"],
+                    "shared": "ALL",
+                    "extra": ["server.py"],
+                }
+            }
+            out_priv = root / "out_priv"
+            err_priv = io.StringIO()
+            with (
+                mock.patch.object(build_package, "REPO", repo_priv),
+                mock.patch.dict(build_package.PACKAGES, fake_packages, clear=True),
+                redirect_stderr(err_priv),
+            ):
+                rc_priv = build_package.main(
+                    [
+                        "obs-widgets",
+                        "1.0.0",
+                        "--out",
+                        str(out_priv),
+                        "--embed-python",
+                        "--embed-python-manifest",
+                        str(manifest),
+                        "--embed-python-zip",
+                        str(embed_zip),
+                    ]
+                )
+            self.assertEqual(rc_priv, 1)
+            self.assertIn("privacy scan FAILED", err_priv.getvalue())
+            self.assertFalse((out_priv / "obs-widgets-v1.0.0-win64.zip").exists())
+
+            # 2. リポジトリ内に python/ 配下のファイルがある場合は衝突として拒否
+            repo_col = root / "repo_col"
+            repo_col.mkdir()
+            self._make_mini_repo(repo_col, extra_files={"python/sneak.txt": "sneak\n"})
+            fake_packages_col = {
+                "obs-widgets": {
+                    "dirs": ["Admin", "python"],
+                    "shared": "ALL",
+                    "extra": ["server.py"],
+                }
+            }
+            out_col = root / "out_col"
+            err_col = io.StringIO()
+            with (
+                mock.patch.object(build_package, "REPO", repo_col),
+                mock.patch.dict(build_package.PACKAGES, fake_packages_col, clear=True),
+                redirect_stderr(err_col),
+            ):
+                rc_col = build_package.main(
+                    [
+                        "obs-widgets",
+                        "1.0.0",
+                        "--out",
+                        str(out_col),
+                        "--embed-python",
+                        "--embed-python-manifest",
+                        str(manifest),
+                        "--embed-python-zip",
+                        str(embed_zip),
+                    ]
+                )
+            self.assertEqual(rc_col, 2)
+            self.assertIn("collide", err_col.getvalue())
+            self.assertFalse((out_col / "obs-widgets-v1.0.0-win64.zip").exists())
+
+            # 3. server.py を含まないパッケージへ --embed-python は拒否
+            fake_packages_nosrv = {
+                "clock": {
+                    "dirs": ["Admin"],
+                    "shared": [],
+                    "extra": [],
+                }
+            }
+            out_nosrv = root / "out_nosrv"
+            err_nosrv = io.StringIO()
+            with (
+                mock.patch.object(build_package, "REPO", repo_col),
+                mock.patch.dict(build_package.PACKAGES, fake_packages_nosrv, clear=True),
+                redirect_stderr(err_nosrv),
+            ):
+                rc_nosrv = build_package.main(
+                    [
+                        "clock",
+                        "1.0.0",
+                        "--out",
+                        str(out_nosrv),
+                        "--embed-python",
+                        "--embed-python-manifest",
+                        str(manifest),
+                        "--embed-python-zip",
+                        str(embed_zip),
+                    ]
+                )
+            self.assertEqual(rc_nosrv, 2)
+            self.assertFalse((out_nosrv / "clock-v1.0.0-win64.zip").exists())
+
+    def test_fetch_and_verify_embed_python_https_download_and_redirect_guards(self):
+        payload = b"PK_FAKE_EMBED_PYTHON_ARCHIVE_BYTES"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        manifest = {
+            "version": "3.14.11",
+            "arch": "amd64",
+            "platform": "win64",
+            "filename": "python-3.14.11-embed-amd64.zip",
+            "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            "sha256": good_sha,
+            "target_dir": "python",
+        }
+
+        class FakeResponse:
+            def __init__(self, data: bytes, final_url: str):
+                self._buf = io.BytesIO(data)
+                self._final_url = final_url
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def geturl(self):
+                return self._final_url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+
+            # 1. 正常ダウンロード + SHA256 一致
+            fake_opener = mock.Mock()
+            fake_opener.open.return_value = FakeResponse(payload, manifest["url"])
+            with mock.patch.object(build_package.urllib.request, "build_opener", return_value=fake_opener):
+                dl_path = build_package.fetch_and_verify_embed_python(manifest, work)
+            self.assertTrue(dl_path.is_file())
+            self.assertEqual(dl_path.read_bytes(), payload)
+
+            # 2. SHA256 不一致時は例外を出しダウンロードファイルを削除すること
+            work_bad_sha = work / "bad_sha"
+            work_bad_sha.mkdir()
+            fake_opener.open.return_value = FakeResponse(b"tampered", manifest["url"])
+            with mock.patch.object(build_package.urllib.request, "build_opener", return_value=fake_opener):
+                with self.assertRaises(ValueError):
+                    build_package.fetch_and_verify_embed_python(manifest, work_bad_sha)
+            self.assertFalse((work_bad_sha / manifest["filename"]).exists())
+
+            # 3. サイズ上限超過時は例外を出し途中ファイルを削除すること
+            work_big = work / "too_big"
+            work_big.mkdir()
+            fake_opener.open.return_value = FakeResponse(b"x" * 256, manifest["url"])
+            with mock.patch.object(build_package.urllib.request, "build_opener", return_value=fake_opener):
+                with self.assertRaises(ValueError):
+                    build_package.fetch_and_verify_embed_python(
+                        manifest, work_big, max_download_bytes=64
+                    )
+            self.assertFalse((work_big / manifest["filename"]).exists())
+
+            # 4. 非 HTTPS リダイレクトを事前遮断すること
+            handler = build_package._HttpsOnlyRedirectHandler()
+            req = urllib.request.Request(manifest["url"])
+            for bad_target in (
+                "http://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+                "file:///etc/passwd",
+            ):
+                with self.assertRaises(ValueError):
+                    handler.redirect_request(req, None, 302, "Found", {}, bad_target)
+
+            # HTTPS リダイレクト先は許可されること
+            redirected = handler.redirect_request(
+                req,
+                None,
+                302,
+                "Found",
+                {},
+                "https://cdn.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            )
+            self.assertEqual(
+                redirected.full_url,
+                "https://cdn.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+            )
+
+    def test_cross_os_crlf_prevention_in_gitattributes_and_workflows(self):
+        repo_root = build_package.REPO
+        gitattributes = repo_root / ".gitattributes"
+        self.assertTrue(gitattributes.is_file(), ".gitattributes must exist to prevent Windows CRLF drift")
+        attr_text = gitattributes.read_text(encoding="utf-8")
+        self.assertIn("eol=lf", attr_text)
+
+        for wf_rel in (".github/workflows/release.yml", ".github/workflows/checks.yml"):
+            wf_text = (repo_root / wf_rel).read_text(encoding="utf-8")
+            win_idx = wf_text.find("runs-on: windows-latest")
+            self.assertNotEqual(win_idx, -1, f"{wf_rel} missing windows-latest job")
+            win_section = wf_text[win_idx:]
+            autocrlf_idx = win_section.find("core.autocrlf false")
+            checkout_idx = win_section.find("actions/checkout@")
+            self.assertNotEqual(autocrlf_idx, -1, f"{wf_rel} windows job must disable core.autocrlf")
+            self.assertLess(
+                autocrlf_idx,
+                checkout_idx,
+                f"{wf_rel} must disable core.autocrlf before actions/checkout",
+            )
 
 
 if __name__ == "__main__":

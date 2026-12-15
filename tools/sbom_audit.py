@@ -20,7 +20,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from build_package import load_embed_python_manifest  # noqa: E402
+
+REPO_ROOT = TOOLS_DIR.parent
 DEFAULT_SBOM_PATH = REPO_ROOT / "sbom.cdx.json"
 DEFAULT_DOCS_PATH = REPO_ROOT / "docs" / "DEPENDENCIES.md"
 
@@ -32,7 +38,11 @@ LOCAL_PY_MODULES = {
     "e2e_smoke",
     "privacy_scan",
     "sbom_audit",
+    "sbom_cve_issue",
+    "windows_smoke",
 }
+
+EMBED_PYTHON_MANIFEST_REL = "tools/embed_python_manifest.json"
 
 # CVE やセキュリティレビューで優先確認対象となる Python 標準ライブラリ
 SECURITY_STDLIB_MODULES = {
@@ -110,7 +120,9 @@ def _is_test_or_tooling_url_excluded(rel_path: str) -> bool:
         "sbom.cdx.json",
         "tools/e2e_smoke.py",
         "tools/build_package.py",
+        "tools/embed_python_manifest.json",
         "tools/sbom_audit.py",
+        "tools/windows_smoke.py",
         "tools/privacy_scan_allowlist.txt",
     }:
         return True
@@ -132,10 +144,44 @@ def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
     )
     ci_actions: dict[tuple[str, str], dict[str, Any]] = {}
     ci_pip_packages: dict[tuple[str, str], set[str]] = defaultdict(set)
+    embedded_runtimes: list[dict[str, str]] = []
+
+    rel_paths = {path.relative_to(root_dir).as_posix() for path in files}
+    if "tools/build_package.py" in rel_paths and EMBED_PYTHON_MANIFEST_REL not in rel_paths:
+        raise ValueError(
+            f"required embed-python manifest missing while tools/build_package.py is present: "
+            f"{EMBED_PYTHON_MANIFEST_REL}"
+        )
 
     for path in files:
         rel = path.relative_to(root_dir).as_posix()
         ext = path.suffix.lower()
+
+        # 0. Embeddable Python マニフェスト (Windows 配布 ZIP 同梱ランタイム)
+        # 破損 JSON・必須項目欠落・不正 SHA256/URL は黙殺せず fail-closed で失敗させる。
+        if rel == EMBED_PYTHON_MANIFEST_REL:
+            manifest = load_embed_python_manifest(path)
+            ver = manifest["version"]
+            arch = manifest["arch"]
+            name = manifest.get("name", "python")
+            embedded_runtimes.append(
+                {
+                    "name": name,
+                    "display_name": manifest.get("display_name", f"{name} ({manifest['platform']})"),
+                    "version": ver,
+                    "arch": arch,
+                    "platform": manifest["platform"],
+                    "filename": manifest["filename"],
+                    "url": manifest["url"],
+                    "sha256": manifest["sha256"],
+                    "target_dir": manifest["target_dir"],
+                    "license": manifest.get("license", "PSF-2.0"),
+                    "purl": manifest.get("purl", f"pkg:generic/{name}@{ver}?arch={arch}&os=windows"),
+                    "cpe": manifest.get("cpe", f"cpe:2.3:a:python:python:{ver}:*:*:*:*:*:*:*"),
+                    "manifest": rel,
+                }
+            )
+            continue
 
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
@@ -271,6 +317,10 @@ def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
             {"name": k[0], "version": k[1], "files": sorted(v)}
             for k, v in sorted(ci_pip_packages.items())
         ],
+        "embedded_runtimes": sorted(
+            embedded_runtimes,
+            key=lambda rt: (rt["name"], rt["version"], rt["platform"], rt["arch"]),
+        ),
     }
 
 
@@ -326,6 +376,33 @@ def build_cyclonedx_sbom(scan: dict[str, Any]) -> dict[str, Any]:
                 "description": "Optional runtime fallback dependency in Python server.",
                 "properties": [
                     {"name": "obs_widgets:used_in", "value": ", ".join(used_files)},
+                ],
+            }
+        )
+
+    # 3b. Windows 配布 ZIP 同梱ランタイム (Embeddable Python マニフェスト由来)
+    for rt in scan.get("embedded_runtimes", []):
+        components.append(
+            {
+                "type": "application",
+                "bom-ref": rt["purl"],
+                "name": rt["name"],
+                "version": rt["version"],
+                "purl": rt["purl"],
+                "cpe": rt["cpe"],
+                "scope": "required",
+                "description": (
+                    f"{rt['display_name']} bundled into obs-widgets Windows release ZIP (--embed-python)."
+                ),
+                "licenses": [{"license": {"id": rt["license"]}}],
+                "hashes": [{"alg": "SHA-256", "content": rt["sha256"]}],
+                "properties": [
+                    {"name": "obs_widgets:arch", "value": rt["arch"]},
+                    {"name": "obs_widgets:filename", "value": rt["filename"]},
+                    {"name": "obs_widgets:manifest", "value": rt["manifest"]},
+                    {"name": "obs_widgets:platform", "value": rt["platform"]},
+                    {"name": "obs_widgets:source", "value": rt["url"]},
+                    {"name": "obs_widgets:target_dir", "value": rt["target_dir"]},
                 ],
             }
         )
@@ -422,7 +499,10 @@ def check_drift(
 ) -> list[str]:
     """SBOM ファイルと依存台帳ドキュメントが最新コードと一致しているか検証し、問題リストを返す。"""
     errors: list[str] = []
-    scan = scan_repository(root_dir)
+    try:
+        scan = scan_repository(root_dir)
+    except ValueError as exc:
+        return [f"Manifest validation failed ({EMBED_PYTHON_MANIFEST_REL}): {exc}"]
     expected_sbom = build_cyclonedx_sbom(scan)
     expected_text = json.dumps(expected_sbom, indent=2, ensure_ascii=False) + "\n"
 
@@ -450,6 +530,18 @@ def check_drift(
         for pkg in scan["py_third_party"]:
             if pkg not in docs_text:
                 errors.append(f"Missing Python dependency in {docs_path.name}: {pkg}")
+        for rt in scan.get("embedded_runtimes", []):
+            if (
+                rt["version"] not in docs_text
+                or rt["filename"] not in docs_text
+                or rt["sha256"] not in docs_text
+                or rt["url"] not in docs_text
+                or rt["license"] not in docs_text
+            ):
+                errors.append(
+                    f"Missing embedded runtime in {docs_path.name}: "
+                    f"{rt['filename']} ({rt['version']}, sha256={rt['sha256']})"
+                )
         for pkg in scan["ci_pip_packages"]:
             if pkg["name"] not in docs_text or pkg["version"] not in docs_text:
                 errors.append(
@@ -507,7 +599,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.generate_sbom:
-        scan = scan_repository(REPO_ROOT)
+        try:
+            scan = scan_repository(REPO_ROOT)
+        except ValueError as exc:
+            print(f"[sbom_audit] ERROR: {exc}", file=sys.stderr)
+            return 1
         sbom = build_cyclonedx_sbom(scan)
         args.sbom_path.write_text(
             json.dumps(sbom, indent=2, ensure_ascii=False) + "\n",
