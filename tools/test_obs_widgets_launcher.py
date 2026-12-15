@@ -10,9 +10,12 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import threading
 import unittest
 
@@ -111,13 +114,13 @@ def _extract_lua_function_body(source: str, func_name: str) -> str:
     if not m:
         raise AssertionError(f"Lua function not found: {func_name}")
     rest = source[m.start() :]
-    # 次のトップレベル関数定義または EOF までではなく、ブロック深さで正確に切り出す
+    stripped_rest = _strip_lua_comments_and_strings(rest)
     lines = rest.splitlines(keepends=True)
+    stripped_lines = stripped_rest.splitlines(keepends=True)
     collected = []
     depth = 0
-    for line in lines:
+    for line, stripped in zip(lines, stripped_lines):
         collected.append(line)
-        stripped = _strip_lua_comments_and_strings(line)
         tokens = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", stripped)
         for tok in tokens:
             if tok in ("function", "if", "for", "while", "repeat"):
@@ -255,6 +258,7 @@ class TestObsWidgetsLauncherPlatformContracts(unittest.TestCase):
             "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
             "/usr/bin/python3",
             "command -v python3",
+            "xcode-select -p",
             "5 * 1024 * 1024",
             '"data"',
             '"logs"',
@@ -270,6 +274,74 @@ class TestObsWidgetsLauncherPlatformContracts(unittest.TestCase):
         ]
         for sym in required_macos:
             self.assertIn(sym, self.source, f"Missing macOS symbol/contract: {sym}")
+
+    def test_macos_python3_discovery_order_and_clt_stub_guard(self):
+        # /usr/bin/python3 は既知ユーザー導入候補に含めず、command -v の後方フォールバックとする
+        cand_match = re.search(
+            r"local\s+MACOS_PYTHON_CANDIDATES\s*=\s*\{([^}]*)\}",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(cand_match, "MACOS_PYTHON_CANDIDATES table not found")
+        self.assertNotIn(
+            "/usr/bin/python3",
+            cand_match.group(1),
+            "/usr/bin/python3 must not be in MACOS_PYTHON_CANDIDATES ahead of command -v",
+        )
+        self.assertIn('local MACOS_SYSTEM_PYTHON3 = "/usr/bin/python3"', self.source)
+
+        find_body = _extract_lua_function_body(self.source, "find_macos_python3")
+        pos_candidates = find_body.find("MACOS_PYTHON_CANDIDATES")
+        pos_cmd_v = find_body.find("command -v python3")
+        pos_sys_fallback = find_body.rfind("MACOS_SYSTEM_PYTHON3")
+        self.assertGreater(pos_candidates, -1)
+        self.assertGreater(pos_cmd_v, pos_candidates)
+        self.assertGreater(pos_sys_fallback, pos_cmd_v)
+        self.assertIn("out ~= MACOS_SYSTEM_PYTHON3", find_body)
+
+        clt_body = _extract_lua_function_body(self.source, "has_macos_clt")
+        self.assertIn("xcode-select -p", clt_body)
+
+        usable_body = _extract_lua_function_body(self.source, "is_usable_macos_python3")
+        self.assertIn("MACOS_SYSTEM_PYTHON3", usable_body)
+        self.assertIn("has_macos_clt()", usable_body)
+
+        exec_body = _extract_lua_function_body(self.source, "is_executable_macos")
+        self.assertIn("test -f ", exec_body)
+        self.assertIn("test -x ", exec_body)
+
+    def test_curl_request_does_not_pass_headers_on_cmdline(self):
+        curl_body = _extract_lua_function_body(self.source, "curl_request")
+        self.assertNotIn('"-H"', curl_body, "curl_request must not pass headers via -H on argv")
+        self.assertIn('"-K"', curl_body)
+        self.assertIn("write_curl_header_config", curl_body)
+        self.assertIn("cleanup_cfg()", curl_body)
+
+        cfg_body = _extract_lua_function_body(self.source, "write_curl_header_config")
+        self.assertIn("umask 077", cfg_body)
+        self.assertIn("mktemp", cfg_body)
+        self.assertIn('header = "', cfg_body)
+        self.assertIn(r'[\r\n]', cfg_body)
+        self.assertIn("os.remove", cfg_body)
+
+    def test_windows_ffi_cdef_defense_and_symbol_verification(self):
+        self.assertIn("OW_STARTUPINFOW", self.source)
+        self.assertIn("OW_PROCESS_INFORMATION", self.source)
+        self.assertIn("WIN_FFI_STRUCT_DEFS", self.source)
+        self.assertIn("WIN_FFI_FUNC_DEFS", self.source)
+
+        init_body = _extract_lua_function_body(self.source, "init_windows_ffi")
+        self.assertIn("pcall(ffi.typeof, item.name)", init_body)
+        self.assertIn("for _, decl in ipairs(WIN_FFI_FUNC_DEFS)", init_body)
+        self.assertIn("pcall(ffi.cdef, decl)", init_body)
+        self.assertIn("verify_windows_ffi_symbols", init_body)
+        pos_verify = init_body.find("verify_windows_ffi_symbols")
+        pos_ready = init_body.find("state.win_ffi_ready = true")
+        self.assertGreater(pos_ready, pos_verify)
+
+        pid_body = _extract_lua_function_body(self.source, "get_owner_pid_macos")
+        self.assertIn("ffi.C.getpid", pid_body)
+        self.assertIn("if not has_getpid then", pid_body)
 
 
 class TestObsWidgetsLauncherLifecycleAndGuards(unittest.TestCase):
@@ -339,6 +411,64 @@ class TestObsWidgetsLauncherLifecycleAndGuards(unittest.TestCase):
             r"log_(?:info|warn|error)\s*\([^)]*\btoken\b",
             "API token must not be passed to OBS script_log",
         )
+
+    def test_port_change_guidance_present_in_description_and_apply_flow(self):
+        desc_body = _extract_lua_function_body(self.source, "script_description")
+        self.assertIn("ブラウザソース URL", desc_body)
+        self.assertIn("OAuth", desc_body)
+
+        guidance_body = _extract_lua_function_body(self.source, "log_port_change_guidance")
+        self.assertIn("ブラウザソース URL", guidance_body)
+        self.assertIn("/Admin/", guidance_body)
+        self.assertIn("DEFAULT_PORT", guidance_body)
+
+        apply_body = _extract_lua_function_body(self.source, "on_apply_port_clicked")
+        self.assertGreaterEqual(apply_body.count("log_port_change_guidance"), 2)
+
+    def test_contract_details_health_port_match_and_conflict_guards(self):
+        cfg_body = _extract_lua_function_body(self.source, "is_obs_widgets_config_response")
+        self.assertIn("expected_port", cfg_body)
+        self.assertIn('sub(1, 1) ~= "{"', cfg_body)
+        self.assertIn("tonumber(port_str) ~= expected_port", cfg_body)
+
+        health_body = _extract_lua_function_body(self.source, "check_server_health")
+        self.assertIn("is_obs_widgets_config_response(body, port)", health_body)
+
+        apply_body = _extract_lua_function_body(self.source, "on_apply_port_clicked")
+        same_port_idx = apply_body.find("if new_port == state.active_port then")
+        next_block_idx = apply_body.find("-- 変更先ポートの事前確認", same_port_idx)
+        same_port_block = apply_body[same_port_idx:next_block_idx]
+        self.assertIn('status == "conflict"', same_port_block)
+        self.assertIn("[ERR-8]", same_port_block)
+
+        admin_body = _extract_lua_function_body(self.source, "on_open_admin_clicked")
+        self.assertLess(admin_body.find("if state.busy then"), admin_body.find("state.last_open_admin_ts = now"))
+        self.assertIn('status == "conflict"', admin_body)
+        self.assertIn("[ERR-8]", admin_body)
+
+        wh_body = _extract_lua_function_body(self.source, "winhttp_request")
+        self.assertIn("WinHttpAddRequestHeaders 失敗", wh_body)
+        self.assertIn(r'[\r\n]', wh_body)
+
+        load_body = _extract_lua_function_body(self.source, "script_load")
+        self.assertIn("bump_generation()", load_body)
+        self.assertIn("clear_all_timers()", load_body)
+
+    def test_err_numbering_consistency_and_no_nested_err_tags(self):
+        # ヘッダーコメントに ERR-1〜ERR-14 の定義が揃っていること
+        header = "\n".join(self.source.splitlines()[:45])
+        for idx in range(1, 15):
+            self.assertRegex(header, rf"ERR-{idx}\s*:")
+
+        # 使用されている全 [ERR-N] タグが 1〜14 の範囲内であること
+        found_nums = {int(m) for m in re.findall(r"\[ERR-(\d+)\]", self.source)}
+        self.assertEqual(found_nums, set(range(1, 15)))
+
+        # ラッパー関数で [ERR-10] の二重ネストを防ぐ strip_err_prefix を使っていること
+        token_body = _extract_lua_function_body(self.source, "fetch_api_token")
+        self.assertIn("strip_err_prefix(err)", token_body)
+        shutdown_body = _extract_lua_function_body(self.source, "shutdown_server")
+        self.assertIn("strip_err_prefix(err)", shutdown_body)
 
 
 class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
@@ -469,35 +599,43 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
             extracted_token = m_tok.group(1)
             self.assertEqual(extracted_token, expected_token)
 
-            # 3. POST /api/server/shutdown (認証トークン付き)
-            r_sd = subprocess.run(
-                [
-                    curl_bin,
-                    "-sS",
-                    "--noproxy",
-                    "*",
-                    "--connect-timeout",
-                    "1",
-                    "--max-time",
-                    "2",
-                    "-w",
-                    "\n%{http_code}",
-                    "-X",
-                    "POST",
-                    "-H",
-                    f"X-Widget-Token: {extracted_token}",
-                    "-H",
-                    "Content-Type: application/json",
-                    "-H",
-                    "Connection: close",
-                    "--data-raw",
-                    "{}",
-                    f"http://127.0.0.1:{port}/api/server/shutdown",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
+            # 3. POST /api/server/shutdown (認証トークンを 0600 一時設定ファイル -K 経由で送信)
+            fd, cfg_path = tempfile.mkstemp(prefix="obs_widgets_curl_test_")
+            try:
+                os.chmod(cfg_path, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(f'header = "X-Widget-Token: {extracted_token}"\n')
+                    f.write('header = "Content-Type: application/json"\n')
+                    f.write('header = "Connection: close"\n')
+                self.assertEqual(stat.S_IMODE(os.stat(cfg_path).st_mode), 0o600)
+
+                r_sd = subprocess.run(
+                    [
+                        curl_bin,
+                        "-sS",
+                        "--noproxy",
+                        "*",
+                        "--connect-timeout",
+                        "1",
+                        "--max-time",
+                        "2",
+                        "-w",
+                        "\n%{http_code}",
+                        "-X",
+                        "POST",
+                        "-K",
+                        cfg_path,
+                        "--data-raw",
+                        "{}",
+                        f"http://127.0.0.1:{port}/api/server/shutdown",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            finally:
+                if os.path.exists(cfg_path):
+                    os.remove(cfg_path)
             self.assertEqual(r_sd.returncode, 0, r_sd.stderr)
             body_sd, code_sd = r_sd.stdout.rsplit("\n", 1)
             self.assertEqual(code_sd, "200")
