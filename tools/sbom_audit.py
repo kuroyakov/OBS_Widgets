@@ -32,7 +32,11 @@ LOCAL_PY_MODULES = {
     "e2e_smoke",
     "privacy_scan",
     "sbom_audit",
+    "sbom_cve_issue",
+    "windows_smoke",
 }
+
+EMBED_PYTHON_MANIFEST_REL = "tools/embed_python_manifest.json"
 
 # CVE やセキュリティレビューで優先確認対象となる Python 標準ライブラリ
 SECURITY_STDLIB_MODULES = {
@@ -110,7 +114,9 @@ def _is_test_or_tooling_url_excluded(rel_path: str) -> bool:
         "sbom.cdx.json",
         "tools/e2e_smoke.py",
         "tools/build_package.py",
+        "tools/embed_python_manifest.json",
         "tools/sbom_audit.py",
+        "tools/windows_smoke.py",
         "tools/privacy_scan_allowlist.txt",
     }:
         return True
@@ -132,6 +138,7 @@ def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
     )
     ci_actions: dict[tuple[str, str], dict[str, Any]] = {}
     ci_pip_packages: dict[tuple[str, str], set[str]] = defaultdict(set)
+    embedded_runtimes: list[dict[str, str]] = []
 
     for path in files:
         rel = path.relative_to(root_dir).as_posix()
@@ -141,6 +148,45 @@ def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
             content = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+
+        # 0. Embeddable Python マニフェスト (Windows 配布 ZIP 同梱ランタイム)
+        if rel == EMBED_PYTHON_MANIFEST_REL:
+            try:
+                manifest = json.loads(content)
+            except json.JSONDecodeError:
+                manifest = None
+            if isinstance(manifest, dict) and all(
+                isinstance(manifest.get(k), str) and manifest[k].strip()
+                for k in ("version", "arch", "platform", "filename", "url", "sha256", "target_dir")
+            ):
+                ver = manifest["version"].strip()
+                arch = manifest["arch"].strip()
+                name = str(manifest.get("name") or "python").strip()
+                embedded_runtimes.append(
+                    {
+                        "name": name,
+                        "display_name": str(
+                            manifest.get("display_name") or f"{name} ({manifest['platform'].strip()})"
+                        ).strip(),
+                        "version": ver,
+                        "arch": arch,
+                        "platform": manifest["platform"].strip(),
+                        "filename": manifest["filename"].strip(),
+                        "url": manifest["url"].strip(),
+                        "sha256": manifest["sha256"].strip().lower(),
+                        "target_dir": manifest["target_dir"].strip(),
+                        "license": str(manifest.get("license") or "PSF-2.0").strip(),
+                        "purl": str(
+                            manifest.get("purl")
+                            or f"pkg:generic/{name}@{ver}?arch={arch}&os=windows"
+                        ).strip(),
+                        "cpe": str(
+                            manifest.get("cpe")
+                            or f"cpe:2.3:a:python:python:{ver}:*:*:*:*:*:*:*"
+                        ).strip(),
+                        "manifest": rel,
+                    }
+                )
 
         # 1. Python AST 解析
         if ext == ".py":
@@ -271,6 +317,10 @@ def scan_repository(root_dir: Path = REPO_ROOT) -> dict[str, Any]:
             {"name": k[0], "version": k[1], "files": sorted(v)}
             for k, v in sorted(ci_pip_packages.items())
         ],
+        "embedded_runtimes": sorted(
+            embedded_runtimes,
+            key=lambda rt: (rt["name"], rt["version"], rt["platform"], rt["arch"]),
+        ),
     }
 
 
@@ -326,6 +376,33 @@ def build_cyclonedx_sbom(scan: dict[str, Any]) -> dict[str, Any]:
                 "description": "Optional runtime fallback dependency in Python server.",
                 "properties": [
                     {"name": "obs_widgets:used_in", "value": ", ".join(used_files)},
+                ],
+            }
+        )
+
+    # 3b. Windows 配布 ZIP 同梱ランタイム (Embeddable Python マニフェスト由来)
+    for rt in scan.get("embedded_runtimes", []):
+        components.append(
+            {
+                "type": "application",
+                "bom-ref": rt["purl"],
+                "name": rt["name"],
+                "version": rt["version"],
+                "purl": rt["purl"],
+                "cpe": rt["cpe"],
+                "scope": "required",
+                "description": (
+                    f"{rt['display_name']} bundled into obs-widgets Windows release ZIP (--embed-python)."
+                ),
+                "licenses": [{"license": {"id": rt["license"]}}],
+                "hashes": [{"alg": "SHA-256", "content": rt["sha256"]}],
+                "properties": [
+                    {"name": "obs_widgets:arch", "value": rt["arch"]},
+                    {"name": "obs_widgets:filename", "value": rt["filename"]},
+                    {"name": "obs_widgets:manifest", "value": rt["manifest"]},
+                    {"name": "obs_widgets:platform", "value": rt["platform"]},
+                    {"name": "obs_widgets:source", "value": rt["url"]},
+                    {"name": "obs_widgets:target_dir", "value": rt["target_dir"]},
                 ],
             }
         )
@@ -450,6 +527,16 @@ def check_drift(
         for pkg in scan["py_third_party"]:
             if pkg not in docs_text:
                 errors.append(f"Missing Python dependency in {docs_path.name}: {pkg}")
+        for rt in scan.get("embedded_runtimes", []):
+            if (
+                rt["version"] not in docs_text
+                or rt["filename"] not in docs_text
+                or rt["sha256"] not in docs_text
+            ):
+                errors.append(
+                    f"Missing embedded runtime in {docs_path.name}: "
+                    f"{rt['filename']} ({rt['version']}, sha256={rt['sha256']})"
+                )
         for pkg in scan["ci_pip_packages"]:
             if pkg["name"] not in docs_text or pkg["version"] not in docs_text:
                 errors.append(

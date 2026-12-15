@@ -171,6 +171,61 @@ class TestSbomAudit(unittest.TestCase):
             docs.write_text("cdn.jsdelivr.net\ntesseract.js 7.0.0\n", encoding="utf-8")
             self.assertEqual(sbom_audit.check_drift(root, sbom_path, docs), [])
 
+    def test_detects_embed_python_manifest_and_docs_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "tools").mkdir()
+            sha = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
+            (root / "tools" / "embed_python_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "name": "python",
+                        "display_name": "Python Embeddable Package (Windows x64)",
+                        "version": "3.14.11",
+                        "arch": "amd64",
+                        "platform": "win64",
+                        "filename": "python-3.14.11-embed-amd64.zip",
+                        "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+                        "sha256": sha,
+                        "target_dir": "python",
+                        "license": "PSF-2.0",
+                        "purl": "pkg:generic/python@3.14.11?arch=amd64&os=windows",
+                        "cpe": "cpe:2.3:a:python:python:3.14.11:*:*:*:*:*:*:*",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            docs = root / "docs" / "DEPENDENCIES.md"
+            docs.write_text("# Dependencies\n", encoding="utf-8")
+
+            scan = sbom_audit.scan_repository(root)
+            self.assertEqual(len(scan["embedded_runtimes"]), 1)
+            # マニフェストの URL はビルド時取得でありランタイム external_domains に混入しないこと
+            self.assertNotIn("www.python.org", scan["external_domains"])
+
+            sbom = sbom_audit.build_cyclonedx_sbom(scan)
+            comp = next(
+                (c for c in sbom["components"] if c["bom-ref"] == "pkg:generic/python@3.14.11?arch=amd64&os=windows"),
+                None,
+            )
+            self.assertIsNotNone(comp)
+            self.assertEqual(comp["cpe"], "cpe:2.3:a:python:python:3.14.11:*:*:*:*:*:*:*")
+            self.assertEqual(comp["hashes"], [{"alg": "SHA-256", "content": sha}])
+            self.assertEqual(comp["licenses"], [{"license": {"id": "PSF-2.0"}}])
+
+            sbom_path = root / "sbom.cdx.json"
+            sbom_path.write_text(json.dumps(sbom, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            errors = sbom_audit.check_drift(root, sbom_path, docs)
+            self.assertTrue(any("python-3.14.11-embed-amd64.zip" in e for e in errors))
+
+            docs.write_text(
+                f"python-3.14.11-embed-amd64.zip 3.14.11 {sha}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(sbom_audit.check_drift(root, sbom_path, docs), [])
+
     def test_cli_main_generate_and_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             sbom_out = Path(tmp) / "sbom.cdx.json"
