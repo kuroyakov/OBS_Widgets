@@ -3109,8 +3109,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         #   Windows (pythonw.exe) では SIGTERM による安全終了ができないため、
         #   localhost 発信かつ有効な X-Widget-Token を持つリクエストに限定して
         #   非同期でサーバーを安全停止する。ボディは空または {} を許容する。
+        #   Origin ヘッダが付与されている場合は、トークン有無に関わらず
+        #   同一オリジン以外（null・越境・多値ヘッダ混入を含む）を 403 で拒否する。
         if parsed.path == "/api/server/shutdown":
-            if self._is_null_origin() or self._is_cross_origin_without_token():
+            origins = self._all_origins()
+            if self._is_null_origin() or any(
+                not self._is_same_request_origin(o) for o in origins
+            ):
                 self.close_connection = True
                 self.send_json({"error": "Forbidden"}, 403)
                 return

@@ -34,11 +34,15 @@ from http.server import ThreadingHTTPServer
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENV_DATA_DIR = "OBS_WIDGETS_DATA_DIR"
+_SERVER_LOG_MAX_BYTES = 5 * 1024 * 1024
 _WSAEADDRINUSE = 10048
 _WSAEACCES = 10013
 _WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_SYNCHRONIZE = 0x00100000
 _WIN_STILL_ACTIVE = 259
 _WIN_ERROR_ACCESS_DENIED = 5
+_WIN_WAIT_OBJECT_0 = 0x00000000
+_WIN_WAIT_TIMEOUT = 0x00000102
 _WIN32_KERNEL32 = None
 _WIN32_KERNEL32_LOCK = threading.Lock()
 
@@ -145,11 +149,34 @@ def _resolve_server_log_dir(base_dir=None, environ=None):
     return os.path.join(data_dir, "logs")
 
 
-def _redirect_stdio_if_needed(log_dir=None, filename="server.log"):
+def _rotate_log_file_if_needed(log_path, max_bytes=_SERVER_LOG_MAX_BYTES):
+    """起動時にログファイルが上限サイズ以上なら 1 世代ローテーションする (Issue #156)。
+
+    ローテーションに失敗した場合（別プロセスによるロック等）は例外を送出せず False を返し、
+    呼び出し元がそのまま追記モードで継続できるようにする。
+    """
+    if not max_bytes or max_bytes <= 0:
+        return False
+    try:
+        if os.path.getsize(log_path) < max_bytes:
+            return False
+    except OSError:
+        return False
+    backup_path = f"{log_path}.1"
+    try:
+        os.replace(log_path, backup_path)
+        return True
+    except OSError:
+        return False
+
+
+def _redirect_stdio_if_needed(log_dir=None, filename="server.log", max_bytes=_SERVER_LOG_MAX_BYTES):
     """pythonw.exe 等で stdout/stderr が None の場合に data/logs 配下へリダイレクトする (Issue #156)。
 
     stdout・stderr がともに有効な場合は何もしない（Mac/Linux やコンソール起動の既存挙動を維持）。
-    ログファイルの作成・オープンに失敗しても os.devnull または無害シンクへフォールバックし、起動を止めない。
+    起動時にログファイルが max_bytes (既定 5MB) 以上であれば 1 世代ローテーション (.1) を行う。
+    ローテーション失敗時は追記で継続し、ログファイルの作成・オープン自体に失敗しても
+    os.devnull または無害シンクへフォールバックして起動を止めない。
     """
     need_stdout = sys.stdout is None
     need_stderr = sys.stderr is None
@@ -161,6 +188,7 @@ def _redirect_stdio_if_needed(log_dir=None, filename="server.log"):
     stream = None
     try:
         os.makedirs(target_log_dir, exist_ok=True)
+        _rotate_log_file_if_needed(log_path, max_bytes=max_bytes)
         raw_stream = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
         stream = _SafeTextStream(raw_stream, path=log_path)
     except Exception:
@@ -523,6 +551,9 @@ def _get_win32_kernel32():
                 ctypes.POINTER(ctypes.c_uint32),
             ]
             k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        if hasattr(k32, "WaitForSingleObject"):
+            k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.WaitForSingleObject.restype = ctypes.c_uint32
         _WIN32_KERNEL32 = k32
         return _WIN32_KERNEL32
 
@@ -630,33 +661,137 @@ def _parse_owner_pid(raw_value):
     return None
 
 
-def _owner_watchdog(httpd, owner_pid, *, poll_interval=2.0, exit_fn=os._exit):
+def _wait_owner_exit_windows(
+    owner_pid, *, poll_interval=2.0, cleanup_event=None, kernel32=None
+):
+    """Windows で SYNCHRONIZE ハンドルを保持し WaitForSingleObject で終了を待機する (Issue #156)。
+
+    ハンドルを保持している間は OS による PID 再利用が抑止され、オーナー終了を即座に検知できる。
+    戻り値:
+      - True : オーナープロセスの終了を検知した
+      - False: cleanup_event が立ち、サーバー側が先に停止したため監視を中断した
+      - None : ハンドル取得または待機に失敗した（呼び出し元でポーリング方式へフォールバック）
+    """
+    if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
+        return None
+    k32 = _get_win32_kernel32() if kernel32 is None else kernel32
+    if k32 is None or not hasattr(k32, "WaitForSingleObject"):
+        return None
+    handle = k32.OpenProcess(_WIN_SYNCHRONIZE, False, owner_pid)
+    if not handle:
+        return None
+    timeout_ms = max(0, int(poll_interval * 1000))
+    try:
+        while True:
+            if cleanup_event is not None and cleanup_event.is_set():
+                return False
+            res = k32.WaitForSingleObject(handle, timeout_ms)
+            if res == _WIN_WAIT_OBJECT_0:
+                return True
+            if res == _WIN_WAIT_TIMEOUT:
+                continue
+            return None
+    except Exception:
+        return None
+    finally:
+        try:
+            k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _make_shutdown_requester(httpd):
+    """httpd.shutdown() を高々 1 回だけ実行する冪等な停止コールバックを生成する (Issue #156)。"""
+    shutdown_lock = threading.Lock()
+    shutdown_requested = {"done": False}
+
+    def _request_shutdown(reason=None):
+        with shutdown_lock:
+            if shutdown_requested["done"]:
+                return False
+            shutdown_requested["done"] = True
+        if reason:
+            print(reason, flush=True)
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+        return True
+
+    return _request_shutdown
+
+
+def _owner_watchdog(
+    httpd,
+    owner_pid,
+    *,
+    poll_interval=2.0,
+    exit_fn=os._exit,
+    request_shutdown=None,
+    cleanup_event=None,
+    cleanup_timeout=10.0,
+):
     """オーナー（OBS）の生存を監視し、消滅したらサーバーを終了させる。
 
     OBS の正常終了・クラッシュ・強制終了のいずれでも、終了イベント経由の
     停止処理に頼らずサーバーが残留しないようにするための仕組み。
-    PID の再利用に備え、プロセス名の変化でも消滅とみなす。
+    Windows では SYNCHRONIZE ハンドル保持＋WaitForSingleObject を優先し、
+    取得不可時はポーリング（PID 再利用に備えたプロセス名照合付き）へフォールバックする。
+    停止時は _stop_optional_modules() を直接呼ばず停止要求のみ発行し、
+    メインスレッドの _cleanup_servers() 完了イベントを待ってから終了する
+    （タイムアウト時のみ exit_fn で強制終了フォールバック）。
     """
-    owner_name = ""
-    tick = 0
-    while True:
-        time.sleep(poll_interval)
-        tick += 1
-        if not _is_process_alive(owner_pid):
-            break
-        if tick % 5 == 1:
-            name = _process_name(owner_pid)
-            if name:
-                if not owner_name:
-                    owner_name = name
-                elif name != owner_name:
-                    break
-    print(f"Owner process {owner_pid} is gone. Stopping Unified Server...", flush=True)
-    _stop_optional_modules()
-    try:
-        httpd.shutdown()
-    except Exception:
-        pass
+    owner_gone = False
+    if os.name == "nt":
+        win_result = _wait_owner_exit_windows(
+            owner_pid, poll_interval=poll_interval, cleanup_event=cleanup_event
+        )
+        if win_result is False:
+            return
+        if win_result is True:
+            owner_gone = True
+
+    if not owner_gone:
+        owner_name = ""
+        tick = 0
+        while True:
+            if cleanup_event is not None:
+                if cleanup_event.wait(timeout=poll_interval):
+                    return
+            else:
+                time.sleep(poll_interval)
+            tick += 1
+            if not _is_process_alive(owner_pid):
+                break
+            if tick % 5 == 1:
+                name = _process_name(owner_pid)
+                if name:
+                    if not owner_name:
+                        owner_name = name
+                    elif name != owner_name:
+                        break
+
+    reason = f"Owner process {owner_pid} is gone. Stopping Unified Server..."
+    if callable(request_shutdown):
+        try:
+            triggered = request_shutdown(reason)
+        except TypeError:
+            print(reason, flush=True)
+            triggered = request_shutdown()
+        except Exception:
+            triggered = False
+        if triggered is False and cleanup_event is not None and cleanup_event.is_set():
+            return
+    else:
+        print(reason, flush=True)
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+
+    if cleanup_event is not None:
+        if cleanup_event.wait(timeout=cleanup_timeout):
+            return
     exit_fn(0)
 
 
@@ -707,25 +842,50 @@ def run():
     # TLS (Issue #94 フェーズ1)。証明書が置かれている場合のみ HTTPS を併用する
     httpd_tls = _start_tls_server_if_configured()
 
-    # 認証付きシャットダウン API (POST /api/server/shutdown, Issue #156) 用の
-    # 冪等な停止コールバックを各ループバックリスナーへ登録する。
-    shutdown_lock = threading.Lock()
-    shutdown_requested = {"done": False}
+    # 認証付きシャットダウン API (POST /api/server/shutdown, Issue #156) および
+    # _owner_watchdog で共有する冪等な停止コールバックを生成・登録する。
+    _request_shutdown = _make_shutdown_requester(httpd)
 
-    def _request_shutdown():
-        with shutdown_lock:
-            if shutdown_requested["done"]:
-                return False
-            shutdown_requested["done"] = True
-        print("Shutdown requested via authenticated API. Stopping Unified Server...", flush=True)
-        try:
-            httpd.shutdown()
-        except Exception:
-            pass
-        return True
+    def _request_api_shutdown():
+        return _request_shutdown(
+            "Shutdown requested via authenticated API. Stopping Unified Server..."
+        )
 
     for srv in http_servers:
-        srv.request_shutdown = _request_shutdown
+        srv.request_shutdown = _request_api_shutdown
+
+    cleanup_lock = threading.Lock()
+    cleanup_done = {"done": False}
+    cleanup_complete = threading.Event()
+
+    def _cleanup_servers():
+        with cleanup_lock:
+            if cleanup_done["done"]:
+                return
+            cleanup_done["done"] = True
+        try:
+            _stop_optional_modules()
+            if httpd_tls is not None:
+                try:
+                    httpd_tls.shutdown()
+                except Exception:
+                    pass
+                try:
+                    httpd_tls.server_close()
+                except Exception:
+                    pass
+            for srv in http_servers:
+                if srv is not httpd:
+                    try:
+                        srv.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+        finally:
+            cleanup_complete.set()
 
     # 読み込み済みの任意常駐モジュールを起動する (Issue #37)
     start_optional_modules()
@@ -736,7 +896,13 @@ def run():
     owner_pid = _parse_owner_pid(os.environ.get("OBS_WIDGETS_OWNER_PID", ""))
     if owner_pid is not None:
         watchdog = threading.Thread(
-            target=_owner_watchdog, args=(httpd, owner_pid), daemon=True
+            target=_owner_watchdog,
+            args=(httpd, owner_pid),
+            kwargs={
+                "request_shutdown": _request_shutdown,
+                "cleanup_event": cleanup_complete,
+            },
+            daemon=True,
         )
         watchdog.start()
         print(f"Watching owner process PID {owner_pid} (server stops when it exits)", flush=True)
@@ -749,35 +915,6 @@ def run():
             signal.signal(signal.SIGTERM, _handle_sigterm)
         except Exception:
             pass
-
-    cleanup_lock = threading.Lock()
-    cleanup_done = {"done": False}
-
-    def _cleanup_servers():
-        with cleanup_lock:
-            if cleanup_done["done"]:
-                return
-            cleanup_done["done"] = True
-        _stop_optional_modules()
-        if httpd_tls is not None:
-            try:
-                httpd_tls.shutdown()
-            except Exception:
-                pass
-            try:
-                httpd_tls.server_close()
-            except Exception:
-                pass
-        for srv in http_servers:
-            if srv is not httpd:
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
-            try:
-                srv.server_close()
-            except Exception:
-                pass
 
     try:
         httpd.serve_forever()

@@ -240,6 +240,129 @@ class TestStdioRedirect(unittest.TestCase):
                 os.path.join(tmp, "data", "logs"),
             )
 
+    def test_default_log_rotation_limit_is_5mb(self):
+        self.assertEqual(server_entry._SERVER_LOG_MAX_BYTES, 5 * 1024 * 1024)
+
+    def test_rotates_log_on_startup_at_limit_and_keeps_one_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.join(log_dir, "server.log")
+            backup_path = f"{log_path}.1"
+            first_gen = "A" * 1024
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(first_gen)
+
+            orig_out, orig_err = sys.stdout, sys.stderr
+            redirected = None
+            try:
+                sys.stdout = None
+                sys.stderr = None
+                redirected = server_entry._redirect_stdio_if_needed(
+                    log_dir=log_dir, max_bytes=1024
+                )
+                print("second-gen-start", flush=True)
+            finally:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+                if redirected is not None:
+                    redirected.close()
+
+            self.assertTrue(os.path.isfile(backup_path))
+            with open(backup_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), first_gen)
+            with open(log_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("second-gen-start", content)
+            self.assertNotIn(first_gen, content)
+
+            # 2 回目のローテーションで .1 が上書きされ、.2 は増えない（1 世代維持）
+            second_gen = "B" * 1200
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(second_gen)
+            redirected = None
+            try:
+                sys.stdout = None
+                sys.stderr = None
+                redirected = server_entry._redirect_stdio_if_needed(
+                    log_dir=log_dir, max_bytes=1024
+                )
+                print("third-gen-start", flush=True)
+            finally:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+                if redirected is not None:
+                    redirected.close()
+
+            with open(backup_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), second_gen)
+            self.assertFalse(os.path.exists(f"{log_path}.2"))
+            with open(log_path, "r", encoding="utf-8") as f:
+                self.assertIn("third-gen-start", f.read())
+
+    def test_does_not_rotate_log_below_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.join(log_dir, "server.log")
+            existing = "X" * 1023
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(existing)
+
+            orig_out, orig_err = sys.stdout, sys.stderr
+            redirected = None
+            try:
+                sys.stdout = None
+                sys.stderr = None
+                redirected = server_entry._redirect_stdio_if_needed(
+                    log_dir=log_dir, max_bytes=1024
+                )
+                print("appended-line", flush=True)
+            finally:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+                if redirected is not None:
+                    redirected.close()
+
+            self.assertFalse(os.path.exists(f"{log_path}.1"))
+            with open(log_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertTrue(content.startswith(existing))
+            self.assertIn("appended-line", content)
+
+    def test_continues_appending_when_log_rotation_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.join(log_dir, "server.log")
+            existing = "Y" * 2048
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(existing)
+
+            orig_out, orig_err = sys.stdout, sys.stderr
+            redirected = None
+            try:
+                sys.stdout = None
+                sys.stderr = None
+                with mock.patch.object(
+                    os, "replace", side_effect=PermissionError("locked by another process")
+                ):
+                    redirected = server_entry._redirect_stdio_if_needed(
+                        log_dir=log_dir, max_bytes=1024
+                    )
+                print("continued-after-rotate-error", flush=True)
+            finally:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+                if redirected is not None:
+                    redirected.close()
+
+            self.assertFalse(os.path.exists(f"{log_path}.1"))
+            with open(log_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertTrue(content.startswith(existing))
+            self.assertIn("continued-after-rotate-error", content)
+
 
 class TestOwnerWatchdogAndProcessCheck(unittest.TestCase):
     def test_parse_owner_pid_boundaries(self):
@@ -373,7 +496,7 @@ class TestOwnerWatchdogAndProcessCheck(unittest.TestCase):
                 poll_interval=0.0,
                 exit_fn=lambda code: exit_codes.append(code),
             )
-        stop_opt.assert_called_once()
+        stop_opt.assert_not_called()
         httpd.shutdown.assert_called_once()
         self.assertEqual(exit_codes, [0])
 
@@ -394,9 +517,192 @@ class TestOwnerWatchdogAndProcessCheck(unittest.TestCase):
                 poll_interval=0.0,
                 exit_fn=lambda code: exit_codes.append(code),
             )
-        stop_opt.assert_called_once()
+        stop_opt.assert_not_called()
         httpd.shutdown.assert_called_once()
         self.assertEqual(exit_codes, [0])
+
+    def test_owner_watchdog_waits_for_cleanup_event_without_calling_exit_fn(self):
+        httpd = mock.MagicMock()
+        cleanup_event = threading.Event()
+        exit_codes = []
+        requester = server_entry._make_shutdown_requester(httpd)
+
+        def fake_shutdown():
+            # メインスレッドの _cleanup_servers() 完了を模擬する
+            cleanup_event.set()
+
+        httpd.shutdown.side_effect = fake_shutdown
+        with (
+            mock.patch.object(server_entry, "_is_process_alive", return_value=False),
+            mock.patch.object(server_entry, "_stop_optional_modules") as stop_opt,
+        ):
+            server_entry._owner_watchdog(
+                httpd,
+                9999,
+                poll_interval=0.0,
+                exit_fn=lambda code: exit_codes.append(code),
+                request_shutdown=requester,
+                cleanup_event=cleanup_event,
+                cleanup_timeout=1.0,
+            )
+        stop_opt.assert_not_called()
+        httpd.shutdown.assert_called_once()
+        self.assertEqual(exit_codes, [])
+
+    def test_owner_watchdog_falls_back_to_exit_fn_on_cleanup_timeout(self):
+        httpd = mock.MagicMock()
+        cleanup_event = threading.Event()
+        exit_codes = []
+        requester = server_entry._make_shutdown_requester(httpd)
+        with (
+            mock.patch.object(server_entry, "_is_process_alive", return_value=False),
+            mock.patch.object(server_entry, "_stop_optional_modules") as stop_opt,
+        ):
+            server_entry._owner_watchdog(
+                httpd,
+                9999,
+                poll_interval=0.0,
+                exit_fn=lambda code: exit_codes.append(code),
+                request_shutdown=requester,
+                cleanup_event=cleanup_event,
+                cleanup_timeout=0.02,
+            )
+        stop_opt.assert_not_called()
+        httpd.shutdown.assert_called_once()
+        self.assertEqual(exit_codes, [0])
+
+    def test_owner_watchdog_exits_quietly_when_cleanup_event_already_set(self):
+        httpd = mock.MagicMock()
+        cleanup_event = threading.Event()
+        cleanup_event.set()
+        exit_codes = []
+        with mock.patch.object(server_entry, "_is_process_alive") as alive_mock:
+            server_entry._owner_watchdog(
+                httpd,
+                9999,
+                poll_interval=5.0,
+                exit_fn=lambda code: exit_codes.append(code),
+                cleanup_event=cleanup_event,
+                cleanup_timeout=1.0,
+            )
+        alive_mock.assert_not_called()
+        httpd.shutdown.assert_not_called()
+        self.assertEqual(exit_codes, [])
+
+    def test_wait_owner_exit_windows_detects_exit_and_closes_handle(self):
+        k32 = mock.MagicMock()
+        k32.OpenProcess.return_value = 0x4444
+        k32.WaitForSingleObject.side_effect = [
+            server_entry._WIN_WAIT_TIMEOUT,
+            server_entry._WIN_WAIT_OBJECT_0,
+        ]
+        result = server_entry._wait_owner_exit_windows(
+            4321, poll_interval=0.05, cleanup_event=threading.Event(), kernel32=k32
+        )
+        self.assertTrue(result)
+        k32.OpenProcess.assert_called_once_with(
+            server_entry._WIN_SYNCHRONIZE, False, 4321
+        )
+        self.assertEqual(k32.WaitForSingleObject.call_count, 2)
+        k32.CloseHandle.assert_called_once_with(0x4444)
+
+    def test_wait_owner_exit_windows_stops_on_cleanup_event_and_closes_handle(self):
+        k32 = mock.MagicMock()
+        k32.OpenProcess.return_value = 0x5555
+        cleanup_event = threading.Event()
+
+        def fake_wait(_handle, _timeout):
+            cleanup_event.set()
+            return server_entry._WIN_WAIT_TIMEOUT
+
+        k32.WaitForSingleObject.side_effect = fake_wait
+        result = server_entry._wait_owner_exit_windows(
+            4321, poll_interval=0.05, cleanup_event=cleanup_event, kernel32=k32
+        )
+        self.assertFalse(result)
+        k32.CloseHandle.assert_called_once_with(0x5555)
+
+    def test_owner_watchdog_windows_uses_handle_wait_and_falls_back_on_open_failure(self):
+        httpd = mock.MagicMock()
+        cleanup_event = threading.Event()
+        httpd.shutdown.side_effect = cleanup_event.set
+        exit_codes = []
+        with (
+            mock.patch.object(server_entry.os, "name", "nt"),
+            mock.patch.object(
+                server_entry, "_wait_owner_exit_windows", return_value=True
+            ) as wait_win,
+            mock.patch.object(server_entry, "_is_process_alive") as alive_mock,
+        ):
+            server_entry._owner_watchdog(
+                httpd,
+                4321,
+                poll_interval=0.0,
+                exit_fn=lambda code: exit_codes.append(code),
+                request_shutdown=server_entry._make_shutdown_requester(httpd),
+                cleanup_event=cleanup_event,
+                cleanup_timeout=1.0,
+            )
+        wait_win.assert_called_once()
+        alive_mock.assert_not_called()
+        httpd.shutdown.assert_called_once()
+        self.assertEqual(exit_codes, [])
+
+        # OpenProcess 失敗等で None が返った場合はポーリングへフォールバックする
+        httpd2 = mock.MagicMock()
+        cleanup_event2 = threading.Event()
+        httpd2.shutdown.side_effect = cleanup_event2.set
+        exit_codes2 = []
+        with (
+            mock.patch.object(server_entry.os, "name", "nt"),
+            mock.patch.object(
+                server_entry, "_wait_owner_exit_windows", return_value=None
+            ),
+            mock.patch.object(server_entry, "_is_process_alive", return_value=False) as alive2,
+        ):
+            server_entry._owner_watchdog(
+                httpd2,
+                4321,
+                poll_interval=0.0,
+                exit_fn=lambda code: exit_codes2.append(code),
+                request_shutdown=server_entry._make_shutdown_requester(httpd2),
+                cleanup_event=cleanup_event2,
+                cleanup_timeout=1.0,
+            )
+        alive2.assert_called_once_with(4321)
+        httpd2.shutdown.assert_called_once()
+        self.assertEqual(exit_codes2, [])
+
+    def test_make_shutdown_requester_is_idempotent_sequential_and_concurrent(self):
+        httpd_seq = mock.MagicMock()
+        requester_seq = server_entry._make_shutdown_requester(httpd_seq)
+        self.assertTrue(requester_seq("first"))
+        self.assertFalse(requester_seq("second"))
+        self.assertFalse(requester_seq("third"))
+        httpd_seq.shutdown.assert_called_once()
+
+        httpd_conc = mock.MagicMock()
+        requester_conc = server_entry._make_shutdown_requester(httpd_conc)
+        worker_count = 8
+        barrier = threading.Barrier(worker_count)
+        results = []
+        results_lock = threading.Lock()
+
+        def worker():
+            barrier.wait(timeout=3.0)
+            res = requester_conc()
+            with results_lock:
+                results.append(res)
+
+        threads = [threading.Thread(target=worker) for _ in range(worker_count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=3.0)
+
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(results.count(False), worker_count - 1)
+        httpd_conc.shutdown.assert_called_once()
 
 
 class TestPortInUseAndDoubleLaunch(unittest.TestCase):
@@ -517,6 +823,16 @@ class TestPortInUseAndDoubleLaunch(unittest.TestCase):
             blocker.close()
 
 
+class _SpoofedClientHTTPServer(ThreadingHTTPServer):
+    """実ハンドラ経路の _client_is_local() を検証するために client_address を差し替えるテスト用サーバー。"""
+
+    override_client_address = None
+
+    def finish_request(self, request, client_address):
+        addr = self.override_client_address or client_address
+        super().finish_request(request, addr)
+
+
 class TestAuthenticatedShutdownEndpoint(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -535,7 +851,7 @@ class TestAuthenticatedShutdownEndpoint(unittest.TestCase):
                 self.shutdown_calls += 1
             self.shutdown_event.set()
 
-        self.server = ThreadingHTTPServer(
+        self.server = _SpoofedClientHTTPServer(
             ("127.0.0.1", 0), server_handler.UnifiedWidgetHandler
         )
         self.server.request_shutdown = fake_shutdown
@@ -600,17 +916,25 @@ class TestAuthenticatedShutdownEndpoint(unittest.TestCase):
 
     def test_rejects_non_local_client_even_with_valid_token(self):
         token = server_config.get_or_create_api_token()
-        with mock.patch.object(
-            server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
+        for remote_addr in (
+            ("203.0.113.50", 54321),
+            ("::ffff:203.0.113.50", 54321),
+            ("2001:db8::1", 54321),
         ):
-            status, _, data = self._post(
-                "/api/server/shutdown", headers={"X-Widget-Token": token}
-            )
-        self.assertEqual(status, 403)
-        self.assertIn("error", data)
+            with self.subTest(client_address=remote_addr):
+                self.server.override_client_address = remote_addr
+                try:
+                    status, _, data = self._post(
+                        "/api/server/shutdown", headers={"X-Widget-Token": token}
+                    )
+                finally:
+                    self.server.override_client_address = None
+                self.assertEqual(status, 403)
+                self.assertIn("error", data)
         self.assertEqual(self.shutdown_calls, 0)
+        self.assertFalse(self.shutdown_event.is_set())
 
-    def test_rejects_null_origin_and_cross_origin_without_token(self):
+    def test_rejects_null_origin_and_cross_origin_regardless_of_token(self):
         token = server_config.get_or_create_api_token()
         status_null, _, _ = self._post(
             "/api/server/shutdown",
@@ -618,12 +942,65 @@ class TestAuthenticatedShutdownEndpoint(unittest.TestCase):
         )
         self.assertEqual(status_null, 403)
 
-        status_cross, _, _ = self._post(
+        status_cross_no_token, _, _ = self._post(
             "/api/server/shutdown",
             headers={"Origin": "https://evil.example"},
         )
-        self.assertEqual(status_cross, 403)
+        self.assertEqual(status_cross_no_token, 403)
+
+        status_cross_with_token, _, _ = self._post(
+            "/api/server/shutdown",
+            headers={"X-Widget-Token": token, "Origin": "https://evil.example"},
+        )
+        self.assertEqual(status_cross_with_token, 403)
+
+        status_multi_origin, _, _ = self._post(
+            "/api/server/shutdown",
+            headers={
+                "X-Widget-Token": token,
+                "Origin": f"http://127.0.0.1:{self.port}, https://evil.example",
+            },
+        )
+        self.assertEqual(status_multi_origin, 403)
         self.assertEqual(self.shutdown_calls, 0)
+        self.assertFalse(self.shutdown_event.is_set())
+
+    def test_accepts_same_origin_with_valid_token(self):
+        token = server_config.get_or_create_api_token()
+        status, hdrs, data = self._post(
+            "/api/server/shutdown",
+            body=b"{}",
+            headers={
+                "X-Widget-Token": token,
+                "Origin": f"http://127.0.0.1:{self.port}",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"status": "shutting_down"})
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+        self.assertTrue(self.shutdown_event.wait(timeout=3.0))
+        self.assertEqual(self.shutdown_calls, 1)
+
+    def test_multiple_shutdown_requests_trigger_underlying_shutdown_only_once(self):
+        token = server_config.get_or_create_api_token()
+        target_httpd = mock.MagicMock()
+        called_event = threading.Event()
+        target_httpd.shutdown.side_effect = called_event.set
+        self.server.request_shutdown = server_entry._make_shutdown_requester(target_httpd)
+
+        status1, _, data1 = self._post(
+            "/api/server/shutdown", headers={"X-Widget-Token": token}
+        )
+        self.assertEqual(status1, 200)
+        self.assertEqual(data1, {"status": "shutting_down"})
+        self.assertTrue(called_event.wait(timeout=3.0))
+
+        status2, _, data2 = self._post(
+            "/api/server/shutdown", headers={"X-Widget-Token": token}
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(data2, {"status": "shutting_down"})
+        target_httpd.shutdown.assert_called_once()
 
     def test_returns_503_when_shutdown_callback_missing(self):
         token = server_config.get_or_create_api_token()
