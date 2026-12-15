@@ -37,10 +37,12 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 
-from .config import BASE_DIR, load_twitch_config
+from .config import BASE_DIR, DATA_DIR, load_twitch_config, migrate_legacy_dir
 from .twitch_api import twitch_request
 
-LOG_DIR = os.path.join(BASE_DIR, "logs")
+LOG_DIR = os.path.join(DATA_DIR, "logs")
+_DEFAULT_LOG_DIR = LOG_DIR
+_LEGACY_LOG_DIR = os.path.join(BASE_DIR, "logs")
 
 _VALID_KINDS = {"comment", "alert", "stream", "deletion", "movie"}
 _VALID_MOVIE_EVENTS = {"start", "end", "switch"}
@@ -81,7 +83,13 @@ def is_off_stream_comments_enabled():
     return feed_cfg.get("record_off_stream_comments") is True
 
 
+def _ensure_log_dir():
+    if LOG_DIR == _DEFAULT_LOG_DIR:
+        migrate_legacy_dir(_LEGACY_LOG_DIR, LOG_DIR)
+
+
 def _append_line(entry):
+    _ensure_log_dir()
     os.makedirs(LOG_DIR, exist_ok=True)
     log_file = os.path.join(LOG_DIR, datetime.now().strftime("feed-%Y%m%d.jsonl"))
     with open(log_file, "a", encoding="utf-8") as f:
@@ -133,6 +141,7 @@ def _read_restore_candidate():
     _RESTORE_MAX_AGE 以内なら、そのセッション内のレコード id リストを返す。
     復元対象がなければ None を返す。
     """
+    _ensure_log_dir()
     try:
         names = sorted(
             n for n in os.listdir(LOG_DIR)

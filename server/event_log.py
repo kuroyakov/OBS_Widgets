@@ -15,13 +15,21 @@ import os
 import re
 from datetime import datetime, timezone
 
-from .config import BASE_DIR
+from .config import BASE_DIR, DATA_DIR, migrate_legacy_dir
 
-LOG_DIR = os.path.join(BASE_DIR, "logs")
+LOG_DIR = os.path.join(DATA_DIR, "logs")
+_DEFAULT_LOG_DIR = LOG_DIR
+_LEGACY_LOG_DIR = os.path.join(BASE_DIR, "logs")
 RETENTION_DAYS = 14
 
 _LOG_FILE_RE = re.compile(r"^(?:event|diag)-(\d{8})\.jsonl$")
 _pruned = False
+
+
+def _ensure_log_dir():
+    if LOG_DIR == _DEFAULT_LOG_DIR:
+        migrate_legacy_dir(_LEGACY_LOG_DIR, LOG_DIR)
+    os.makedirs(LOG_DIR, exist_ok=True)
 
 
 def _prune_old_logs():
@@ -51,7 +59,7 @@ def _prune_old_logs():
 def log_event(tag, data=None, client="server"):
     """イベントを1行追記する（失敗は握り潰す）"""
     try:
-        os.makedirs(LOG_DIR, exist_ok=True)
+        _ensure_log_dir()
         _prune_old_logs()
         log_file = os.path.join(LOG_DIR, datetime.now().strftime("event-%Y%m%d.jsonl"))
         entry = {

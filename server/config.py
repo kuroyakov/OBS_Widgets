@@ -8,6 +8,7 @@
 import os
 import re
 import ssl
+import stat
 import sys
 import copy
 import json
@@ -19,19 +20,288 @@ DEFAULT_PORT = 8080
 DEFAULT_TLS_PORT = 8443
 ENV_PORT = "OBS_WIDGETS_PORT"
 ENV_TLS_PORT = "OBS_WIDGETS_TLS_PORT"
+ENV_DATA_DIR = "OBS_WIDGETS_DATA_DIR"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# TLS (Issue #94 フェーズ1)。証明書と秘密鍵の両方が certs/ に置かれた場合のみ、
-# server.py が HTTPS リスナー (TLS_PORT) を追加で起動する。無い場合は従来通り
-# HTTP のみで動作する。certs/ は .gitignore 対象 (秘密鍵をコミットしない)。
-TLS_CERT_FILE = os.path.join(BASE_DIR, "certs", "tls-cert.pem")
-TLS_KEY_FILE = os.path.join(BASE_DIR, "certs", "tls-key.pem")
+_MIGRATION_LOCK = threading.RLock()
 
 
-def is_tls_configured(cert_file=TLS_CERT_FILE, key_file=TLS_KEY_FILE):
+def resolve_data_dir(base_dir=None, environ=None):
+    """設定・状態・ログを集約する data ディレクトリを解決する (Issue #153)。
+
+    環境変数 OBS_WIDGETS_DATA_DIR が設定されている場合はそのパスを優先し、
+    未設定・空白のみの場合は `<base_dir>/data` を返す。
+    """
+    root = BASE_DIR if base_dir is None else base_dir
+    env = os.environ if environ is None else environ
+    raw = env.get(ENV_DATA_DIR)
+    if raw is not None:
+        stripped = str(raw).strip()
+        if stripped:
+            expanded = os.path.expanduser(stripped)
+            if os.path.isabs(expanded):
+                return os.path.normpath(expanded)
+            return os.path.normpath(os.path.join(root, expanded))
+    return os.path.join(root, "data")
+
+
+DATA_DIR = resolve_data_dir()
+
+
+def _make_migrated_backup_path(path):
+    """既存ファイルを上書きしない `.migrated` 退避パスを生成する。"""
+    candidate = f"{path}.migrated"
+    if not os.path.lexists(candidate):
+        return candidate
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    candidate = f"{path}.migrated-{stamp}"
+    if not os.path.lexists(candidate):
+        return candidate
+    seq = 1
+    while True:
+        numbered = f"{candidate}-{seq}"
+        if not os.path.lexists(numbered):
+            return numbered
+        seq += 1
+
+
+def _same_path(path_a, path_b):
+    try:
+        return os.path.abspath(path_a) == os.path.abspath(path_b)
+    except OSError:
+        return False
+
+
+def _dir_has_any_file(path):
+    """ディレクトリ配下に再帰的にファイルが 1 つ以上存在すれば True を返す。"""
+    if not os.path.isdir(path):
+        return False
+    for _root, _dirs, files in os.walk(path):
+        if files:
+            return True
+    return False
+
+
+def _atomic_copy_file(src_path, dst_path):
+    """src_path を dst_path へ一時ファイル経由で原子的にコピーする。"""
+    parent = os.path.dirname(os.path.abspath(dst_path))
+    os.makedirs(parent, exist_ok=True)
+    with open(src_path, "rb") as f:
+        raw = f.read()
+    src_mode = None
+    if os.name == "posix":
+        try:
+            src_mode = stat.S_IMODE(os.stat(src_path).st_mode)
+        except OSError:
+            src_mode = None
+    tmp_path = f"{dst_path}.migrate.tmp.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name == "posix" and src_mode is not None:
+            try:
+                os.chmod(tmp_path, src_mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def migrate_legacy_file(legacy_path, target_path):
+    """旧パスのファイルを data/ 配下の正本へ一本化する (Issue #153)。
+
+    - 旧ファイルのみ存在: data/ へ原子的にコピーし、旧ファイルを `.migrated` へリネームする。
+      コピー失敗時は旧ファイルに触れず元の内容を保護する。
+    - 両方存在（異常系）: data/ 側を正本として上書きせず、旧ファイルを `.migrated` へ退避リネームして併存を解消する。
+    - 旧ファイルが存在しない場合: 何もしない。
+
+    戻り値: "migrated" | "deduplicated" | "noop" | "error"
+    """
+    if not legacy_path or not target_path or _same_path(legacy_path, target_path):
+        return "noop"
+    if not os.path.isfile(legacy_path):
+        return "noop"
+    with _MIGRATION_LOCK:
+        if not os.path.isfile(legacy_path):
+            return "noop"
+        target_exists = os.path.exists(target_path)
+        if not target_exists:
+            try:
+                _atomic_copy_file(legacy_path, target_path)
+            except Exception as exc:
+                print(
+                    f"[data-migration] 移行に失敗したため旧ファイルを保持します"
+                    f" ({os.path.basename(legacy_path)}: {type(exc).__name__})",
+                    file=sys.stderr,
+                )
+                return "error"
+            backup_path = _make_migrated_backup_path(legacy_path)
+            try:
+                os.replace(legacy_path, backup_path)
+                print(
+                    f"[data-migration] 旧ファイルを data/ へ移行しました: "
+                    f"{os.path.basename(legacy_path)} -> {os.path.basename(backup_path)}"
+                )
+            except OSError as exc:
+                print(
+                    f"[data-migration] 移行後の旧ファイル退避に失敗しました"
+                    f" ({os.path.basename(legacy_path)}: {type(exc).__name__})",
+                    file=sys.stderr,
+                )
+            return "migrated"
+
+        # 両方存在する異常系: data/ 側を正本として維持し、旧ファイルのみ退避リネーム
+        backup_path = _make_migrated_backup_path(legacy_path)
+        try:
+            os.replace(legacy_path, backup_path)
+            print(
+                f"[data-migration] 併存していた旧ファイルを退避しました (data/ を正本として維持): "
+                f"{os.path.basename(legacy_path)} -> {os.path.basename(backup_path)}"
+            )
+            return "deduplicated"
+        except OSError as exc:
+            print(
+                f"[data-migration] 併存していた旧ファイルの退避に失敗しました"
+                f" ({os.path.basename(legacy_path)}: {type(exc).__name__})",
+                file=sys.stderr,
+            )
+            return "error"
+
+
+def migrate_legacy_dir(legacy_dir, target_dir):
+    """旧パス配下のディレクトリ (logs / certs / PngTuber/images 等) を data/ へ一本化する (Issue #153)。
+
+    - 旧ディレクトリのみにファイルが存在: 全ファイルを data/ 側へ原子的にコピーし、
+      全件成功後に旧ディレクトリを `.migrated` へリネームする。失敗時は旧ディレクトリを保持する。
+    - 両方にファイルが存在（異常系）: data/ 側を正本として一切上書きせず、
+      旧ディレクトリを `.migrated` へ退避リネームして併存を解消する。
+    - 旧ディレクトリが存在しない、または空の場合: 何もしない。
+
+    戻り値: "migrated" | "deduplicated" | "noop" | "error"
+    """
+    if not legacy_dir or not target_dir or _same_path(legacy_dir, target_dir):
+        return "noop"
+    if not os.path.isdir(legacy_dir):
+        return "noop"
+    with _MIGRATION_LOCK:
+        if not os.path.isdir(legacy_dir) or not _dir_has_any_file(legacy_dir):
+            return "noop"
+        target_has_files = _dir_has_any_file(target_dir)
+        if not target_has_files:
+            try:
+                os.makedirs(target_dir, exist_ok=True)
+                for root, _dirs, files in os.walk(legacy_dir):
+                    rel_root = os.path.relpath(root, legacy_dir)
+                    for fname in files:
+                        src_file = os.path.join(root, fname)
+                        if not os.path.isfile(src_file):
+                            continue
+                        dst_file = (
+                            os.path.join(target_dir, fname)
+                            if rel_root == "."
+                            else os.path.join(target_dir, rel_root, fname)
+                        )
+                        _atomic_copy_file(src_file, dst_file)
+            except Exception as exc:
+                print(
+                    f"[data-migration] ディレクトリ移行に失敗したため旧ディレクトリを保持します"
+                    f" ({os.path.basename(legacy_dir)}: {type(exc).__name__})",
+                    file=sys.stderr,
+                )
+                return "error"
+            backup_dir = _make_migrated_backup_path(legacy_dir)
+            try:
+                os.rename(legacy_dir, backup_dir)
+                print(
+                    f"[data-migration] 旧ディレクトリを data/ へ移行しました: "
+                    f"{os.path.basename(legacy_dir)} -> {os.path.basename(backup_dir)}"
+                )
+            except OSError as exc:
+                print(
+                    f"[data-migration] 移行後の旧ディレクトリ退避に失敗しました"
+                    f" ({os.path.basename(legacy_dir)}: {type(exc).__name__})",
+                    file=sys.stderr,
+                )
+            return "migrated"
+
+        # 両方にファイルが存在する異常系: data/ 側を正本として維持し、旧ディレクトリのみ退避リネーム
+        backup_dir = _make_migrated_backup_path(legacy_dir)
+        try:
+            os.rename(legacy_dir, backup_dir)
+            print(
+                f"[data-migration] 併存していた旧ディレクトリを退避しました (data/ を正本として維持): "
+                f"{os.path.basename(legacy_dir)} -> {os.path.basename(backup_dir)}"
+            )
+            return "deduplicated"
+        except OSError as exc:
+            print(
+                f"[data-migration] 併存していた旧ディレクトリの退避に失敗しました"
+                f" ({os.path.basename(legacy_dir)}: {type(exc).__name__})",
+                file=sys.stderr,
+            )
+            return "error"
+
+
+def resolve_data_file(filename, *, data_dir=None, legacy_path=None, migrate=True):
+    """data/ 配下の正本ファイルパスを返す。必要に応じ旧パスから初回移行する。"""
+    base_data_dir = DATA_DIR if data_dir is None else data_dir
+    target_path = os.path.join(base_data_dir, filename)
+    if migrate:
+        src = os.path.join(BASE_DIR, filename) if legacy_path is None else legacy_path
+        if src:
+            migrate_legacy_file(src, target_path)
+    return target_path
+
+
+def resolve_data_subdir(subdir, *, data_dir=None, legacy_dir=None, migrate=True):
+    """data/ 配下の正本サブディレクトリパスを返す。必要に応じ旧パスから初回移行する。"""
+    base_data_dir = DATA_DIR if data_dir is None else data_dir
+    target_dir = os.path.join(base_data_dir, subdir)
+    if migrate:
+        src = os.path.join(BASE_DIR, subdir) if legacy_dir is None else legacy_dir
+        if src:
+            migrate_legacy_dir(src, target_dir)
+    return target_dir
+
+
+def resolve_log_dir(*, data_dir=None, legacy_dir=None, migrate=True):
+    """ログ出力先の正本ディレクトリ (`data/logs`) を返す。"""
+    return resolve_data_subdir("logs", data_dir=data_dir, legacy_dir=legacy_dir, migrate=migrate)
+
+
+# TLS (Issue #94 フェーズ1 / Issue #153 data/ 集約)。
+# 証明書と秘密鍵の両方が data/certs/ に置かれた場合のみ、server.py が HTTPS リスナー
+# (TLS_PORT) を追加で起動する。旧 certs/ のみ存在する場合は初回に data/certs/ へ移行する。
+TLS_CERTS_DIR = os.path.join(DATA_DIR, "certs")
+LEGACY_TLS_CERTS_DIR = os.path.join(BASE_DIR, "certs")
+TLS_CERT_FILE = os.path.join(TLS_CERTS_DIR, "tls-cert.pem")
+TLS_KEY_FILE = os.path.join(TLS_CERTS_DIR, "tls-key.pem")
+_DEFAULT_TLS_CERT_FILE = TLS_CERT_FILE
+_DEFAULT_TLS_KEY_FILE = TLS_KEY_FILE
+
+
+def ensure_tls_certs_migrated():
+    """旧 certs/ が存在する場合に data/certs/ へ移行する。"""
+    if TLS_CERT_FILE == _DEFAULT_TLS_CERT_FILE and TLS_KEY_FILE == _DEFAULT_TLS_KEY_FILE:
+        migrate_legacy_dir(LEGACY_TLS_CERTS_DIR, TLS_CERTS_DIR)
+
+
+def is_tls_configured(cert_file=None, key_file=None):
     """証明書と秘密鍵の両方が存在し、TLS リスナーが有効になる構成かを返す。"""
-    return os.path.isfile(cert_file) and os.path.isfile(key_file)
+    if cert_file is None and key_file is None:
+        ensure_tls_certs_migrated()
+    resolved_cert = TLS_CERT_FILE if cert_file is None else cert_file
+    resolved_key = TLS_KEY_FILE if key_file is None else key_file
+    return os.path.isfile(resolved_cert) and os.path.isfile(resolved_key)
 
 
 def resolve_port(env_name, default, environ=None):
@@ -74,7 +344,9 @@ PORT, TLS_PORT = resolve_ports()
 OBS_WS_TUNNEL_PATH = "/obs-ws"
 OBS_WS_UPSTREAM_HOST = "127.0.0.1"
 OBS_WS_UPSTREAM_PORT = 4455
-CONFIG_FILE = os.path.join(BASE_DIR, "twitch_config.json")
+CONFIG_FILE = os.path.join(DATA_DIR, "twitch_config.json")
+LEGACY_CONFIG_FILE = os.path.join(BASE_DIR, "twitch_config.json")
+_DEFAULT_CONFIG_FILE = CONFIG_FILE
 
 _CONFIG_LOCK = threading.RLock()
 
@@ -277,6 +549,8 @@ def _config_file_key():
 
 def _ensure_config_loaded_locked():
     """_CONFIG_LOCK 保持下で最新の設定と読込状態をキャッシュへ反映する。"""
+    if CONFIG_FILE == _DEFAULT_CONFIG_FILE:
+        migrate_legacy_file(LEGACY_CONFIG_FILE, CONFIG_FILE)
     key = _config_file_key()
     cached = _CONFIG_CACHE["value"]
     cached_status = _CONFIG_CACHE.get("status")
@@ -368,6 +642,149 @@ def _backup_corrupt_config_file():
         print(f"Error backing up corrupt twitch_config.json: {type(e).__name__}")
 
 
+_OBS_NAME_CONFIG_FIELDS = (
+    "obs_scene_names",
+    "obs_media_sources",
+    "obs_filter_names",
+    "obs_audio_sources",
+)
+_DISALLOWED_MAP_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+MAX_OBS_NAME_MAP_ENTRIES = 64
+MAX_OBS_NAME_KEY_LEN = 64
+MAX_OBS_NAME_VALUE_LEN = 200
+MAX_STREAMER_NAME_LEN = 100
+MAX_OBS_PASSWORD_LEN = 256
+
+
+def _has_control_chars(text):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def validate_obs_ws_port(value):
+    """OBS WebSocket ポート番号を厳密に検証する (1〜65535 の整数、bool 不可)。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("obs_ws_port は 1〜65535 の整数で指定してください")
+    if value < 1 or value > 65535:
+        raise ValueError("obs_ws_port は 1〜65535 の範囲で指定してください")
+    return value
+
+
+def validate_obs_name_map(
+    value,
+    field_name,
+    *,
+    max_entries=MAX_OBS_NAME_MAP_ENTRIES,
+    max_key_len=MAX_OBS_NAME_KEY_LEN,
+    max_value_len=MAX_OBS_NAME_VALUE_LEN,
+):
+    """OBS シーン名・ソース名・フィルタ名マップを型・件数・長さ付きで検証する。"""
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} は JSON オブジェクトで指定してください")
+    if len(value) > max_entries:
+        raise ValueError(f"{field_name} は最大 {max_entries} 件までです")
+    normalized = {}
+    for raw_k, raw_v in value.items():
+        if not isinstance(raw_k, str):
+            raise ValueError(f"{field_name} のキーは文字列で指定してください")
+        if _has_control_chars(raw_k):
+            raise ValueError(f"{field_name} のキーに制御文字は使用できません")
+        key = raw_k.strip()
+        if not key:
+            raise ValueError(f"{field_name} に空のキーは指定できません")
+        if len(key) > max_key_len:
+            raise ValueError(f"{field_name} のキーは {max_key_len} 文字以内で指定してください")
+        if key in _DISALLOWED_MAP_KEYS:
+            raise ValueError(f"{field_name} に予約キーは指定できません: {key}")
+        if key in normalized:
+            raise ValueError(f"{field_name} のキーが重複しています: {key}")
+        if not isinstance(raw_v, str):
+            raise ValueError(f"{field_name}.{key} の値は文字列で指定してください")
+        if _has_control_chars(raw_v):
+            raise ValueError(f"{field_name}.{key} に制御文字は使用できません")
+        val = raw_v.strip()
+        if len(val) > max_value_len:
+            raise ValueError(f"{field_name}.{key} は {max_value_len} 文字以内で指定してください")
+        normalized[key] = val
+    return normalized
+
+
+def validate_streamer_name(value, *, max_len=MAX_STREAMER_NAME_LEN):
+    """配信者表示名 (streamer_name) を検証する。"""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("streamer_name は文字列で指定してください")
+    if _has_control_chars(value):
+        raise ValueError("streamer_name に制御文字は使用できません")
+    cleaned = value.strip()
+    if len(cleaned) > max_len:
+        raise ValueError(f"streamer_name は {max_len} 文字以内で指定してください")
+    return cleaned
+
+
+def validate_obs_password(value, *, max_len=MAX_OBS_PASSWORD_LEN):
+    """OBS WebSocket パスワードを型・長さ・制御文字について検証する。"""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("obs_password は文字列で指定してください")
+    if _has_control_chars(value):
+        raise ValueError("obs_password に制御文字は使用できません")
+    if len(value) > max_len:
+        raise ValueError(f"obs_password は {max_len} 文字以内で指定してください")
+    return value
+
+
+def validate_client_obs_config_updates(data):
+    """クライアントからの OBS 共通設定更新を検証・正規化した新しい辞書を返す。"""
+    if not isinstance(data, dict):
+        return data
+    validated = dict(data)
+    if "obs_ws_port" in validated:
+        validated["obs_ws_port"] = validate_obs_ws_port(validated["obs_ws_port"])
+    for field in _OBS_NAME_CONFIG_FIELDS:
+        if field in validated:
+            validated[field] = validate_obs_name_map(validated[field], field)
+    if "streamer_name" in validated:
+        validated["streamer_name"] = validate_streamer_name(validated["streamer_name"])
+    if "obs_password" in validated:
+        validated["obs_password"] = validate_obs_password(validated["obs_password"])
+    return validated
+
+
+def _normalize_loaded_obs_fields(cfg):
+    """読み込んだ twitch_config.json の OBS 共通設定を安全に正規化する。"""
+    port = cfg.get("obs_ws_port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        cfg["obs_ws_port"] = OBS_WS_UPSTREAM_PORT
+    for field in _OBS_NAME_CONFIG_FIELDS:
+        raw_map = cfg.get(field)
+        if not isinstance(raw_map, dict):
+            cfg[field] = {}
+            continue
+        cleaned = {}
+        for k, v in raw_map.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            if _has_control_chars(k) or _has_control_chars(v):
+                continue
+            nk = k.strip()
+            if not nk or nk in _DISALLOWED_MAP_KEYS or len(nk) > MAX_OBS_NAME_KEY_LEN:
+                continue
+            nv = v.strip()
+            if len(nv) > MAX_OBS_NAME_VALUE_LEN:
+                continue
+            cleaned[nk] = nv
+            if len(cleaned) >= MAX_OBS_NAME_MAP_ENTRIES:
+                break
+        cfg[field] = cleaned
+    raw_streamer = cfg.get("streamer_name")
+    if isinstance(raw_streamer, str) and not _has_control_chars(raw_streamer):
+        cfg["streamer_name"] = raw_streamer.strip()[:MAX_STREAMER_NAME_LEN]
+    else:
+        cfg["streamer_name"] = ""
+
+
 def _load_twitch_config_uncached_with_status():
     with _CONFIG_LOCK:
         base = {
@@ -375,6 +792,12 @@ def _load_twitch_config_uncached_with_status():
             "client_secret": "",
             "access_token": "",
             "obs_password": "",
+            "obs_ws_port": OBS_WS_UPSTREAM_PORT,
+            "obs_scene_names": {},
+            "obs_media_sources": {},
+            "obs_filter_names": {},
+            "obs_audio_sources": {},
+            "streamer_name": "",
             "api_token": "",
             "current_ticker": "",
             "ticker_speed": 80,
@@ -403,6 +826,7 @@ def _load_twitch_config_uncached_with_status():
                     merged_vs.update(loaded["viewer_settings"])
                     base["viewer_settings"] = merged_vs
                 _scrub_template_placeholders(base)
+                _normalize_loaded_obs_fields(base)
                 return base, _make_config_status(CONFIG_STATUS_OK)
             print("Error loading twitch_config.json: root_not_object (root must be a JSON object)")
             _backup_corrupt_config_file()
@@ -437,8 +861,8 @@ def _load_twitch_config_uncached():
     return cfg
 
 
-# HTTP API (/api/twitch/save-config) からクライアントが保存できる設定キーのホワイトリスト (Issue #49)。
-# obs_ws_host / obs_ws_port / api_token 等は HTTP API 経由で変更させない。
+# HTTP API (/api/twitch/save-config) からクライアントが保存できる設定キーのホワイトリスト (Issue #49 / #153)。
+# obs_ws_host / api_token 等は HTTP API 経由で変更させない。
 CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "client_id",
     "client_secret",
@@ -447,6 +871,12 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "broadcaster_id",
     "channel_name",
     "obs_password",
+    "obs_ws_port",
+    "obs_scene_names",
+    "obs_media_sources",
+    "obs_filter_names",
+    "obs_audio_sources",
+    "streamer_name",
     "current_ticker",
     "ticker_speed",
     "ticker_presets",
@@ -494,8 +924,10 @@ def save_twitch_config(data, allow_empty_keys=(), allow_api_token=False, allowed
 
         current.update(sanitized)
 
+        parent_dir = os.path.dirname(os.path.abspath(CONFIG_FILE))
         tmp_file = f"{CONFIG_FILE}.tmp.{threading.get_ident()}"
         try:
+            os.makedirs(parent_dir, exist_ok=True)
             with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(current, f, indent=2, ensure_ascii=False)
                 f.flush()
@@ -662,6 +1094,13 @@ def _tokenize_js_object_literals(text):
             tokens.append(("IDENT", text[i:j]))
             i = j
             continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and text[j].isdigit():
+                j += 1
+            tokens.append(("NUM", text[i:j]))
+            i = j
+            continue
         tokens.append(("OTHER", ch))
         i += 1
     return tokens
@@ -814,6 +1253,149 @@ def read_env_local_obs_names(env_file=None, cache=None):
         cache_dict["key"] = key
         cache_dict["value"] = parsed
         return copy.deepcopy(parsed)
+
+
+def _parse_env_local_settings_from_js(text):
+    """shared/env-config.local.js から移行対象の OBS 共通設定一式を抽出する (Issue #153)。"""
+    out = _parse_obs_names_from_js(text)
+    out["obs_password"] = ""
+    out["obs_ws_port"] = None
+    out["streamer_name"] = ""
+
+    tokens = _tokenize_js_object_literals(text)
+    i = 0
+    n = len(tokens)
+    brace_depth = 0
+    while i < n:
+        tok = tokens[i]
+        if tok == ("PUNCT", "{"):
+            brace_depth += 1
+            i += 1
+            continue
+        if tok == ("PUNCT", "}"):
+            if brace_depth > 0:
+                brace_depth -= 1
+            i += 1
+            continue
+        if brace_depth == 1 and tok[0] in ("IDENT", "STR") and i + 2 < n and tokens[i + 1] == ("PUNCT", ":"):
+            val_tok = tokens[i + 2]
+            if tok[1] == "OBS_DEFAULT_PASSWORD" and val_tok[0] == "STR":
+                pw = val_tok[1]
+                if pw and pw != "YOUR_OBS_PASSWORD" and not _has_control_chars(pw):
+                    out["obs_password"] = pw[:MAX_OBS_PASSWORD_LEN]
+                i += 3
+                continue
+            if tok[1] == "STREAMER_NAME" and val_tok[0] == "STR":
+                sname = val_tok[1].strip()
+                if sname and sname != "STREAMER_NAME" and not _has_control_chars(sname):
+                    out["streamer_name"] = sname[:MAX_STREAMER_NAME_LEN]
+                i += 3
+                continue
+            if tok[1] == "OBS_DEFAULT_PORT" and val_tok[0] in ("NUM", "STR"):
+                raw_port = val_tok[1].strip()
+                if raw_port.isascii() and raw_port.isdigit():
+                    port_val = int(raw_port)
+                    if 1 <= port_val <= 65535:
+                        out["obs_ws_port"] = port_val
+                i += 3
+                continue
+        i += 1
+    return out
+
+
+def migrate_env_local_to_config(env_file=None):
+    """shared/env-config.local.js の OBS 共通設定を data/twitch_config.json へ初回移行する (Issue #153)。
+
+    - twitch_config.json 側の既存設定は上書きせず、未設定項目のみ取り込む。
+    - twitch_config.json が破損している場合 (corrupt) は保存・リネームを行わず元の内容を保護する。
+    - 移行（または取り込み不要の確認）完了後、env-config.local.js を `.migrated` へリネームして併存を解消する。
+
+    戻り値: "migrated" | "deduplicated" | "noop" | "skipped_corrupt" | "error"
+    """
+    path = ENV_LOCAL_JS_FILE if env_file is None else env_file
+    if not path or not os.path.isfile(path):
+        return "noop"
+    with _MIGRATION_LOCK:
+        if not os.path.isfile(path):
+            return "noop"
+        with _CONFIG_LOCK:
+            _ensure_config_loaded_locked()
+            status = _CONFIG_CACHE["status"].get("status")
+            if status == CONFIG_STATUS_CORRUPT:
+                print(
+                    "[data-migration] twitch_config.json が破損しているため env-config.local.js の移行を保留します",
+                    file=sys.stderr,
+                )
+                return "skipped_corrupt"
+            current = copy.deepcopy(_CONFIG_CACHE["value"])
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    text = f.read()
+                parsed = _parse_env_local_settings_from_js(text)
+            except Exception as exc:
+                print(
+                    f"[data-migration] env-config.local.js の読み込みに失敗したため保持します ({type(exc).__name__})",
+                    file=sys.stderr,
+                )
+                return "error"
+
+            updates = {}
+            if not current.get("obs_password") and parsed.get("obs_password"):
+                updates["obs_password"] = parsed["obs_password"]
+            if (
+                current.get("obs_ws_port", OBS_WS_UPSTREAM_PORT) == OBS_WS_UPSTREAM_PORT
+                and parsed.get("obs_ws_port") is not None
+                and parsed["obs_ws_port"] != OBS_WS_UPSTREAM_PORT
+            ):
+                updates["obs_ws_port"] = parsed["obs_ws_port"]
+            if not current.get("streamer_name") and parsed.get("streamer_name"):
+                updates["streamer_name"] = parsed["streamer_name"]
+            if not current.get("pngtuber_source_name") and parsed.get("pngtuber_source_name"):
+                updates["pngtuber_source_name"] = parsed["pngtuber_source_name"]
+            for field in _OBS_NAME_CONFIG_FIELDS:
+                parsed_map = parsed.get(field) or {}
+                if parsed_map:
+                    existing_map = current.get(field) if isinstance(current.get(field), dict) else {}
+                    merged_map = dict(parsed_map)
+                    merged_map.update(existing_map)
+                    try:
+                        validated_map = validate_obs_name_map(merged_map, field)
+                    except ValueError:
+                        continue
+                    if validated_map != existing_map:
+                        updates[field] = validated_map
+
+            if updates:
+                try:
+                    save_twitch_config(updates, allowed_keys=CLIENT_WRITABLE_CONFIG_KEYS)
+                except Exception as exc:
+                    print(
+                        f"[data-migration] env-config.local.js からの設定保存に失敗したため元ファイルを保持します"
+                        f" ({type(exc).__name__})",
+                        file=sys.stderr,
+                    )
+                    return "error"
+
+            backup_path = _make_migrated_backup_path(path)
+            try:
+                os.replace(path, backup_path)
+                if updates:
+                    print(
+                        f"[data-migration] env-config.local.js を twitch_config.json へ移行しました: "
+                        f"{os.path.basename(path)} -> {os.path.basename(backup_path)}"
+                    )
+                    return "migrated"
+                print(
+                    f"[data-migration] env-config.local.js を退避しました (twitch_config.json を正本として維持): "
+                    f"{os.path.basename(path)} -> {os.path.basename(backup_path)}"
+                )
+                return "deduplicated"
+            except OSError as exc:
+                print(
+                    f"[data-migration] env-config.local.js の退避に失敗しました ({type(exc).__name__})",
+                    file=sys.stderr,
+                )
+                return "error"
 
 
 # カテゴリプリセットの上書き適用（load_twitch_config 一式の定義後に実行）

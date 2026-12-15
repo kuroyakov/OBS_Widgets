@@ -24,11 +24,29 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .config import BASE_DIR, SSL_CONTEXT, load_twitch_config
+from .config import BASE_DIR, DATA_DIR, SSL_CONTEXT, load_twitch_config, migrate_legacy_file
 from .event_log import log_event
 
-YOUTUBE_CLIENT_SECRET_FILE = os.path.join(BASE_DIR, "youtube_api_client_secret.json")
-YOUTUBE_API_STATE_FILE = os.path.join(BASE_DIR, "youtube_api_state.json")
+YOUTUBE_CLIENT_SECRET_FILE = os.path.join(DATA_DIR, "youtube_api_client_secret.json")
+YOUTUBE_API_STATE_FILE = os.path.join(DATA_DIR, "youtube_api_state.json")
+_DEFAULT_YOUTUBE_CLIENT_SECRET_FILE = YOUTUBE_CLIENT_SECRET_FILE
+_DEFAULT_YOUTUBE_API_STATE_FILE = YOUTUBE_API_STATE_FILE
+_LEGACY_YOUTUBE_CLIENT_SECRET_FILE = os.path.join(BASE_DIR, "youtube_api_client_secret.json")
+_LEGACY_YOUTUBE_API_STATE_FILE = os.path.join(BASE_DIR, "youtube_api_state.json")
+
+
+def _resolve_client_secret_path(client_secret_file=None):
+    path = client_secret_file or YOUTUBE_CLIENT_SECRET_FILE
+    if path == _DEFAULT_YOUTUBE_CLIENT_SECRET_FILE:
+        migrate_legacy_file(_LEGACY_YOUTUBE_CLIENT_SECRET_FILE, path)
+    return path
+
+
+def _resolve_state_file_path(state_file=None):
+    target = state_file or YOUTUBE_API_STATE_FILE
+    if target == _DEFAULT_YOUTUBE_API_STATE_FILE:
+        migrate_legacy_file(_LEGACY_YOUTUBE_API_STATE_FILE, target)
+    return target
 
 # Google OAuth 2.0 はリダイレクト URI の事前登録一致が厳密なため固定値を使う
 YOUTUBE_REDIRECT_URI = "http://localhost:8080/api/youtube/callback"
@@ -184,7 +202,7 @@ def _is_placeholder_value(val):
 
 def inspect_client_secret(client_secret_file=None):
     """youtube_api_client_secret.json を検査し、設定メタ情報とエラーを返す（秘密値は返さない）。"""
-    path = client_secret_file or YOUTUBE_CLIENT_SECRET_FILE
+    path = _resolve_client_secret_path(client_secret_file)
     if not os.path.isfile(path):
         return {
             "configured": False,
@@ -418,7 +436,7 @@ def _sanitize_loaded_state(loaded):
 
 def load_youtube_api_state(state_file=None):
     """youtube_api_state.json をロック下で安全に読み込む。破損時は退避して既定状態を返す。"""
-    target = state_file or YOUTUBE_API_STATE_FILE
+    target = _resolve_state_file_path(state_file)
     with _STATE_LOCK:
         if not os.path.exists(target):
             return _default_state()
@@ -437,7 +455,7 @@ def load_youtube_api_state(state_file=None):
 
 def _write_state_atomic(state, state_file=None):
     """状態 dict を作成瞬間から POSIX 0o600 で一時ファイルに fsync 書き込みし os.replace で置換する。"""
-    target = state_file or YOUTUBE_API_STATE_FILE
+    target = _resolve_state_file_path(state_file)
     parent_dir = os.path.dirname(os.path.abspath(target))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
@@ -462,7 +480,7 @@ def _write_state_atomic(state, state_file=None):
 
 def _update_state(mutator, state_file=None):
     """単一ロック範囲内で read-modify-write を実行する (T2)。"""
-    target = state_file or YOUTUBE_API_STATE_FILE
+    target = _resolve_state_file_path(state_file)
     with _STATE_LOCK:
         current = load_youtube_api_state(target)
         updated = mutator(current)

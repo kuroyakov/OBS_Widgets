@@ -22,15 +22,26 @@ import time
 from server.away_state import set_away_state
 from server.config import (
     BASE_DIR,
+    DATA_DIR,
     ENV_LOCAL_JS_FILE,
     OBS_WS_UPSTREAM_HOST,
     OBS_WS_UPSTREAM_PORT,
     load_twitch_config,
+    migrate_legacy_file,
     read_env_local_obs_password,
 )
 from server.obs_ws import ObsWebSocketClient, ObsWsError
 
-VOICE_COMMAND_CONFIG_FILE = os.path.join(BASE_DIR, "voice_command_config.json")
+VOICE_COMMAND_CONFIG_FILE = os.path.join(DATA_DIR, "voice_command_config.json")
+_DEFAULT_VOICE_COMMAND_CONFIG_FILE = VOICE_COMMAND_CONFIG_FILE
+_LEGACY_VOICE_COMMAND_CONFIG_FILE = os.path.join(BASE_DIR, "voice_command_config.json")
+
+
+def _resolve_config_path(config_path=None):
+    target = config_path or VOICE_COMMAND_CONFIG_FILE
+    if target == _DEFAULT_VOICE_COMMAND_CONFIG_FILE:
+        migrate_legacy_file(_LEGACY_VOICE_COMMAND_CONFIG_FILE, target)
+    return target
 _ENV_LOCAL_JS_FILE = ENV_LOCAL_JS_FILE
 _ENV_LOCAL_CACHE = {"key": None, "password": ""}
 
@@ -280,7 +291,7 @@ def _load_uncached(path):
 
 
 def load_voice_command_config(config_path=None):
-    target = config_path or VOICE_COMMAND_CONFIG_FILE
+    target = _resolve_config_path(config_path)
     with _CONFIG_LOCK:
         if target == VOICE_COMMAND_CONFIG_FILE:
             key = _config_file_key(target)
@@ -297,7 +308,7 @@ def load_voice_command_config(config_path=None):
 def save_voice_command_config(updates, config_path=None):
     if not isinstance(updates, dict):
         raise ValueError("updates must be a JSON object")
-    target = config_path or VOICE_COMMAND_CONFIG_FILE
+    target = _resolve_config_path(config_path)
     with _CONFIG_LOCK:
         current = load_voice_command_config(config_path=target)
         merged = copy.deepcopy(current)

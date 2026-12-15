@@ -32,9 +32,12 @@ import urllib.parse
 
 from .config import (
     BASE_DIR,
+    DATA_DIR,
     OBS_WS_UPSTREAM_HOST,
     OBS_WS_UPSTREAM_PORT,
     load_twitch_config,
+    migrate_legacy_dir,
+    migrate_legacy_file,
     read_env_local_obs_password,
 )
 from .obs_ws import (
@@ -45,8 +48,37 @@ from .obs_ws import (
 )
 
 PNGTUBER_DIR = os.path.join(BASE_DIR, "PngTuber")
-PNGTUBER_CONFIG_FILE = os.path.join(BASE_DIR, "pngtuber_config.json")
+_DEFAULT_PNGTUBER_DIR = PNGTUBER_DIR
+PNGTUBER_IMAGES_DIR = os.path.join(DATA_DIR, "pngtuber_images")
+_DEFAULT_PNGTUBER_IMAGES_DIR = PNGTUBER_IMAGES_DIR
+LEGACY_PNGTUBER_IMAGES_DIR = os.path.join(PNGTUBER_DIR, "images")
+
+PNGTUBER_CONFIG_FILE = os.path.join(DATA_DIR, "pngtuber_config.json")
+_DEFAULT_PNGTUBER_CONFIG_FILE = PNGTUBER_CONFIG_FILE
+LEGACY_PNGTUBER_CONFIG_FILE = os.path.join(BASE_DIR, "pngtuber_config.json")
 PNGTUBER_CONFIG_EXAMPLE_FILE = os.path.join(BASE_DIR, "pngtuber_config.example.json")
+
+
+def _ensure_pngtuber_config_migrated(path=None):
+    target = path or PNGTUBER_CONFIG_FILE
+    if target == _DEFAULT_PNGTUBER_CONFIG_FILE:
+        migrate_legacy_file(LEGACY_PNGTUBER_CONFIG_FILE, target)
+    return target
+
+
+def _resolve_images_dir(pngtuber_dir=None):
+    """PNGTuber 画像保存先ディレクトリを返す。
+
+    明示引数またはテストによる PNGTUBER_DIR 差し替え時は `<pngtuber_dir>/images` の
+    従来互換パスを使い、通常時は `data/pngtuber_images` を正本として旧 `PngTuber/images/` から初回移行する。
+    """
+    if pngtuber_dir is not None:
+        return os.path.join(pngtuber_dir, "images")
+    if PNGTUBER_DIR != _DEFAULT_PNGTUBER_DIR:
+        return os.path.join(PNGTUBER_DIR, "images")
+    if PNGTUBER_IMAGES_DIR == _DEFAULT_PNGTUBER_IMAGES_DIR:
+        migrate_legacy_dir(LEGACY_PNGTUBER_IMAGES_DIR, PNGTUBER_IMAGES_DIR)
+    return PNGTUBER_IMAGES_DIR
 
 IMAGE_SLOTS = (
     "mouth_open_eye_open",
@@ -302,8 +334,9 @@ def _normalize_pngtuber_config(raw):
 
 
 def _resolve_config_path():
-    if os.path.exists(PNGTUBER_CONFIG_FILE):
-        return PNGTUBER_CONFIG_FILE
+    cfg_file = _ensure_pngtuber_config_migrated(PNGTUBER_CONFIG_FILE)
+    if os.path.exists(cfg_file):
+        return cfg_file
     if os.path.exists(PNGTUBER_CONFIG_EXAMPLE_FILE):
         return PNGTUBER_CONFIG_EXAMPLE_FILE
     return None
@@ -406,12 +439,18 @@ def resolve_pngtuber_image_file(slot, avatar=None):
         return None, None
 
     cleaned = os.path.expanduser(_strip_file_scheme(raw_path))
+    images_dir = _resolve_images_dir()
     candidates = []
     if os.path.isabs(cleaned):
         candidates.append(cleaned)
         if cleaned.startswith("/PngTuber/"):
             candidates.append(os.path.join(BASE_DIR, cleaned.lstrip("/")))
     else:
+        norm_cleaned = cleaned.replace("\\", "/")
+        if norm_cleaned.startswith("images/"):
+            rel_under_images = norm_cleaned[len("images/"):]
+            if rel_under_images:
+                candidates.append(os.path.join(images_dir, *rel_under_images.split("/")))
         candidates.append(os.path.join(PNGTUBER_DIR, cleaned))
         candidates.append(os.path.join(BASE_DIR, cleaned))
 
@@ -436,6 +475,11 @@ def _is_direct_pngtuber_relative(raw_path):
     parts = [p for p in norm.split("/") if p]
     if not parts or ".." in parts:
         return False
+    # images/ 配下は data/pngtuber_images/ が正本 (静的配信 403) のため API 経由で配信する
+    if parts[0] == "images" and PNGTUBER_DIR == _DEFAULT_PNGTUBER_DIR:
+        images_dir = _resolve_images_dir()
+        if len(parts) >= 2 and os.path.isfile(os.path.join(images_dir, *parts[1:])):
+            return False
     # PngTuber/ 配下に存在するか、あるいはまだ未配置の相対パスの場合はそのまま相対URLとして扱う
     in_widget = os.path.isfile(os.path.join(PNGTUBER_DIR, *parts))
     in_repo = os.path.isfile(os.path.join(BASE_DIR, *parts))
@@ -1482,7 +1526,7 @@ def save_pngtuber_config(updates, config_path=None, avatar=None):
     if not isinstance(updates, dict):
         raise ValueError("config payload must be a JSON object")
 
-    path = config_path or PNGTUBER_CONFIG_FILE
+    path = _ensure_pngtuber_config_migrated(config_path)
     with _CONFIG_LOCK:
         if os.path.exists(path):
             try:
@@ -1630,11 +1674,10 @@ def save_pngtuber_image_upload(slot, filename, payload, pngtuber_dir=None, confi
     if bytes(payload[:len(_PNG_SIGNATURE)]) != _PNG_SIGNATURE:
         raise ValueError("Only valid PNG files (.png) are allowed")
     if avatar is not None:
-        _validate_avatar_key(avatar, _existing_avatar_keys(config_path or PNGTUBER_CONFIG_FILE))
+        _validate_avatar_key(avatar, _existing_avatar_keys(_ensure_pngtuber_config_migrated(config_path)))
 
     safe_name = sanitize_png_filename(filename, fallback_stem=slot)
-    base_dir = pngtuber_dir or PNGTUBER_DIR
-    images_dir = os.path.join(base_dir, "images")
+    images_dir = _resolve_images_dir(pngtuber_dir=pngtuber_dir)
     os.makedirs(images_dir, exist_ok=True)
 
     real_images_dir = os.path.realpath(images_dir)
@@ -1653,9 +1696,8 @@ def save_pngtuber_image_upload(slot, filename, payload, pngtuber_dir=None, confi
 
 
 def list_pngtuber_images(pngtuber_dir=None):
-    """PngTuber/images/ 配下に存在する画像ファイルの相対パス一覧を返す。"""
-    base_dir = pngtuber_dir or PNGTUBER_DIR
-    images_dir = os.path.join(base_dir, "images")
+    """data/pngtuber_images/ 配下に存在する画像ファイルの相対パス一覧を返す。"""
+    images_dir = _resolve_images_dir(pngtuber_dir=pngtuber_dir)
     if not os.path.isdir(images_dir):
         return []
     real_root = os.path.realpath(images_dir)

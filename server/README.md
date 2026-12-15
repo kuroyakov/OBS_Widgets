@@ -8,12 +8,12 @@
 ```text
 server/
 ├── __init__.py             # パッケージ初期化・構成概要
-├── config.py               # 定数 (PORT, TLS_PORT, BASE_DIR, SSL_CONTEXT, SSL_CONTEXT_INFO)・カテゴリ定義・twitch_config.json 読み書き
+├── config.py               # 定数 (PORT, TLS_PORT, BASE_DIR, DATA_DIR, SSL_CONTEXT)・パス解決/初回移行・data/twitch_config.json 読み書き
 ├── obs_ws.py               # 最小 OBS WebSocket (v5) クライアント
 ├── twitch_api.py           # Twitch OAuth トークン検証・自動リフレッシュ・Helix API 呼び出し・カテゴリ検索・EventSub 登録
 ├── translator.py           # 日本語判定・Google翻訳/MyMemory翻訳
 ├── subtitle_lang.py        # 音声認識字幕ちゃん (jimakuChan) 連動用タイマーステート
-├── subtitle_mute_link.py   # マイクミュートと字幕ソース非表示の連動 (voice_command_config.json 駆動)
+├── subtitle_mute_link.py   # マイクミュートと字幕ソース非表示の連動 (data/voice_command_config.json 駆動)
 ├── tts_state.py            # TTS 読み上げ状態（speaking / idle）のクライアント別管理・集約（TTL 自動失効付き）
 ├── voicevox.py             # ローカル VOICEVOX Engine (127.0.0.1:50021) 話者一覧取得・WAV音声合成
 ├── youtube_chat.py         # YouTube Live チャット・スパチャ取得 (InnerTube方式・重複排除・テスト注入)
@@ -24,9 +24,9 @@ server/
 ├── away_state.py           # 離席状態の単一管理ストアとリアクタ通知基盤
 ├── away_reactors.py        # 離席状態連動リアクタ群 (Ticker 切替・マイクミュート自動復帰)
 ├── chatcanvas.py           # ChatCanvas 共有画像インメモリストア・SSE 配信
-├── event_log.py            # サーバー常設イベントログ (logs/event-YYYYMMDD.jsonl、14日保持)
-├── feed_log.py             # コメント・アラート履歴ログ (logs/feed-YYYYMMDD.jsonl)
-├── pngtuber_audio.py       # PNGTuber 用 OBS 音声レベル計測・設定/画像パス解決 (pngtuber_config.json 駆動)
+├── event_log.py            # サーバー常設イベントログ (data/logs/event-YYYYMMDD.jsonl、14日保持)
+├── feed_log.py             # コメント・アラート履歴ログ (data/logs/feed-YYYYMMDD.jsonl)
+├── pngtuber_audio.py       # PNGTuber 用 OBS 音声レベル計測・設定/画像パス解決 (data/pngtuber_config.json, data/pngtuber_images/)
 ├── extensions.py           # 拡張ディレクトリ機構 (静的マウント・任意モジュールの読み込み)
 ├── handler.py              # UnifiedWidgetHandler (静的ファイル配信・403保護・GET/POST API ルーティング)
 └── test_*.py               # 各モジュール・セキュリティ・API の単体・統合テスト群
@@ -42,21 +42,21 @@ server/
 
 ## モジュール別詳細
 
-* **[config.py](config.py)**: `PORT`（既定 `8080`、環境変数 `OBS_WIDGETS_PORT` で変更可）、`TLS_PORT`（既定 `8443`、環境変数 `OBS_WIDGETS_TLS_PORT` で変更可。`1〜65535` 範囲外・非数値・TLS 有効時の HTTP との重複時は起動失敗）、`CONFIG_FILE` (`twitch_config.json`)、`REQUIRED_SCOPES`、`CATEGORY_PRESETS`、設定の読み書きを管理。また `build_outbound_ssl_context()` でサーバー発 HTTPS 用 `SSL_CONTEXT` を構築します（既定ストア → `certifi` → OS 候補パスの順でフォールバックし、証明書検証は常時有効）。カテゴリプリセットはコードに組み込まず、`twitch_config.json` の `category_presets` キーで定義します（サーバー起動時に読み込み）。
+* **[config.py](config.py)**: `PORT`（既定 `8080`、環境変数 `OBS_WIDGETS_PORT` で変更可）、`TLS_PORT`（既定 `8443`、環境変数 `OBS_WIDGETS_TLS_PORT` で変更可。`1〜65535` 範囲外・非数値・TLS 有効時の HTTP との重複時は起動失敗）、`DATA_DIR`（既定 `BASE_DIR/data`、環境変数 `OBS_WIDGETS_DATA_DIR` で上書き可）、`resolve_data_file()` / `resolve_log_dir()` / 旧パスからの初回一本化移行、`CONFIG_FILE` (`data/twitch_config.json`)、`TLS_CERT_FILE` / `TLS_KEY_FILE` (`data/certs/`)、OBS 共通設定（`obs_ws_port`・`obs_scene_names`・`obs_media_sources`・`obs_filter_names`・`obs_audio_sources`・`streamer_name`・`obs_password`）の検証・読み書きを管理。また `build_outbound_ssl_context()` でサーバー発 HTTPS 用 `SSL_CONTEXT` を構築します（既定ストア → `certifi` → OS 候補パスの順でフォールバックし、証明書検証は常時有効）。カテゴリプリセットはコードに組み込まず、`data/twitch_config.json` の `category_presets` キーで定義します（サーバー起動時に読み込み）。
 * **[twitch_api.py](twitch_api.py)**: OAuth トークン検証・自動リフレッシュ、Helix API 呼び出し、カテゴリ検索（`search_twitch_categories`）、EventSub イベント購読登録。
 * **[translator.py](translator.py)**: 外国語コメントの日本語翻訳（LRUキャッシュ・429クールダウン制御付き）。
 * **[subtitle_lang.py](subtitle_lang.py)**: 音声認識字幕ちゃん (jimakuChan) 連動用の翻訳言語ステート管理（5分無発言で英語へ自動復帰）。
-* **[subtitle_mute_link.py](subtitle_mute_link.py)**: 対象マイクの OBS ミュート状態と字幕ソース表示/非表示の連動モジュール（`voice_command_config.json` の `subtitle_mute_link` セクション駆動、復帰用状態は `subtitle_mute_link_state.json` へ原子的保存）。
+* **[subtitle_mute_link.py](subtitle_mute_link.py)**: 対象マイクの OBS ミュート状態と字幕ソース表示/非表示の連動モジュール（`data/voice_command_config.json` の `subtitle_mute_link` セクション駆動、復帰用状態は `data/subtitle_mute_link_state.json` へ原子的保存）。
 * **[tts_state.py](tts_state.py)**: クライアント ID 単位で TTS 読み上げ状態（`speaking` / `queue_len` / `seq` / `updated_at`）をインメモリ管理し、TTL（既定 25 秒）自動失効と複数クライアント集約結果を返すモジュール（`GET /api/tts/status`・`POST /api/tts/state`）。
 * **[voicevox.py](voicevox.py)**: VOICEVOX Engine (`127.0.0.1:50021`) の話者一覧取得・WAV 音声合成。
 * **[youtube_chat.py](youtube_chat.py)**: InnerTube 方式による YouTube Live チャット・スパチャ・メンバーシップ監視およびテスト注入 (`inject_test_innertube_event`)。非公式 API のため仕様変更で動作しなくなる場合があります。
-* **[youtube_live_api.py](youtube_live_api.py)**: Google OAuth 2.0 認可・YouTube Data API v3 による既存ストリーム一覧取得 (`liveStreams.list`)、自動開始/停止付き枠作成・紐づけ (`liveBroadcasts.insert` → `liveBroadcasts.bind`)、および任意カテゴリ指定時の動画カテゴリ設定 (`videos.list` → `videos.update`、失敗時は枠作成成功＋警告返却)。Python 標準ライブラリ (`urllib`) のみで動作し、`youtube_api_client_secret.json` / `youtube_api_state.json` が揃うまでは不活性（外部 API 未呼出）です。不在時・import 失敗時は関連エンドポイントのみ 404 化します。なお Google OAuth 2.0 認可のリダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定のため、`OBS_WIDGETS_PORT` 変更時は認可フロー非対応です。
+* **[youtube_live_api.py](youtube_live_api.py)**: Google OAuth 2.0 認可・YouTube Data API v3 による既存ストリーム一覧取得 (`liveStreams.list`)、自動開始/停止付き枠作成・紐づけ (`liveBroadcasts.insert` → `liveBroadcasts.bind`)、および任意カテゴリ指定時の動画カテゴリ設定 (`videos.list` → `videos.update`、失敗時は枠作成成功＋警告返却)。Python 標準ライブラリ (`urllib`) のみで動作し、`data/youtube_api_client_secret.json` / `data/youtube_api_state.json` が揃うまでは不活性（外部 API 未呼出）です。不在時・import 失敗時は関連エンドポイントのみ 404 化します。なお Google OAuth 2.0 認可のリダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定のため、`OBS_WIDGETS_PORT` 変更時は認可フロー非対応です。
 * **[twitcasting_chat.py](twitcasting_chat.py)**: ツイキャス（TwitCasting）公式 API v2 の OAuth 2.0 認可 URL 生成・トークン交換・配信検出（`current_live`）・コメントポーリング（`comments`）・`feed_log` への配信境界記録およびテスト注入を担当。
-* **[comment_viewer_users.py](comment_viewer_users.py)**: CommentViewer のユーザー台帳（プラットフォーム＋安定 ID ごとの呼び方・メモ・コメント回数等）を `comment_viewer_users.json` へ永続化。
-* **[voice_command.py](voice_command.py)**: 音声認識字幕ちゃん連動の OBS 音声コマンド判定・実行（`voice_command_config.json` ホットリロード、ウェイクワード＋最長一致マッチング、音量・ミュート・フィルタ・ホットキー・離席切替）。
-* **[away_state.py](away_state.py)** / **[away_reactors.py](away_reactors.py)**: 離席状態の単一管理ストアと、状態変化を例外隔離して購読する独立リアクタ群（Ticker 文言切替・マイクミュート自動復帰）。
+* **[comment_viewer_users.py](comment_viewer_users.py)**: CommentViewer のユーザー台帳（プラットフォーム＋安定 ID ごとの呼び方・メモ・コメント回数等）を `data/comment_viewer_users.json` へ永続化。
+* **[voice_command.py](voice_command.py)**: 音声認識字幕ちゃん連動の OBS 音声コマンド判定・実行（`data/voice_command_config.json` ホットリロード、ウェイクワード＋最長一致マッチング、音量・ミュート・フィルタ・ホットキー・離席切替）。
+* **[away_state.py](away_state.py)** / **[away_reactors.py](away_reactors.py)**: 離席状態の単一管理ストアと、状態変化を例外隔離して購読する独立リアクタ群（Ticker 文言切替・マイクミュート自動復帰、`data/away_mic_mute_state.json` へ保存）。
 * **[chatcanvas.py](chatcanvas.py)**: ChatCanvas 用のボカシ焼き込み済み静止画（PNG / JPEG、上限 10 MiB）のインメモリ共有ストアと SSE 配信（ディスク非保存、同時接続上限 8）。
-* **[feed_log.py](feed_log.py)**: コメント・アラート履歴ログ（`logs/feed-YYYYMMDD.jsonl`）。既定では配信中（`stream` の `start`〜`end` 間）のみ記録します。`twitch_config.json` に `"feed_log": {"record_off_stream_comments": true}` が設定されている場合のみ、配信外の `comment` を `"off_stream": true` 付きで重複排除しつつ記録します（`alert` / `deletion` は配信外では記録しません。`feed_log` キーは `POST /api/twitch/save-config` の書き込み対象外で、設定ファイル編集により即時反映されます）。
-* **[pngtuber_audio.py](pngtuber_audio.py)**: `PngTuber/` 向けの OBS 音声レベル計測・SSE ストリーム配信と設定管理（`pngtuber_config.json` → `pngtuber_config.example.json` → 既定値の順に読み込み）。外部 CLI/ライブラリを使わず、[obs_ws.py](obs_ws.py) 経由で obs-websocket (v5) の `InputVolumeMeters` を購読して対象ソース（`obs_input_name` 指定またはマイク入力自動選択）のレベル値を保持・通知します（録音・保存は行いません）。`GET /api/pngtuber/stream` (SSE) で即時プッシュし、`GET /api/pngtuber/level` の単発取得も維持します。ローカル画像パスはクライアントへ生パスを出さず `/api/pngtuber/image/<slot>` 経由で配信します。入力は設定ファイルのみで、ファイルの変更は自動検出して反映します（実行時の割当変更は外部ツールが設定を書き換える形で行います）。
+* **[feed_log.py](feed_log.py)**: コメント・アラート履歴ログ（`data/logs/feed-YYYYMMDD.jsonl`）。既定では配信中（`stream` の `start`〜`end` 間）のみ記録します。`data/twitch_config.json` に `"feed_log": {"record_off_stream_comments": true}` が設定されている場合のみ、配信外の `comment` を `"off_stream": true` 付きで重複排除しつつ記録します（`alert` / `deletion` は配信外では記録しません。`feed_log` キーは `POST /api/twitch/save-config` の書き込み対象外です）。
+* **[pngtuber_audio.py](pngtuber_audio.py)**: `PngTuber/` 向けの OBS 音声レベル計測・SSE ストリーム配信と設定管理（`data/pngtuber_config.json` → `pngtuber_config.example.json` → 既定値の順に読み込み、画像は `data/pngtuber_images/` を正本として管理）。外部 CLI/ライブラリを使わず、[obs_ws.py](obs_ws.py) 経由で obs-websocket (v5) の `InputVolumeMeters` を購読して対象ソース（`obs_input_name` 指定またはマイク入力自動選択）のレベル値を保持・通知します（録音・保存は行いません）。`GET /api/pngtuber/stream` (SSE) で即時プッシュし、`GET /api/pngtuber/level` の単発取得も維持します。ローカル画像パスはクライアントへ生パスを出さず `/api/pngtuber/image/<slot>` 経由で配信します。入力は設定ファイルのみで、ファイルの変更は自動検出して反映します（実行時の割当変更は外部ツールが設定を書き換える形で行います）。
 * **[extensions.py](extensions.py)**: 拡張ディレクトリの解決、静的マウントの発見、任意モジュールの読み込み、任意モジュール不在時の警告補助を提供します。
 * **[handler.py](handler.py)**: `/api/*` のルーティングと静的ファイル配信（機密ファイルへの直接 HTTP アクセスは `403 Forbidden` で保護）。`/api/status` では `tls_store_ok` をトップレベルに、詳細 `tls_store` を `can_write` 時のみ返します（`?refresh=1` は `can_write` 時のみ検証キャッシュをバイパス）。`GET /api/twitch/categories` および `POST /api/twitch/set-category` / `set-title` は公開側コア API として常時有効で、`Origin` + `_can_write` 保護を適用します。任意モジュールが不在の場合、関連 API は無効化されます（page_ready の合図だけは 200 で受け流します）。

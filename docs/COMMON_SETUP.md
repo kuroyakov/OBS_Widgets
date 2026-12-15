@@ -56,21 +56,18 @@ OBS と連携するウィジェット（シーン連動・BGM 自動ダッキン
 2. **「WebSocket サーバーを有効にする」** にチェックを入れます。
 3. **サーバーポート** は既定の `4455` のままにします。
 4. **「認証を有効にする」** にチェックを入れ、任意のパスワードを設定して「OK」を押します（LAN 経由利用時は必須、同一 PC 内のみでも設定を推奨します）。
-5. 設定したパスワードを、パッケージ内の設定ファイルへ記入します。
+5. 設定したパスワードや OBS 共通設定（ポート・シーン名・ソース名・フィルタ名等）はサーバー設定（正本: `data/twitch_config.json`）に一元保存され、各ウィジェットへ `/api/config` 経由で自動配信されます。
 
-### パスワードの記入先（2 通り）
+### 設定の保存先と移行
 
-| 記入先 | 対象パッケージ | 手順 |
-| --- | --- | --- |
-| `shared/env-config.local.js` | `CommentViewer` 以外のパッケージ全般（サーバー不要ウィジェット、`VoiceCommand` / `WebCanvas` / `PngTuber` / `ChatCanvas` 等） | `shared/env-config.example.local.js` を `shared/env-config.local.js` にコピーし、`OBS_DEFAULT_PASSWORD` に記入 |
-| `twitch_config.json` | `CommentViewer` のみ（`twitch_config.example.json` 同梱） | `twitch_config.example.json` を `twitch_config.json` にコピーし、`obs_password` に記入 |
-
-- 両方に設定がある場合、サーバー側の処理では `twitch_config.json` の `obs_password` が優先され、未設定時は `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` が自動的にフォールバック参照されます。
+- 設定・状態・ログ・証明書・PNGTuber 画像の正本は、展開フォルダ内の `data/` フォルダに集約されます（環境変数 `OBS_WIDGETS_DATA_DIR` で保存先を上書き可能）。
+- パッケージを更新する際は `data/` フォルダを新しい展開フォルダへ持ち運ぶことで設定を引き継げます。
+- 既存のルート直下の設定ファイルや旧 `shared/env-config.local.js` が存在する場合は、初回起動時に `data/twitch_config.json` へ自動移行され、旧ファイルは `.migrated` として退避されます（以後は `data/` のみを参照します）。
 - OBS 側でパスワード認証を無効にしている場合（同一 PC 限定）は、パスワード欄を空文字 `""` のままにできます。
 
 ### シーン名・ソース名・フィルタ名の上書き
 
-OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`、`BGM`、`Fade In` / `Fade Out`、`Desktop Audio` 等）と異なる場合は、`shared/env-config.local.js` 内のコメントアウト例に従って必要なキーだけ上書きできます。
+OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`、`BGM`、`Fade In` / `Fade Out`、`Desktop Audio` 等）と異なる場合は、サーバー設定 API（`POST /api/twitch/save-config`）または管理画面から `obs_scene_names` / `obs_media_sources` / `obs_filter_names` / `obs_audio_sources` を保存して上書きできます（`shared/env-config.local.js` の手動編集は不要です）。
 
 ---
 
@@ -95,16 +92,15 @@ OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `
 OBS_WIDGETS_PORT=18080 python3 server.py
 ```
 
-ポートを変更した場合、Chrome 拡張（`jimakuChan-auto-lang`）のオプション画面や `shared/env-config.local.js` の `SERVER_PORT` にも同じポート番号を設定してください。
+ポートを変更した場合、Chrome 拡張（`jimakuChan-auto-lang`）のオプション画面や OBS ブラウザソースの URL にも同じポート番号を設定してください。
 
 > **注意（ポート `8080` 固定の制約）**: YouTube Live 枠作成 API の Google OAuth 2.0 認可（`/api/youtube/auth` / `/api/youtube/callback`）は仕様上リダイレクト URI が `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定です。`OBS_WIDGETS_PORT` を `8080` 以外に変更した場合は YouTube OAuth 認可を利用できないため、同機能を使う場合は既定ポート `8080` で起動してください。
 
 ### API トークン（`X-Widget-Token`）の確認方法
 
-Chrome 拡張機能や iPad（LAN 経由）からサーバー API を呼び出す際に必要となる認証トークンです（初回に `/api/auth/token` へアクセスした際、または認証付き API 利用時に生成され、`twitch_config.json` の `api_token` に保存されます）。
+Chrome 拡張機能や iPad（LAN 経由）からサーバー API を呼び出す際に必要となる認証トークンです（初回に `/api/auth/token` へアクセスした際、または認証付き API 利用時に生成され、`data/twitch_config.json` に保存されます）。
 
-- **確認方法 1（推奨・簡単）**: `python3 server.py` を起動した状態で、配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開きます。表示された JSON の `api_token` の値をコピーしてください。
-- **確認方法 2（生成済みの場合）**: すでにトークンが生成されている場合は、パッケージ直下の `twitch_config.json` をテキストエディタで開き、`api_token` の値をコピーします。
+- **確認方法**: `python3 server.py` を起動した状態で、配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開きます。表示された JSON の `api_token` の値をコピーしてください。
 
 > 同一 PC のブラウザから `http://localhost:8080/...` のウィジェット画面を直接開く場合は、API トークンの手動入力は不要です。
 
@@ -128,17 +124,17 @@ iPad の Safari など同一 LAN 上の別端末からウィジェット（配�
 
 ### 手順
 
-1. 展開したパッケージのルート直下に `certs/` フォルダを作り、`certs/tls-cert.pem` と `certs/tls-key.pem` を配置します（両ファイルが存在する場合のみ、サーバーがポート `8443` の HTTPS リスナーを自動起動します）。
+1. 展開したパッケージ内の `data/certs/` フォルダに `data/certs/tls-cert.pem` と `data/certs/tls-key.pem` を配置します（両ファイルが存在する場合のみ、サーバーがポート `8443` の HTTPS リスナーを自動起動します。旧 `certs/` が存在する場合は初回起動時に `data/certs/` へ自動移行されます）。
    - **`mkcert` を使う場合（推奨）**:
      ```bash
-     mkdir -p certs
-     mkcert -cert-file certs/tls-cert.pem -key-file certs/tls-key.pem localhost 127.0.0.1 <ホスト名>.local <PCのLAN IP>
+     mkdir -p data/certs
+     mkcert -cert-file data/certs/tls-cert.pem -key-file data/certs/tls-key.pem localhost 127.0.0.1 <ホスト名>.local <PCのLAN IP>
      ```
    - **`openssl` で自己署名証明書を作る場合**:
      ```bash
-     mkdir -p certs
+     mkdir -p data/certs
      openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
-       -keyout certs/tls-key.pem -out certs/tls-cert.pem \
+       -keyout data/certs/tls-key.pem -out data/certs/tls-cert.pem \
        -subj "/CN=localhost"
      ```
 2. `python3 server.py` を起動（または再起動）し、起動ログにポート `8443` の待ち受けが表示されることを確認します。

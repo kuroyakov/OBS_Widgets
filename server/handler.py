@@ -58,7 +58,9 @@ from .config import (
     get_or_create_api_token,
     read_env_local_obs_password,
     read_env_local_obs_names,
+    validate_client_obs_config_updates,
 )
+_DEFAULT_OBS_WS_UPSTREAM_PORT = OBS_WS_UPSTREAM_PORT
 from .twitch_api import (
     validate_twitch_token,
     twitch_request,
@@ -993,6 +995,7 @@ _BLOCKED_STATIC_FILENAME_PREFIXES = (
     "comment_viewer_users.json.",
     "youtube_api_client_secret.json.",
     "youtube_api_state.json.",
+    "env-config.local.js.",
 )
 _BLOCKED_STATIC_EXTENSIONS = (
     ".py",
@@ -1006,6 +1009,7 @@ _BLOCKED_STATIC_EXTENSIONS = (
     ".corrupt",
     ".tmp",
     ".bak",
+    ".migrated",
 )
 
 # /obs-ws トンネル保護設定 (Issue #52)
@@ -1327,9 +1331,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
         upstream = None
         try:
+            upstream_port = OBS_WS_UPSTREAM_PORT
+            if upstream_port == _DEFAULT_OBS_WS_UPSTREAM_PORT:
+                cfg_port = load_twitch_config().get("obs_ws_port")
+                if isinstance(cfg_port, int) and not isinstance(cfg_port, bool) and 1 <= cfg_port <= 65535:
+                    upstream_port = cfg_port
             try:
                 upstream = socket.create_connection(
-                    (OBS_WS_UPSTREAM_HOST, OBS_WS_UPSTREAM_PORT), timeout=10
+                    (OBS_WS_UPSTREAM_HOST, upstream_port), timeout=10
                 )
             except OSError:
                 self.send_json({"error": "OBS WebSocket unreachable"}, 502)
@@ -1403,8 +1412,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         if (
             basename in _BLOCKED_STATIC_FILENAMES
             or basename.startswith(_BLOCKED_STATIC_FILENAME_PREFIXES)
-            or (path_segments and path_segments[0] in ("server", "server_modules", "certs", "logs", "tools"))
-            or lower_path.endswith((".py", ".pyc", ".command", ".sh", ".lua", ".pem", ".key", ".jsonl"))
+            or (path_segments and path_segments[0] in ("server", "server_modules", "certs", "logs", "tools", "data"))
+            or lower_path.endswith((".py", ".pyc", ".command", ".sh", ".lua", ".pem", ".key", ".jsonl", ".migrated"))
             or any(seg.startswith(".") and seg != ".well-known" for seg in path_segments)
         ):
             return True
@@ -1642,6 +1651,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "broadcaster_id": config.get("broadcaster_id", ""),
                 "client_id": config.get("client_id", ""),
                 "obs_password": self._visible_obs_password(config),
+                "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
+                "streamer_name": config.get("streamer_name", ""),
                 "pngtuber_source_name": config.get("pngtuber_source_name", ""),
                 "current_ticker": config.get("current_ticker", ""),
                 "ticker_speed": config.get("ticker_speed", 80),
@@ -1654,13 +1665,20 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "local_hostname": net_info["local_hostname"]
             }
             if self._can_write():
-                obs_names = read_env_local_obs_names()
-                payload["obs_scene_names"] = obs_names["obs_scene_names"]
-                payload["obs_media_sources"] = obs_names["obs_media_sources"]
-                payload["obs_filter_names"] = obs_names["obs_filter_names"]
-                payload["obs_audio_sources"] = obs_names["obs_audio_sources"]
-                if not str(payload["pngtuber_source_name"] or "").strip() and obs_names.get("pngtuber_source_name"):
-                    payload["pngtuber_source_name"] = obs_names["pngtuber_source_name"]
+                env_obs_names = read_env_local_obs_names()
+                for field in ("obs_scene_names", "obs_media_sources", "obs_filter_names", "obs_audio_sources"):
+                    raw_env = env_obs_names.get(field) if isinstance(env_obs_names, dict) else None
+                    srv_map = config.get(field)
+                    if isinstance(srv_map, dict) and srv_map:
+                        merged_names = dict(raw_env) if isinstance(raw_env, dict) else {}
+                        merged_names.update(srv_map)
+                        payload[field] = merged_names
+                    elif raw_env is not None:
+                        payload[field] = dict(raw_env) if isinstance(raw_env, dict) else raw_env
+                    else:
+                        payload[field] = {}
+                if not str(payload["pngtuber_source_name"] or "").strip() and isinstance(env_obs_names, dict) and env_obs_names.get("pngtuber_source_name"):
+                    payload["pngtuber_source_name"] = env_obs_names["pngtuber_source_name"]
             self.send_json(payload)
             return
 
@@ -3272,6 +3290,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     {"error": f"保存できない設定キーが含まれています: {', '.join(disallowed)}"},
                     400,
                 )
+                return
+            try:
+                req_data = validate_client_obs_config_updates(req_data)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
                 return
             if "youtube_handle" in req_data:
                 try:

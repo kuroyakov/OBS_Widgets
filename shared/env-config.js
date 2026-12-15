@@ -15,7 +15,7 @@
     ? location.hostname
     : 'localhost');
 
-  const OBS_DEFAULT_PORT = localEnv.OBS_DEFAULT_PORT || 4455;
+  let OBS_DEFAULT_PORT = localEnv.OBS_DEFAULT_PORT || 4455;
 
   // HTTPS ページからは平文 ws:// へ接続できない (混合コンテンツ) ため、
   // HTTPS で開かれたページは TLS リスナーの WebSocket トンネル (/obs-ws) を
@@ -196,15 +196,41 @@
           window.OBS_LOCAL_ENV.OBS_DEFAULT_PASSWORD = sData.obs_password;
           window.OBSWidgetsEnv.OBS_DEFAULT_PASSWORD = sData.obs_password;
         }
+        if (
+          !localEnv.OBS_DEFAULT_PORT &&
+          typeof sData.obs_ws_port === 'number' &&
+          Number.isInteger(sData.obs_ws_port) &&
+          sData.obs_ws_port >= 1 &&
+          sData.obs_ws_port <= 65535 &&
+          sData.obs_ws_port !== OBS_DEFAULT_PORT
+        ) {
+          OBS_DEFAULT_PORT = sData.obs_ws_port;
+          window.OBSWidgetsEnv.OBS_DEFAULT_PORT = OBS_DEFAULT_PORT;
+          if (!OBS_TUNNEL_ADDRESS) {
+            const nextDefaultAddr = `ws://${WS_HOST}:${OBS_DEFAULT_PORT}`;
+            window.OBSWidgetsEnv.OBS_DEFAULT_ADDRESS = nextDefaultAddr;
+            const nextFallbacks = isLocalHost
+              ? [`ws://127.0.0.1:${OBS_DEFAULT_PORT}`, `ws://localhost:${OBS_DEFAULT_PORT}`]
+              : [nextDefaultAddr];
+            OBS_FALLBACK_ADDRESSES.splice(0, OBS_FALLBACK_ADDRESSES.length, ...nextFallbacks);
+          }
+        }
         if (sData.channel_name && !window.OBS_LOCAL_ENV.TWITCH_CHANNEL) {
           window.OBS_LOCAL_ENV.TWITCH_CHANNEL = sData.channel_name;
         }
-        if (sData.channel_name && !window.OBS_LOCAL_ENV.STREAMER_NAME) {
-          window.OBS_LOCAL_ENV.STREAMER_NAME = sData.channel_name;
+        const resolvedStreamerName = sData.streamer_name || sData.channel_name;
+        if (resolvedStreamerName && !window.OBS_LOCAL_ENV.STREAMER_NAME) {
+          window.OBS_LOCAL_ENV.STREAMER_NAME = resolvedStreamerName;
         }
         if (sData.pngtuber_source_name && !window.OBS_LOCAL_ENV.PNGTUBER_SOURCE_NAME) {
           window.OBS_LOCAL_ENV.PNGTUBER_SOURCE_NAME = sData.pngtuber_source_name;
           window.OBSWidgetsEnv.PNGTUBER_SOURCE_NAME = sData.pngtuber_source_name;
+          const explicitLocalMedia = window.OBS_LOCAL_ENV.OBS_MEDIA_SOURCES || localEnv.OBS_MEDIA_SOURCES;
+          const hasLocalPng = isPlainObject(explicitLocalMedia) && Object.prototype.hasOwnProperty.call(explicitLocalMedia, 'pngtuber');
+          const hasServerPng = isPlainObject(sData.obs_media_sources) && Object.prototype.hasOwnProperty.call(sData.obs_media_sources, 'pngtuber');
+          if (!hasLocalPng && !hasServerPng) {
+            OBS_MEDIA_SOURCES.pngtuber = sData.pngtuber_source_name;
+          }
         }
         mergeObsNames(
           OBS_SCENE_NAMES,

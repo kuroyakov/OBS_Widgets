@@ -25,6 +25,7 @@ _RESERVED_STATIC_NAMES = frozenset({
     "server",
     "certs",
     "logs",
+    "data",
     "tools",
     "away_agent",
     "__pycache__",

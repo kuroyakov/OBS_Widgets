@@ -34,9 +34,11 @@ from server.away_state import (
 )
 from server.config import (
     BASE_DIR,
+    DATA_DIR,
     OBS_WS_UPSTREAM_HOST,
     OBS_WS_UPSTREAM_PORT,
     load_twitch_config,
+    migrate_legacy_file,
     read_env_local_obs_password,
     save_twitch_config,
 )
@@ -46,7 +48,16 @@ from server.voice_command import (
     load_voice_command_config,
 )
 
-AWAY_MIC_MUTE_STATE_FILE = os.path.join(BASE_DIR, "away_mic_mute_state.json")
+AWAY_MIC_MUTE_STATE_FILE = os.path.join(DATA_DIR, "away_mic_mute_state.json")
+_DEFAULT_AWAY_MIC_MUTE_STATE_FILE = AWAY_MIC_MUTE_STATE_FILE
+_LEGACY_AWAY_MIC_MUTE_STATE_FILE = os.path.join(BASE_DIR, "away_mic_mute_state.json")
+
+
+def _resolve_state_path(state_path=None):
+    target = state_path or AWAY_MIC_MUTE_STATE_FILE
+    if target == _DEFAULT_AWAY_MIC_MUTE_STATE_FILE:
+        migrate_legacy_file(_LEGACY_AWAY_MIC_MUTE_STATE_FILE, target)
+    return target
 
 _SKIP_TICKER_RESTORE_REASONS = frozenset({"scene_change", "manual_ticker_change"})
 
@@ -146,7 +157,7 @@ def resolve_away_mic_mute_config(vc_cfg):
 
 def load_mic_mute_state(state_path=None):
     """away_mic_mute_state.json から自分がミュートした記録を読み込む。不在・破損時は None。"""
-    target = state_path or AWAY_MIC_MUTE_STATE_FILE
+    target = _resolve_state_path(state_path)
     if not os.path.exists(target):
         return None
     try:
@@ -179,7 +190,7 @@ def load_mic_mute_state(state_path=None):
 
 def save_mic_mute_state(input_name, state_path=None):
     """自分がミュートした記録をアトミック書き込みで保存する (T4)。"""
-    target = state_path or AWAY_MIC_MUTE_STATE_FILE
+    target = _resolve_state_path(state_path)
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -207,7 +218,7 @@ def save_mic_mute_state(input_name, state_path=None):
 
 def clear_mic_mute_state(state_path=None):
     """自分がミュートした記録を削除する。"""
-    target = state_path or AWAY_MIC_MUTE_STATE_FILE
+    target = _resolve_state_path(state_path)
     try:
         os.remove(target)
     except FileNotFoundError:
