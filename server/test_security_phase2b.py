@@ -222,7 +222,6 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
             "/docs/BRIEF_CHECKLIST.md",
             "/tools/e2e_smoke.py",
             "/jimakuChan-auto-lang/manifest.json",
-            "/twitch-audio-panner/manifest.json",
             "/unknown_dir/index.html",
             "/clock/Date.html",
             # NTFS ADS (::$DATA) / コロン

@@ -43,7 +43,6 @@
 > **重要（フォルダ構成の維持と EndRoll の例外）**:
 > - `<WidgetDir>/` だけを取り出して別フォルダへ移動すると、HTML が相対参照している `../shared/` が読み込めず動作しません。展開されたフォルダ構成を保ったまま配置してください。
 > - **EndRoll のみ配置ルールが異なります**: `EndRoll/index.html` はわんコメの `../../preset/__origin/js/onesdk.js` を相対参照するため、`http://localhost:8080/EndRoll/index.html` では動作しません（OneSDK 未検出）。`EndRoll/` フォルダごとわんコメの `templates` フォルダの **2 階層下（例: `templates/custom/EndRoll/`）** へコピーし、OBS ブラウザソースで **「ローカルファイル」** を指定してください（詳細: [EndRoll/README.md](../EndRoll/README.md)）。
-> - `twitch-audio-panner/` は別リポジトリ切り出し予定（#160）までの暫定同梱です。
 
 ### アップデート時の `data/` 引き継ぎ手順
 
@@ -173,10 +172,10 @@ iPad の Safari など同一 LAN 上の別端末からウィジェット（配�
 
 ## 6. Chrome 拡張機能の読み込み手順（`chrome://extensions`）
 
-パッケージ同梱の Chrome 拡張機能（`jimakuChan-auto-lang/` など）を導入する手順です。
+パッケージ同梱の Chrome 拡張機能（`jimakuChan-auto-lang/`）を導入する手順です。
 
 1. Google Chrome でアドレスバーに `chrome://extensions` と入力して開きます。
 2. 画面右上の **「デベロッパーモード」** を ON にします。
 3. 左上に表示される **「パッケージ化されていない拡張機能を読み込む」** をクリックします。
-4. 展開したパッケージ内の対象拡張フォルダ（例: `jimakuChan-auto-lang/`）を選択して読み込みます。
+4. 展開したパッケージ内の対象拡張フォルダ（`jimakuChan-auto-lang/`）を選択して読み込みます。
 5. 拡張機能の設定（ポート番号や API トークン等）が必要な場合は、拡張機能カードの **「詳細」→「拡張機能のオプション」** を開いて値を入力・保存します。

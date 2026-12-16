@@ -316,10 +316,6 @@
         {
           "name": "obs_widgets:stdlib:zipfile",
           "value": "tools/build_package.py, tools/e2e_smoke.py"
-        },
-        {
-          "name": "obs_widgets:stdlib:zlib",
-          "value": "twitch-audio-panner/generate_icons.py"
         }
       ]
     }

@@ -18,7 +18,6 @@
 | **ChatCanvas** | 雑談配信向け・確認付き静止画共有キャンバス（矩形ボカシ焼き込み＋OBS 透過オーバーレイ） |
 | **VoiceCommand** | 音声認識字幕ちゃん連動の OBS 音声コマンド設定・実行バックエンド |
 | **jimakuChan-auto-lang** | 音声認識字幕ちゃんの翻訳言語自動切替・音声コマンド連携 Chrome 拡張 |
-| **twitch-audio-panner** | Chrome タブ別パンニング・EQ・LUFS メーター Chrome 拡張（※別リポジトリ切り出し予定 #160 までの暫定同梱） |
 | **server/** | 上記を配信するローカル Web サーバー（HTTP `8080` / TLS `8443`）と拡張機構 |
 
 各ウィジェットの導入手順はそれぞれのフォルダ内の `README.md` が正本です。OBS WebSocket・サーバー起動・API トークン確認・Chrome 拡張読み込みなどの共通手順は [docs/COMMON_SETUP.md](docs/COMMON_SETUP.md) にまとめています。
@@ -57,7 +56,7 @@
 ### 過去の単体ウィジェット配布版について
 
 - 旧来の単体ウィジェット配布パッケージ（`clock` / `commentviewer` / `pngtuber` 等）は統合版 `obs-widgets` へ一本化しました。過去の単体版が必要な場合は GitHub の既存 Releases を参照してください（新規保守対象外）。
-- `twitch-audio-panner` は別リポジトリへ切り出し予定（#160）のため、切り出し完了までは統合パッケージへの暫定同梱としています。
+- Chrome 拡張機能 `twitch-audio-panner`（MixConsole）は独立リポジトリ [kuroyakov/mix-console](https://github.com/kuroyakov/mix-console) へ切り出しました。過去リリース（`twitch-audio-panner-v0.1.0`〜`v0.1.2`）は引き続き本リポジトリの [Releases](https://github.com/kuroyakov/OBS_Widgets/releases) に残っています。
 
 ## 使い方
 
