@@ -1,13 +1,15 @@
 name: release
 
-# 配布パッケージのビルドと Release (Issue #146 / #147 / #158)。
-# 通常はタグ <package>-vX.Y.Z の push で起動する。
+# 配布パッケージのビルドと Release (Issue #146 / #147 / #158 / #159)。
+# 通常はタグ obs-widgets-vX.Y.Z または endroll-vX.Y.Z の push で起動する。
+# 過去の単体ウィジェット配布版は既存 Releases を参照。
 # workflow_dispatch は動作確認用 (dry_run=true なら Release を作らず
 # ZIP を artifact として残すだけ)。
 on:
   push:
     tags:
-      - "*-v*.*.*"
+      - "obs-widgets-v*.*.*"
+      - "endroll-v*.*.*"
   workflow_dispatch:
     inputs:
       package:
@@ -15,18 +17,8 @@ on:
         required: true
         type: choice
         options:
-          - clock
-          - endroll
-          - stampalert-twitch
-          - twitch-audio-panner
-          - webcanvas
-          - keyboard
-          - ticker
-          - pngtuber
-          - commentviewer
-          - voicecommand
-          - chatcanvas
           - obs-widgets
+          - endroll
       version:
         description: "version (X.Y.Z)"
         required: true
@@ -76,6 +68,9 @@ jobs:
           fi
           if ! printf '%s' "$pkg" | grep -Eq '^[a-z0-9][a-z0-9-]*$'; then
             echo "invalid package name: $pkg" >&2; exit 1
+          fi
+          if [ "$pkg" != "obs-widgets" ] && [ "$pkg" != "endroll" ]; then
+            echo "unsupported package name: $pkg (allowed: obs-widgets, endroll)" >&2; exit 1
           fi
           if ! printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "invalid version (need X.Y.Z): $ver" >&2; exit 1

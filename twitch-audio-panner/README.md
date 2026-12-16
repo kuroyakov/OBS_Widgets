@@ -16,7 +16,9 @@ flowchart LR
 
 ## セットアップ（配布パッケージ利用時）
 
-1. 配布 ZIP（`twitch-audio-panner-vX.Y.Z.zip`）を任意のフォルダへ展開します。
+> **配布位置づけ**: `twitch-audio-panner/` は別リポジトリへ切り出し予定（#160）のため、切り出し完了までは統合パッケージ（`obs-widgets-vX.Y.Z`）への暫定同梱としています。過去の単体配布版が必要な場合は GitHub の既存 Releases を参照してください。
+
+1. 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip` または `obs-widgets-vX.Y.Z.zip`）を任意のフォルダへ展開します。
 2. Google Chrome でアドレスバーに `chrome://extensions` と入力して開きます。
 3. 画面右上の **「デベロッパーモード」** を ON にします。
 4. 左上の **「パッケージ化されていない拡張機能を読み込む」** をクリックし、展開した `twitch-audio-panner/` フォルダを選択します。

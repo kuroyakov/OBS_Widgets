@@ -11,30 +11,53 @@
 | **PngTuber** | OBS の音声レベルに連動する口パク・瞬き付き PNGTuber オーバーレイ |
 | **Ticker** | 配信画面上部・下部のスクロールティッカー |
 | **Clock** | 日付・曜日・デジタル時計ウィジェット |
-| **EndRoll** | チャット参加者を集計して流すエンドロール |
+| **EndRoll** | わんコメ連携エンドロール（チャット参加者自動集計。統合版同梱＋単独配布 `endroll` あり） |
 | **StampAlert_Twitch** | Twitch IRC 直接接続のスタンプカットインアラート |
 | **KeyboardVisualizer** | MIDI 鍵盤ビジュアライザー（Web MIDI API） |
 | **WebCanvas** | 画面注記ペン（Telestrator）と OBS 透過オーバーレイ |
 | **ChatCanvas** | 雑談配信向け・確認付き静止画共有キャンバス（矩形ボカシ焼き込み＋OBS 透過オーバーレイ） |
 | **VoiceCommand** | 音声認識字幕ちゃん連動の OBS 音声コマンド設定・実行バックエンド |
 | **jimakuChan-auto-lang** | 音声認識字幕ちゃんの翻訳言語自動切替・音声コマンド連携 Chrome 拡張 |
-| **twitch-audio-panner** | Chrome タブ別パンニング・EQ・LUFS メーター Chrome 拡張 |
+| **twitch-audio-panner** | Chrome タブ別パンニング・EQ・LUFS メーター Chrome 拡張（※別リポジトリ切り出し予定 #160 までの暫定同梱） |
 | **server/** | 上記を配信するローカル Web サーバー（HTTP `8080` / TLS `8443`）と拡張機構 |
 
 各ウィジェットの導入手順はそれぞれのフォルダ内の `README.md` が正本です。OBS WebSocket・サーバー起動・API トークン確認・Chrome 拡張読み込みなどの共通手順は [docs/COMMON_SETUP.md](docs/COMMON_SETUP.md) にまとめています。
 
 ## セットアップ（配布パッケージ利用時）
 
-### 統合パッケージを使う（推奨）
+配布形態は **統合パッケージ（`obs-widgets-vX.Y.Z`）** に一本化しています（わんコメ専用テンプレートの `EndRoll` のみ単独配布 `endroll-vX.Y.Z.zip` も継続提供）。
 
-Releases から統合パッケージ（`obs-widgets-vX.Y.Z`）をダウンロードして任意のフォルダへ展開してください。
+### 統合パッケージの導入（Lua 導入 3 ステップ・推奨）
 
-- **Windows (64-bit)**: `obs-widgets-vX.Y.Z-win64.zip` をダウンロードして展開します。`python/` フォルダに Windows Embeddable Python が同梱されているため、**別途 Python をインストールする必要はありません**。
-  1. OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ内の `obs_widgets_launcher.lua` を登録します。
-  2. OBS 起動時にローカルサーバーがバックグラウンド（窓なし）で自動起動し、OBS 終了時に自動停止します。
-  3. スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/Admin/`）を開き、初回セットアップウィザードに沿って設定します。
-- **macOS / Linux（または Python 導入済みの環境）**: `obs-widgets-vX.Y.Z.zip` をダウンロードして展開し、OBS の「ツール → スクリプト」へ `obs_widgets_launcher.lua` を登録するか、展開フォルダで `python3 server.py` を起動してください。
-- **単体ウィジェット配布パッケージ**: 特定のウィジェットだけを利用したい場合は、各ウィジェット名の ZIP を展開し、同梱の README（および [docs/COMMON_SETUP.md](docs/COMMON_SETUP.md)）を参照してください。
+1. **ZIP を固定フォルダへ展開する（解凍場所固定）**
+   - **Windows (64-bit)**: Releases から `obs-widgets-vX.Y.Z-win64.zip` をダウンロードして展開します。`python/` フォルダに Windows Embeddable Python が同梱されているため、**別途 Python をインストールする必要はありません**。
+   - **macOS / Linux（または Python 導入済みの環境）**: `obs-widgets-vX.Y.Z.zip` をダウンロードして展開します（Python 3 が必要です）。
+   - **重要（解凍場所を固定してください）**: OBS のスクリプト登録パスが展開先フォルダを参照します。デスクトップやダウンロードフォルダでの一時展開は避け、`C:\OBS_Widgets\` や `~/OBS_Widgets/` のような**固定フォルダへ展開し、登録後はフォルダを移動・リネームしないでください**。
+2. **OBS Studio に Lua ランチャーを登録する**
+   - OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ内の `obs_widgets_launcher.lua` を登録します。
+   - 登録すると OBS 起動時にローカルサーバーが自動起動（Windows は窓なし）し、OBS 終了時に自動停止します（macOS / Linux では展開フォルダで `python3 server.py` を手動起動することもできます）。
+3. **管理画面を開いて初回セットアップを完了する**
+   - スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/Admin/`）を開き、初回セットアップウィザードに沿って機能選択・OBS 接続テスト・OBS ブラウザソース登録を行います。
+
+### アップデート時の設定引き継ぎ（`data/` フォルダ）
+
+設定・認証情報・ログ・証明書・PNGTuber 画像の正本は展開フォルダ内の `data/` フォルダに集約されています。新バージョンへ更新する際は以下の手順で引き継いでください（既存フォルダへの上書き展開ではなく、新フォルダ展開＋`data/` コピーを推奨します）。
+
+1. **OBS Studio を終了**し、ローカルサーバーが完全に停止していることを確認します。
+2. 新しいバージョンの ZIP を別の固定フォルダ（例: `C:\OBS_Widgets_v1.1.0\`）へ展開します。
+3. 旧フォルダ内の `data/` フォルダを、新しい展開フォルダ直下へ丸ごとコピーします。
+4. OBS Studio を起動し、「ツール → スクリプト」から旧フォルダの `obs_widgets_launcher.lua` を削除して、新フォルダの `obs_widgets_launcher.lua` を登録し直します。
+
+### EndRoll（わんコメ連携エンドロール）の導入導線
+
+- `EndRoll/` は統合パッケージ内に同梱されているほか、単独パッケージ（`endroll-vX.Y.Z.zip`）でも入手できます。
+- `EndRoll/index.html` はわんコメの OneSDK（`../../preset/__origin/js/onesdk.js`）を相対参照するため、**`http://localhost:8080/EndRoll/index.html` では動作しません**（OneSDK 未検出になります）。
+- 必ず展開フォルダ内の `EndRoll/` を**わんコメの `templates` フォルダの 2 階層下（例: `templates/custom/EndRoll/`）へコピー**し、OBS のブラウザソースで **「ローカルファイル」にチェックを入れて `EndRoll/index.html` を指定**してください（詳細: [EndRoll/README.md](EndRoll/README.md)）。
+
+### 過去の単体ウィジェット配布版について
+
+- 旧来の単体ウィジェット配布パッケージ（`clock` / `commentviewer` / `pngtuber` 等）は統合版 `obs-widgets` へ一本化しました。過去の単体版が必要な場合は GitHub の既存 Releases を参照してください（新規保守対象外）。
+- `twitch-audio-panner` は別リポジトリへ切り出し予定（#160）のため、切り出し完了までは統合パッケージへの暫定同梱としています。
 
 ## 使い方
 
@@ -46,15 +69,15 @@ cd OBS_Widgets
 python3 server.py
 ```
 
-サーバー起動後、ブラウザで `http://localhost:8080/`（または `http://localhost:8080/admin/`）を開くと**統合管理画面**が表示され、初回アクセス時は**セットアップウィザード**が自動で開きます（使う機能の選択、OBS WebSocket 接続テスト、配信者名・チャンネル設定、OBS ブラウザソース URL コピーを案内します）。
+サーバー起動後、ブラウザで `http://localhost:8080/`（または `http://localhost:8080/Admin/`）を開くと**統合管理画面**が表示され、初回アクセス時は**セットアップウィザード**が自動で開きます（使う機能の選択、OBS WebSocket 接続テスト、配信者名・チャンネル設定、OBS ブラウザソース URL コピーを案内します）。
 
-ブラウザソースの URL は `http://localhost:8080/<WidgetName>/` の形式です（統合管理画面の各機能カードからワンクリックでコピーできます）。
+ブラウザソースの URL は `http://localhost:8080/<WidgetName>/` の形式です（統合管理画面の各機能カードからワンクリックでコピーできます。なお、`EndRoll` のみわんコメ配置＋ローカルファイル指定が必要です）。
 
 ### 設定
 
-- **統合管理画面・初回セットアップウィザード（推奨）**: `http://localhost:8080/`（または `http://localhost:8080/admin/`）から、機能の有効/無効切替、OBS 接続テスト、共通設定（OBS ポート/パスワード・配信者名・チャンネル名）、外部連携（Twitch / ツイキャス / YouTube 枠作成の認証情報入力・OAuth 認可・接続テスト）、時計・お知らせバー・スタンプ演出・コメント＆リスナー管理の見た目設定（プリセット＋カスタム CSS）、お知らせバーの文面編集を行えます。
+- **統合管理画面・初回セットアップウィザード（推奨）**: `http://localhost:8080/`（または `http://localhost:8080/Admin/`）から、機能の有効/無効切替、OBS 接続テスト、共通設定（OBS ポート/パスワード・配信者名・チャンネル名）、外部連携（Twitch / ツイキャス / YouTube 枠作成の認証情報入力・OAuth 認可・接続テスト）、時計・お知らせバー・スタンプ演出・コメント＆リスナー管理の見た目設定（プリセット＋カスタム CSS）、お知らせバーの文面編集を行えます。
 
-- Twitch / YouTube / ツイキャス連携: 統合管理画面（`http://localhost:8080/admin/#integrations`）の「外部連携」タブに表示される手順ガイドに沿って、各プラットフォームの開発者コンソールで取得した Client ID / Client Secret を画面から入力・保存し、そのまま OAuth 認可と接続テストを実行できます（設定ファイルの手編集やサーバー再起動は不要で、保存先は `data/` に集約されます。なお、YouTube コメント読み取りのみの場合は開発者登録不要で、共通設定に YouTube ハンドルを入力するだけで利用できます）。配信中のタイトル・カテゴリ変更や枠作成などの日常操作は `CommentViewer/settings.html` から行えます。
+- Twitch / YouTube / ツイキャス連携: 統合管理画面（`http://localhost:8080/Admin/#integrations`）の「外部連携」タブに表示される手順ガイドに沿って、各プラットフォームの開発者コンソールで取得した Client ID / Client Secret を画面から入力・保存し、そのまま OAuth 認可と接続テストを実行できます（設定ファイルの手編集やサーバー再起動は不要で、保存先は `data/` に集約されます。なお、YouTube コメント読み取りのみの場合は開発者登録不要で、共通設定に YouTube ハンドルを入力するだけで利用できます）。配信中のタイトル・カテゴリ変更や枠作成などの日常操作は `CommentViewer/settings.html` から行えます。
 - YouTube 枠作成（API 連携・任意）: 統合管理画面の「外部連携」タブから Google Cloud のクライアント JSON ファイルを選択／ドロップ（または Client ID / Secret を手入力）して保存すると `data/youtube_api_client_secret.json` へ自動保存され、サーバー再起動なしで Google 認可・接続テストへ進めます（詳細手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。
 - PngTuber: サーバー起動後にブラウザで設定ページ（`http://localhost:8080/PngTuber/settings.html`）を開いて、画像（4枚1組）・しきい値・対象マイクを設定できます（`data/pngtuber_config.json` と `data/pngtuber_images/` に自動保存されます。手動編集する場合は `pngtuber_config.example.json` を `data/pngtuber_config.json` にコピーして使います。動作前提や詳細は [PngTuber/README.md](PngTuber/README.md) を参照）。
 - OBS 共通設定（パスワード・ポート・シーン名・ソース名・フィルタ名等）: 正本は `data/twitch_config.json` に一元保存され、各ウィジェットへ `GET /api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要。既存ファイルは初回起動時に `data/twitch_config.json` へ自動移行されます）。

@@ -412,6 +412,186 @@ class TestAdminUiAndJsSyntax(unittest.TestCase):
         # OBS パスワード欄は type="password" であること
         self.assertIn('id="wiz-obs-password" type="password"', html)
         self.assertIn('id="common-obs-password" type="password"', html)
+        # EndRoll の HTTP URL コピー導線が除去されていること (Issue #159)
+        self.assertNotIn("obsUrl: '/EndRoll/index.html'", js)
+
+    def test_admin_endroll_card_and_wizard_show_local_file_guide_without_http_copy(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary is not available in PATH")
+        admin_js_path = os.path.join(REPO_ROOT, "Admin", "js", "admin.js")
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const jsPath = process.argv[1];
+const code = fs.readFileSync(jsPath, 'utf8');
+
+class FakeEl {
+  constructor(tag, id = '') {
+    this.tagName = String(tag || 'DIV').toUpperCase();
+    this.id = id;
+    this.className = '';
+    this.textContent = '';
+    this.title = '';
+    this.href = '';
+    this.type = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.dataset = {};
+    this.style = {};
+    this.children = [];
+    this._listeners = {};
+    this._classes = new Set();
+    this.classList = {
+      add: (...cs) => cs.forEach((c) => this._classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => this._classes.delete(c)),
+      toggle: (c, f) => {
+        if (f === undefined) {
+          if (this._classes.has(c)) { this._classes.delete(c); return false; }
+          this._classes.add(c); return true;
+        }
+        if (f) { this._classes.add(c); return true; }
+        this._classes.delete(c); return false;
+      },
+      contains: (c) => this._classes.has(c),
+    };
+  }
+  set innerHTML(v) {
+    if (v === '') this.children = [];
+    this._innerHTML = v;
+  }
+  get innerHTML() { return this._innerHTML || ''; }
+  appendChild(child) { this.children.push(child); return child; }
+  setAttribute(k, v) { this._attrs = this._attrs || {}; this._attrs[k] = String(v); }
+  getAttribute(k) { return (this._attrs && this._attrs[k]) || null; }
+  removeAttribute(k) { if (this._attrs) delete this._attrs[k]; }
+  addEventListener(ev, fn) {
+    if (!this._listeners[ev]) this._listeners[ev] = [];
+    this._listeners[ev].push(fn);
+  }
+  click() {
+    (this._listeners.click || []).forEach((fn) => fn({ target: this, preventDefault() {} }));
+  }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+
+function collectText(el) {
+  let out = el.textContent || '';
+  for (const ch of el.children || []) out += '\n' + collectText(ch);
+  return out;
+}
+
+function findButtons(el) {
+  let out = [];
+  if (el.tagName === 'BUTTON') out.push(el);
+  for (const ch of el.children || []) out = out.concat(findButtons(ch));
+  return out;
+}
+
+const byId = {};
+const document = {
+  getElementById(id) {
+    if (!byId[id]) byId[id] = new FakeEl('div', id);
+    return byId[id];
+  },
+  createElement(tag) { return new FakeEl(tag); },
+  querySelectorAll() { return []; },
+  querySelector() { return null; },
+  body: new FakeEl('body'),
+};
+
+const cfgResponse = {
+  wizard_completed: false,
+  enabled_widgets: { clock: true, end_roll: true },
+  obs_ws_port: 4455,
+  obs_password_configured: false,
+  widget_styles: {},
+  ticker_presets: [],
+};
+
+const fetchFn = async (url) => {
+  if (String(url).startsWith('/api/config')) {
+    return { ok: true, status: 200, json: async () => cfgResponse, text: async () => JSON.stringify(cfgResponse) };
+  }
+  return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{"ok":true}' };
+};
+
+const sandbox = {
+  window: {
+    location: { origin: 'http://localhost:8080', hostname: 'localhost', protocol: 'http:', port: '8080', hash: '' },
+    addEventListener() {},
+    open() {},
+  },
+  document,
+  navigator: { clipboard: { writeText: async () => {} } },
+  fetch: fetchFn,
+  setTimeout,
+  clearTimeout,
+  BroadcastChannel: class { constructor() {} postMessage() {} close() {} },
+  console,
+};
+sandbox.globalThis = sandbox;
+
+(async () => {
+  vm.runInNewContext(code, sandbox, { filename: jsPath });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. Dashboard cards: end_roll must show local file guide, NOT http://localhost:8080/EndRoll/index.html
+  const grid = byId['widget-cards-grid'];
+  assert.ok(grid && grid.children.length > 0, `dashboard cards should be rendered (status=${byId['server-status-badge'] && byId['server-status-badge'].textContent})`);
+  const endRollCard = grid.children.find((c) => collectText(c).includes('エンドロール'));
+  assert.ok(endRollCard, 'end_roll card should exist');
+  const endRollCardText = collectText(endRollCard);
+  assert.ok(endRollCardText.includes('templates/custom/EndRoll/'), 'end_roll card should mention OneComme 2-level path');
+  assert.ok(endRollCardText.includes('ローカルファイル'), 'end_roll card should mention local file');
+  assert.ok(!endRollCardText.includes('http://localhost:8080/EndRoll/index.html'), 'end_roll card must not show HTTP URL');
+  assert.strictEqual(findButtons(endRollCard).filter((b) => b.textContent.includes('コピー')).length, 0, 'end_roll card must not have copy button');
+
+  const clockCard = grid.children.find((c) => collectText(c).includes('時計'));
+  assert.ok(clockCard, 'clock card should exist');
+  assert.ok(collectText(clockCard).includes('http://localhost:8080/Clock/Date.html'), 'clock card should keep HTTP URL');
+
+  // 2. Wizard step 4 OBS guide: end_roll must appear with local file guide and no HTTP URL copy
+  byId['btn-open-wizard'].click();
+  byId['btn-wiz-next-1'].click(); // 1 -> 2
+  byId['btn-wiz-next-2'].click(); // 2 -> 3
+  byId['btn-wiz-next-3'].click(); // 3 -> 4 (async save + setWizardStep(4) -> renderWizardObsGuide)
+  await new Promise((r) => setTimeout(r, 20));
+
+  const guideList = byId['wizard-obs-guide-list'];
+  assert.ok(guideList && guideList.children.length >= 2, `wizard guide should include clock and end_roll (len=${guideList ? guideList.children.length : -1}, toast=${byId['toast-banner'] && byId['toast-banner'].textContent})`);
+  const endRollGuide = guideList.children.find((c) => collectText(c).includes('エンドロール'));
+  assert.ok(endRollGuide, 'wizard guide should include end_roll');
+  const endRollGuideText = collectText(endRollGuide);
+  assert.ok(endRollGuideText.includes('templates/custom/EndRoll/'), 'wizard end_roll guide should mention OneComme path');
+  assert.ok(endRollGuideText.includes('ローカルファイル'), 'wizard end_roll guide should mention local file');
+  assert.ok(!endRollGuideText.includes('http://localhost:8080/EndRoll/index.html'), 'wizard end_roll guide must not show HTTP URL');
+  assert.strictEqual(findButtons(endRollGuide).filter((b) => b.textContent.includes('コピー')).length, 0, 'wizard end_roll guide must not have copy button');
+
+  const clockGuide = guideList.children.find((c) => collectText(c).includes('時計'));
+  assert.ok(clockGuide, 'wizard guide should include clock');
+  assert.ok(collectText(clockGuide).includes('http://localhost:8080/Clock/Date.html'), 'wizard clock guide should keep HTTP URL');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", script, admin_js_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Admin EndRoll UI test failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
 
     def test_js_files_syntax_with_node_check(self):
         node_bin = shutil.which("node")

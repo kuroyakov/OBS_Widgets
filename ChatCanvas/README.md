@@ -22,7 +22,7 @@ flowchart LR
 
 ### 同一 PC で利用する場合（基本構成）
 
-1. 配布 ZIP（`chatcanvas-vX.Y.Z.zip`）を任意のフォルダへ展開します。
+1. 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip` または `obs-widgets-vX.Y.Z.zip`）を固定フォルダへ展開します（展開・Lua 自動起動の手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照）。
 2. OBS Studio の **「ツール → WebSocket サーバー設定」** を開き、WebSocket サーバーを有効にします（既定ポート `4455`、パスワード設定を推奨）。
 3. 設定したパスワードを `data/twitch_config.json` の `obs_password` に保存します（`/api/config` 経由で自動反映されます。パスワード未設定のまま同一 PC のみで利用する場合は省略可能です）。
 4. 展開したフォルダ直下でローカル統合サーバーを起動します。

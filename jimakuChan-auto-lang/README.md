@@ -8,7 +8,7 @@
 
 ## 動作前提・構成イメージ
 
-- **前提パッケージ**: `CommentViewer` または `VoiceCommand` パッケージに同梱されています（単体では動作しません）。
+- **前提パッケージ**: 統合パッケージ（`obs-widgets`）に同梱されています（単体では動作しません）。
 - **必須環境**: Google Chrome ＋ `python3 server.py`（起動済み）＋ OBS Studio 28+（obs-websocket 有効、翻訳ブリッジ／字幕言語切替時）
 
 ```mermaid
@@ -23,7 +23,7 @@ flowchart LR
 > サーバー起動・API トークン確認・Chrome 拡張読み込みの基本手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
 
 1. **ローカル統合サーバーを起動し、API トークンを確認する**:
-   - 同梱元パッケージ（`CommentViewer` または `VoiceCommand`）のルートで `python3 server.py` を起動します。
+   - 統合パッケージ（`obs-widgets`）の Lua ランチャー（`obs_widgets_launcher.lua`）またはルートフォルダでの `python3 server.py` でローカル統合サーバーを起動します。
    - PC のブラウザで `http://localhost:8080/api/auth/token` を開き、`api_token` の値をコピーします（初回に `/api/auth/token` へアクセスした際、または認証付き API 利用時に生成されます。生成済みの場合は `twitch_config.json` の `api_token` でも確認できます）。
 2. **Chrome へ拡張機能を読み込む**:
    - Chrome で `chrome://extensions` を開き、右上の **「デベロッパーモード」** を ON にします。
@@ -34,7 +34,7 @@ flowchart LR
 4. **音声認識字幕ちゃんを開いて動作を確認する**:
    - Chrome で音声認識字幕ちゃん（`https://sayonari.github.io/jimakuChan/v2/`）を開きます。
    - 画面右下に拡張機能のステータスバッジが表示され、エラー（トークン未設定や認証エラー）が出ていなければ準備完了です。
-   - サーバーと OBS 側の詳しい手順は、ご利用パッケージの `CommentViewer/README.md` または `VoiceCommand/README.md` を参照してください。
+   - サーバーと OBS 側の詳しい手順は、統合パッケージ同梱の [CommentViewer/README.md](../CommentViewer/README.md) または [VoiceCommand/README.md](../VoiceCommand/README.md) を参照してください。
 
 ## 使い方・カスタマイズ
 

@@ -104,8 +104,8 @@
 
 ## 6. 配布パッケージ
 
-- パッケージ定義は `tools/build_package.py` が持ち、タグ `<package>-vX.Y.Z` の
-  push で release ワークフローが ZIP をビルドして Release に添付します。
-- 統合パッケージ `obs-widgets` は全ウィジェット・統合管理画面（`Admin/`）・OBS 自動起動 Lua ランチャー（`obs_widgets_launcher.lua`）・統合サーバー一式を含みます。Windows 向けビルド（`--embed-python`）では `tools/embed_python_manifest.json` に固定された Windows Embeddable Python ZIP を SHA-256 検証および ZipSlip / シンボリックリンク防御付きで `python/` 配下へ展開同梱し、`obs-widgets-vX.Y.Z-win64.zip` として決定論的 ZIP を出力します。
+- パッケージ定義は `tools/build_package.py` が持ち、現行の配布対象は統合パッケージ `obs-widgets`（主配布）と、わんコメ専用テンプレートとして単独残置している `endroll` の 2 種類です。タグ `obs-widgets-vX.Y.Z` または `endroll-vX.Y.Z` の push で release ワークフローが ZIP をビルドして Release に添付します（過去の単体ウィジェット配布版は既存 Releases を参照、新規保守対象外）。
+- 統合パッケージ `obs-widgets` は全ウィジェット・統合管理画面（`Admin/`）・OBS 自動起動 Lua ランチャー（`obs_widgets_launcher.lua`）・統合サーバー一式を含みます（`twitch-audio-panner` は別リポジトリ切り出し予定 #160 までの暫定同梱）。Windows 向けビルド（`--embed-python`）では `tools/embed_python_manifest.json` に固定された Windows Embeddable Python ZIP を SHA-256 検証および ZipSlip / シンボリックリンク防御付きで `python/` 配下へ展開同梱し、`obs-widgets-vX.Y.Z-win64.zip` として決定論的 ZIP を出力します。
+- 単独パッケージ `endroll` は `EndRoll/` のみを同梱した ZIP（`endroll-vX.Y.Z.zip`）を出力します。わんコメ（OneComme）の `templates/custom/EndRoll/`（2 階層下）へ配置し、OBS ブラウザソースの「ローカルファイル」指定で利用します。
 - 同梱ファイルは git 管理対象のみです（`--embed-python` 時の検証済み `python/` ランタイムを除く）。個人設定や第三者素材などの git 管理外ファイルは構造的にパッケージへ入りません。
 - ZIP 化の前にリポジトリ由来ファイル全体へ個人情報スキャン（`tools/privacy_scan.py`）を例外なしで適用し、ヒットしたらビルドを中止します（`--embed-python` の展開はリポジトリ側スキャン通過後に分離して実行します）。
