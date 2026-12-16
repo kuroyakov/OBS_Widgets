@@ -56,10 +56,10 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 
 ### 統合パッケージの導入（Lua 導入 3 ステップ・推奨）
 
-1. **ZIP を固定フォルダへ展開する（解凍場所固定）**
+1. **ZIP を展開する（場所は自由です）**
    - **Windows (64-bit)**: Releases から `obs-widgets-vX.Y.Z-win64.zip` をダウンロードして展開します。`python/` フォルダに Windows Embeddable Python が同梱されているため、**別途 Python をインストールする必要はありません**。
    - **macOS / Linux（または Python 導入済みの環境）**: `obs-widgets-vX.Y.Z.zip` をダウンロードして展開します（Python 3 が必要です）。
-   - **重要（解凍場所を固定してください）**: OBS のスクリプト登録パスが展開先フォルダを参照します。デスクトップやダウンロードフォルダでの一時展開は避け、`C:\OBS_Widgets\` や `~/OBS_Widgets/` のような**固定フォルダへ展開し、登録後はフォルダを移動・リネームしないでください**。
+   - 展開場所はどこでも構いません（例: `C:\OBS_Widgets\` や `~/OBS_Widgets/`）。ただし次の手順でLuaランチャーをOBSへ登録すると、そのパスが参照されます。**登録した後は、フォルダごと移動・リネームしないでください**（移動した場合はOBSのスクリプト登録をやり直してください）。
 2. **OBS Studio に Lua ランチャーを登録する**
    - OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（例: Windowsで `C:\OBS_Widgets\` へ展開した場合は `C:\OBS_Widgets\obs_widgets_launcher.lua`、macOSで `~/OBS_Widgets/` へ展開した場合は `~/OBS_Widgets/obs_widgets_launcher.lua`）。
    - 登録すると OBS 起動時にローカルサーバーが自動起動（Windows は窓なし）し、OBS 終了時に自動停止します（macOS / Linux では展開フォルダで `python3 server.py` を手動起動することもできます）。
