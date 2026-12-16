@@ -987,7 +987,7 @@ ALLOWED_STATIC_DIRS = frozenset({
     "ChatCanvas",
     "Clock",
     "CommentViewer",
-    "Controller"
+    "Controller",
     "EndRoll",
     "KeyboardVisualizer",
     "PngTuber",
