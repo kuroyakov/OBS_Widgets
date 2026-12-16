@@ -585,6 +585,50 @@ class TestStaticProtectionAndObsConfigHttp(unittest.TestCase):
         self.assertEqual(res_corrupt, "skipped_corrupt")
         self.assertTrue(os.path.isfile(env_js))
 
+    def test_missing_env_local_js_returns_200_stub_for_localhost_and_403_for_lan(self):
+        shared_dir = os.path.join(self.tmpdir.name, "shared")
+        os.makedirs(shared_dir, exist_ok=True)
+        env_local_path = os.path.join(shared_dir, "env-config.local.js")
+        self.assertFalse(os.path.exists(env_local_path))
+
+        with mock.patch.object(server_handler, "BASE_DIR", self.tmpdir.name):
+            # 1. localhost + 不在: GET / HEAD ともに 200 JS スタブ (Issue #177)
+            status_get, headers_get, body_get = _http_request(
+                self.port, "GET", "/shared/env-config.local.js"
+            )
+            self.assertEqual(status_get, 200)
+            self.assertIn("application/javascript", headers_get.get("content-type", ""))
+            self.assertTrue(body_get.startswith(b"//"))
+
+            status_head, headers_head, body_head = _http_request(
+                self.port, "HEAD", "/shared/env-config.local.js"
+            )
+            self.assertEqual(status_head, 200)
+            self.assertIn("application/javascript", headers_head.get("content-type", ""))
+            self.assertEqual(body_head, b"")
+
+            # 2. LAN + 不在: 従来どおり GET / HEAD ともに 403
+            with mock.patch.object(
+                server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
+            ):
+                for method in ("GET", "HEAD"):
+                    st_lan, _, body_lan = _http_request(
+                        self.port, method, "/shared/env-config.local.js"
+                    )
+                    self.assertEqual(st_lan, 403, f"LAN {method} should stay 403")
+                    if method == "HEAD":
+                        self.assertEqual(body_lan, b"")
+
+            # 3. localhost + 実ファイル存在: スタブではなく実ファイルを返す
+            custom_js = b"window.OBS_LOCAL_ENV = { STREAMER_NAME: 'CustomLocal' };\n"
+            with open(env_local_path, "wb") as f:
+                f.write(custom_js)
+            status_real, _, body_real = _http_request(
+                self.port, "GET", "/shared/env-config.local.js"
+            )
+            self.assertEqual(status_real, 200)
+            self.assertEqual(body_real, custom_js)
+
 
 class TestEnvConfigJsWithoutLocalJs(unittest.TestCase):
     @classmethod
