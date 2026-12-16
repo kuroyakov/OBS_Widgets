@@ -286,7 +286,6 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
             "/Ticker/info.html",
             "/VoiceCommand/settings.html",
             "/WebCanvas/overlay.html",
-            "/WebCanvas/pad.html",
             "/shared/env-config.js",
             "/Controller/index.html",
             "/Controller/sub/../index.html",
@@ -307,9 +306,16 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
         for p204 in ("/favicon.ico", "/.well-known/apple-app-site-association"):
             st, _, _ = _raw_http_request(self.port, "GET", p204)
             self.assertEqual(st, 204)
-        for p302 in ("/", "/pad.html"):
+        for p302 in ("/",):
             st, _, _ = _raw_http_request(self.port, "GET", p302)
             self.assertEqual(st, 302)
+        for p_webcanvas in ("/pad.html", "/WebCanvas", "/WebCanvas/", "/WebCanvas/pad.html"):
+            st, headers, _ = _raw_http_request(self.port, "GET", p_webcanvas)
+            self.assertEqual(st, 302, f"GET {p_webcanvas} should be 302, got {st}")
+            self.assertEqual(headers.get("location"), "/ChatCanvas/pad.html?mode=annotate")
+            st_head, headers_head, _ = _raw_http_request(self.port, "HEAD", p_webcanvas)
+            self.assertEqual(st_head, 302, f"HEAD {p_webcanvas} should be 302, got {st_head}")
+            self.assertEqual(headers_head.get("location"), "/ChatCanvas/pad.html?mode=annotate")
         st, _, body = _raw_http_request(self.port, "GET", "/WebCanvas/onesdk.js")
         self.assertEqual(st, 200)
         self.assertIn(b"OneSDK stub", body)

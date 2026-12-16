@@ -1,6 +1,8 @@
-# `WebCanvas/` — 画面注記ペン（Telestrator）
+# `WebCanvas/` — 画面注記ペン（統合版へ移行・オーバーレイ互換維持）
 
-iPad の Safari やブラウザから OBS の映像ソースをキャプチャしながら、Apple Pencil・指・マウスでペン・矢印・四角・楕円を描き込み、OBS の透過ブラウザソース（`overlay.html`）にリアルタイムで重ね合わせる注記ツールです。
+> **統合版への移行**: 編集画面（`WebCanvas/pad.html`）は [ChatCanvas/](../ChatCanvas/README.md)（「安心画面共有＋注記」）の統合版編集画面 `/ChatCanvas/pad.html?mode=annotate` へリダイレクト統一されました。`WebCanvas/overlay.html` は既存環境互換のためそのまま利用でき、統合版 `ChatCanvas/pad.html` からの注記イベントも受信できます。
+
+iPad の Safari やブラウザから OBS の映像ソースをキャプチャしながら、Apple Pencil・マウスでペン・矢印・四角・楕円を描き込み、OBS の透過ブラウザソース（`ChatCanvas/overlay.html` または互換 `WebCanvas/overlay.html`）にリアルタイムで重ね合わせる注記ツールです。
 
 ## 動作前提・構成イメージ
 
@@ -10,7 +12,7 @@ iPad の Safari やブラウザから OBS の映像ソースをキャプチャ�
 
 ```mermaid
 flowchart LR
-  Pad["iPad / ブラウザ<br/>WebCanvas/pad.html<br/>(背景キャプチャ・ペン/図形描画)"] -->|"HTTPS :8443 (/obs-ws)<br/>または OBS WebSocket :4455"| OBS["OBS Studio<br/>(obs-websocket:4455)"]
+  Pad["iPad / ブラウザ<br/>ChatCanvas/pad.html?mode=annotate<br/>(WebCanvas/pad.html から自動リダイレクト)"] -->|"HTTPS :8443 (/obs-ws)<br/>または OBS WebSocket :4455"| OBS["OBS Studio<br/>(obs-websocket:4455)"]
   OBS -->|"BroadcastCustomEvent"| Overlay["WebCanvas/overlay.html<br/>(OBS ブラウザソース 1920x1080)"]
 ```
 
@@ -33,13 +35,13 @@ flowchart LR
 3. OBS で **ブラウザソース** を追加し、以下を設定します（「ローカルファイル」は OFF）。
    - **URL**: `http://localhost:8080/WebCanvas/overlay.html`
    - **幅 / 高さ**: `1920` × `1080`
-4. iPad の Safari で `https://<PCのホスト名>.local:8443/WebCanvas/pad.html`（または `https://<PCのLAN IP>:8443/WebCanvas/pad.html`）を開きます。
+4. iPad の Safari で `https://<PCのホスト名>.local:8443/ChatCanvas/pad.html?mode=annotate`（または `https://<PCのLAN IP>:8443/ChatCanvas/pad.html?mode=annotate`）を開きます（旧 URL の `/WebCanvas/pad.html` からも自動リダイレクトされます）。
 5. 初回アクセス時に API トークン入力モーダル（またはツールバーの **🔑 ボタン**）が表示されたら、配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開いて確認した `api_token` を入力し、**「適用して再接続」** を押します。
 
 #### パターン B: 同一 PC 内のブラウザのみで描画する場合（サーバー不要）
 
 1. OBS で **ブラウザソース** を追加し、**「ローカルファイル」** にチェックを入れて `WebCanvas/overlay.html`（幅 `1920` × 高さ `1080`）を指定します。
-2. PC のブラウザで `WebCanvas/pad.html` を直接開きます。
+2. PC のブラウザで `ChatCanvas/pad.html?mode=annotate`（または `WebCanvas/pad.html` からの自動リダイレクト）を開きます。
 
 ### 3. 動作確認
 
@@ -56,7 +58,7 @@ flowchart LR
 
 - **iPad から開けない / OBS に接続できない**:
   - `data/certs/tls-cert.pem` と `data/certs/tls-key.pem` が配置され、`python3 server.py` の起動ログにポート `8443` の待ち受けが出ているか確認してください。
-  - アクセス URL が `https://...:8443/WebCanvas/pad.html` であること、および OBS 側でパスワード認証が有効かつ `data/twitch_config.json` の `obs_password` と一致していることを確認してください。
+  - アクセス URL が `https://...:8443/ChatCanvas/pad.html?mode=annotate`（または `/WebCanvas/pad.html` からのリダイレクト先）であること、および OBS 側でパスワード認証が有効かつ `data/twitch_config.json` の `obs_password` と一致していることを確認してください。
 - **認証エラーになる**:
   - 配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開き、最新の `api_token` を 🔑 ボタンから再入力してください。
 - **対象の映像ソースがプルダウンに出ない**:
@@ -71,19 +73,17 @@ flowchart LR
 ```text
 WebCanvas/
 ├── README.md          # 本ドキュメント
-├── pad.html           # iPad / ブラウザ操作用キャンバス＆ツールバー画面
+├── pad.html           # 統合版 /ChatCanvas/pad.html?mode=annotate へのリダイレクトページ
 ├── overlay.html       # OBS ブラウザソース用透過キャンバス画面 (1920x1080)
 ├── start.command      # macOS 向けサーバー起動ラッパー（server.py を起動）
 ├── css/
-│   ├── pad.css        # ツールバー・カラーパレット・16:9 キャンバス枠スタイル
 │   └── overlay.css    # OBS 透過オーバーレイ用スタイル
 └── js/
     ├── shapes.js      # 矢印（先端突き抜け防止）・矩形・楕円の共通 Canvas 描画関数
-    ├── pad.js         # タッチ/Apple Pencil 入力・映像ソース絞り込み・お気に入り管理・OBS スクショ同期
     └── overlay.js     # OBS 側 BroadcastCustomEvent 受信＆リアルタイム描画 (shared/obs-client.js 使用)
 ```
 
 ### 動作の仕組み
 
-- HTTPS で開かれた `pad.html` は `shared/env-config.js` により混合コンテンツ回避のため `wss://<host>:8443/obs-ws` トンネル経由で OBS WebSocket へ接続し、描画データを `BroadcastCustomEvent` で `overlay.html` へ配信します。
+- `WebCanvas/pad.html` へのアクセスはサーバー（HTTP 302）およびページ内のリダイレクトにより統合版 `ChatCanvas/pad.html?mode=annotate` へ誘導されます。HTTPS で開かれた統合版編集画面は `shared/env-config.js` により混合コンテンツ回避のため `wss://<host>:8443/obs-ws` トンネル経由で OBS WebSocket へ接続し、描画データを `BroadcastCustomEvent` で `overlay.html` へ配信します。
 - `overlay.html` は `shared/obs-client.js` で OBS WebSocket に常時接続し、受信した描画命令を 1920×1080 透過キャンバスへ即座に反映します。

@@ -59,7 +59,7 @@
       hasStyleEditor: false,
       links: [
         { label: '安心画面共有', href: '/ChatCanvas/pad.html' },
-        { label: '注記ペン', href: '/WebCanvas/pad.html' },
+        { label: '注記ペン', href: '/ChatCanvas/pad.html?mode=annotate' },
       ],
     },
     {

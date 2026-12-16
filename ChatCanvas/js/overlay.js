@@ -1,15 +1,23 @@
 /**
  * ChatCanvas/js/overlay.js
- * OBS ブラウザソース用オーバーレイ。
- * - サーバー側の /api/chatcanvas/stream (SSE) と /api/chatcanvas/state にのみ従う。
- * - OBS WebSocket には依存しない。
- * - 未共有時・エラー時・切断時（再同期失敗時）は常に空白（完全透過）へ倒す (Fail-Closed)。
- * - 単調増加する世代カウンタ (stateEpoch) と (seq, updated_at) 複合キーにより、
- *   古い同期結果・古い画像読み込み完了・再起動後の同一 seq 衝突による上書きを防ぐ。
+ * OBS ブラウザソース用 統合オーバーレイ（2 層構成・障害分離）。
+ *
+ * レイヤー 1 (z-index: 1): サーバー側の /api/chatcanvas/stream (SSE) と /api/chatcanvas/state に従う共有画像。
+ *   - OBS WebSocket や外部 CDN には一切依存しない。
+ *   - 未共有時・エラー時・切断時（再同期失敗時）は常に空白（完全透過）へ倒す (Fail-Closed)。
+ *   - 単調増加する世代カウンタ (stateEpoch) と (seq, updated_at) 複合キーにより、
+ *     古い同期結果・古い画像読み込み完了・再起動後の同一 seq 衝突による上書きを防ぐ。
+ *
+ * レイヤー 2 (z-index: 2): OBS WebSocket (BroadcastCustomEvent) による 1920x1080 注記キャンバス。
+ *   - CDN (obs-websocket-js) 遮断・OBS 未接続・認証失敗時は無害に無効化し、
+ *     レイヤー 1 の SSE 共有画像および Fail-Closed 動作へ一切影響を与えない。
  */
 (() => {
   'use strict';
 
+  /* ========================================================
+   * Layer 1: SSE 共有画像（Fail-Closed）
+   * ======================================================== */
   const imgEl = document.getElementById('shared-image');
   const RECONNECT_DELAY_MS = 2500;
 
@@ -37,7 +45,29 @@
     }
   }
 
+  function clearAnnotationCanvas() {
+    try {
+      const canvas = document.getElementById('annotate-canvas');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    } catch (_) {}
+  }
+
+  function shouldClearAnnotationsOnTransition(prevActive, prevKey, nextActive, nextKey) {
+    const Annotate = window.ChatCanvasAnnotate;
+    if (Annotate && typeof Annotate.shouldClearOverlayAnnotations === 'function') {
+      return Annotate.shouldClearOverlayAnnotations(prevActive, prevKey, nextActive, nextKey);
+    }
+    if (prevActive !== true) return false;
+    if (nextActive !== true) return true;
+    return prevKey !== null && prevKey !== '' && prevKey !== nextKey;
+  }
+
   function clearDisplay() {
+    const wasActive = desiredActive;
+    const prevKey = latestDesiredKey;
     desiredActive = false;
     appliedImageKey = null;
     latestDesiredKey = null;
@@ -46,6 +76,9 @@
       imgEl.removeAttribute('src');
     }
     revokeCurrentUrl();
+    if (shouldClearAnnotationsOnTransition(wasActive, prevKey, false, null)) {
+      clearAnnotationCanvas();
+    }
   }
 
   function decodeImageUrl(url) {
@@ -119,8 +152,17 @@
       return;
     }
     const imageKey = makeImageKey(seq, state.updated_at);
+    const shouldClearAnnotations = shouldClearAnnotationsOnTransition(
+      desiredActive,
+      latestDesiredKey,
+      true,
+      imageKey
+    );
     desiredActive = true;
     latestDesiredKey = imageKey;
+    if (shouldClearAnnotations) {
+      clearAnnotationCanvas();
+    }
     if (appliedImageKey === imageKey && imgEl && !imgEl.hidden) {
       return;
     }
@@ -204,13 +246,63 @@
     }
   }
 
+  /* ========================================================
+   * Layer 2: OBS WebSocket 注記レイヤー（完全障害分離）
+   * ======================================================== */
+  let obsClient = null;
+
+  function initAnnotationLayer() {
+    try {
+      const annotateCanvas = document.getElementById('annotate-canvas');
+      const Annotate = window.ChatCanvasAnnotate;
+      if (!annotateCanvas || !Annotate) return;
+      const annotateCtx = annotateCanvas.getContext('2d');
+      if (!annotateCtx) return;
+
+      // CDN 遮断等で OBSWebSocket または OBSWidgetsClient が利用不可なら無害に無効化
+      if (typeof window.OBSWebSocket !== 'function') return;
+      if (!window.OBSWidgetsClient || typeof window.OBSWidgetsClient.createManagedObsClient !== 'function') return;
+
+      const handleCustomEvent = (raw) => {
+        try {
+          Annotate.applyCustomEventToCanvas(
+            annotateCtx,
+            annotateCanvas.width,
+            annotateCanvas.height,
+            raw
+          );
+        } catch (_) {}
+      };
+
+      obsClient = window.OBSWidgetsClient.createManagedObsClient({
+        reconnectDelayMs: 3000,
+        setupListeners: (obs) => {
+          obs.on('CustomEvent', handleCustomEvent);
+        }
+      });
+
+      if (obsClient && typeof obsClient.connect === 'function') {
+        obsClient.connect();
+      }
+    } catch (_) {
+      // 注記レイヤー初期化失敗時は共有画像レイヤーへ影響させず黙って無効化する
+      obsClient = null;
+    }
+  }
+
   window.addEventListener('beforeunload', () => {
     closeStream();
     revokeCurrentUrl();
+    if (obsClient && typeof obsClient.disconnect === 'function') {
+      try {
+        obsClient.disconnect();
+      } catch (_) {}
+    }
   });
 
-  // 初期状態は必ず空白から開始し、サーバーへ同期する
+  // 初期状態は必ず空白から開始し、共有画像 (SSE) と注記 (OBS WS) を独立起動する
   clearDisplay();
   syncStateOnce();
   connectStream();
+  initAnnotationLayer();
 })();

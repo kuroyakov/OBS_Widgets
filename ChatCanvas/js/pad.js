@@ -15,6 +15,7 @@
     throw new Error('ChatCanvasBlur is not loaded');
   }
   const Pii = window.ChatCanvasPii || null;
+  const Annotate = window.ChatCanvasAnnotate || null;
 
   const wsHost = (location.hostname && location.hostname !== '') ? location.hostname : 'localhost';
   const OBS_CONFIG = {
@@ -23,6 +24,10 @@
     screenshotMaxWidth: 1920,
     screenshotMaxHeight: 1080,
     screenshotQuality: 90,
+    annotateAutoSyncIntervalMs: 1000,
+    annotateScreenshotMaxWidth: 960,
+    annotateScreenshotMaxHeight: 540,
+    annotateScreenshotQuality: 75,
     shareMimeType: 'image/jpeg',
     shareQuality: 0.9
   };
@@ -34,10 +39,17 @@
     filterCaptureOnly: 'chatcanvas_filter_capture_only_v1'
   };
 
+  const btnPadShare = document.getElementById('btn-pad-share');
+  const btnPadAnnotate = document.getElementById('btn-pad-annotate');
+  const shareToolsGroup = document.getElementById('share-tools-group');
+  const annotateToolsGroup = document.getElementById('annotate-tools-group');
+
   const selectSource = document.getElementById('select-source');
   const btnFavSource = document.getElementById('btn-fav-source');
   const btnFilterSource = document.getElementById('btn-filter-source');
   const btnCapture = document.getElementById('btn-capture');
+  const btnAutoSync = document.getElementById('btn-auto-sync');
+  const btnAnnotateCapture = document.getElementById('btn-annotate-capture');
   const statusPill = document.getElementById('status-pill');
   const btnApiToken = document.getElementById('btn-api-token');
 
@@ -49,6 +61,13 @@
   const btnClearBlur = document.getElementById('btn-clear-blur');
   const btnPiiCheck = document.getElementById('btn-pii-check');
   const blurCountEl = document.getElementById('blur-count');
+
+  const annotateToolBtns = Array.from(document.querySelectorAll('.btn-annotate-tool'));
+  const annotateWidthBtns = Array.from(document.querySelectorAll('.btn-width'));
+  const annotateColorBtns = Array.from(document.querySelectorAll('.color-btn'));
+  const btnAnnotateUndo = document.getElementById('btn-annotate-undo');
+  const btnAnnotateRedo = document.getElementById('btn-annotate-redo');
+  const btnAnnotateClear = document.getElementById('btn-annotate-clear');
 
   const piiBar = document.getElementById('pii-bar');
   const piiSummary = document.getElementById('pii-summary');
@@ -67,6 +86,12 @@
   const previewCanvas = document.getElementById('preview-canvas');
   const previewCtx = previewCanvas.getContext('2d');
   const emptyGuide = document.getElementById('empty-guide');
+  const annotateStage = document.getElementById('annotate-stage');
+  const annotateBgImage = document.getElementById('annotate-bg-image');
+  const annotateDrawCanvas = document.getElementById('annotate-draw-canvas');
+  const annotateDrawCtx = annotateDrawCanvas ? annotateDrawCanvas.getContext('2d') : null;
+  const annotatePreviewCanvas = document.getElementById('annotate-preview-canvas');
+  const annotatePreviewCtx = annotatePreviewCanvas ? annotatePreviewCanvas.getContext('2d') : null;
 
   const tokenModal = document.getElementById('token-modal');
   const tokenModalForm = document.getElementById('token-modal-form');
@@ -108,6 +133,29 @@
   // 公開中状態（サーバーの /api/chatcanvas/state と同期）
   let liveState = { active: false, seq: 0, width: 0, height: 0, updated_at: 0 };
   let shareStateEpoch = 0;
+
+  // 統合 pad 機能モード（既定: 'share'、?mode=annotate 時のみ 'annotate'）
+  let padMode = Annotate
+    ? Annotate.parseInitialPadMode(window.location ? window.location.search : '')
+    : 'share';
+
+  // 注記モード状態（共有モードの下書き・マスク履歴とは完全分離）
+  const annotateHistory = Annotate ? Annotate.createAnnotateHistory() : null;
+  let annotateTool = Annotate ? Annotate.TOOLS.PEN : 'pen';
+  let annotateColor = Annotate ? Annotate.DEFAULT_COLOR : '#ef4444';
+  let annotateWidth = Annotate ? Annotate.DEFAULT_WIDTH : 8;
+  let isAnnotateDrawing = false;
+  let annotateStrokePoints = [];
+  let annotateStartPoint = null;
+  let annotateLastPoint = null;
+  let isAutoSyncEnabled = true;
+  let isFetchingAnnotateScreenshot = false;
+  let annotateSharedBgKey = null;
+  let annotateSharedBgUrl = null;
+  let annotateShowingSharedBg = false;
+  let annotateBgEpoch = 0;
+  let annotatePreviewSeq = 0;
+  let lastStylusTouchTime = 0;
 
   // 非同期操作の排他・世代管理
   let isFetchingScreenshot = false;
@@ -350,6 +398,8 @@
    * UI ステータス・ボタン状態更新
    * ======================================================== */
   function updateActionButtons() {
+    const isAnnotate = padMode === 'annotate';
+    const isLive = Boolean(liveState && liveState.active);
     const hasDraft = Boolean(draftBaseImage);
     const activeHistory = getActiveHistory();
     const rectCount = activeHistory.count();
@@ -358,8 +408,53 @@
     const isUnblurredHide = hasDraft && !isReveal && blurHistories[Blur.BLUR_MODES.HIDE].count() === 0;
     const isBusy = isShareBusy || isFetchingScreenshot;
 
+    if (btnPadShare) {
+      btnPadShare.classList.toggle('active-share', !isAnnotate);
+      btnPadShare.setAttribute('aria-pressed', String(!isAnnotate));
+    }
+    if (btnPadAnnotate) {
+      btnPadAnnotate.disabled = !Annotate;
+      btnPadAnnotate.classList.toggle('active-annotate', isAnnotate);
+      btnPadAnnotate.setAttribute('aria-pressed', String(isAnnotate));
+    }
+    if (shareToolsGroup) {
+      shareToolsGroup.hidden = isAnnotate;
+    }
+    if (annotateToolsGroup) {
+      annotateToolsGroup.hidden = !isAnnotate;
+    }
     if (btnCapture) {
+      btnCapture.hidden = isAnnotate;
       btnCapture.disabled = !isConnected || !selectSource.value || isBusy;
+    }
+    if (btnAutoSync) {
+      btnAutoSync.hidden = !isAnnotate;
+      btnAutoSync.disabled = isLive;
+      const histCount = annotateHistory ? annotateHistory.count() : 0;
+      if (isLive) {
+        btnAutoSync.textContent = '🔒 共有中';
+        btnAutoSync.className = 'btn-toggle paused annotate-only-control';
+        btnAutoSync.title = '共有中は共有済み画像（マスク焼き込み済み）を背景表示します';
+      } else if (!isAutoSyncEnabled) {
+        btnAutoSync.textContent = '⏸️ 停止';
+        btnAutoSync.className = 'btn-toggle annotate-only-control';
+        btnAutoSync.title = '未共有時の背景プレビュー自動更新を再開';
+      } else if (histCount > 0) {
+        btnAutoSync.textContent = '🔒 ロック';
+        btnAutoSync.className = 'btn-toggle paused annotate-only-control';
+        btnAutoSync.title = '注記があるため背景更新を一時停止中（全消去で再開）';
+      } else {
+        btnAutoSync.textContent = '🔄 自動';
+        btnAutoSync.className = 'btn-toggle active annotate-only-control';
+        btnAutoSync.title = '未共有時の背景プレビュー自動更新を停止';
+      }
+    }
+    if (btnAnnotateCapture) {
+      btnAnnotateCapture.hidden = !isAnnotate;
+      btnAnnotateCapture.disabled = isLive || !isConnected || !selectSource.value || isFetchingAnnotateScreenshot;
+      btnAnnotateCapture.title = isLive
+        ? '共有中は共有済み画像が背景に表示されます'
+        : '背景プレビューを今すぐ手動更新（未共有時のみ）';
     }
     if (btnModeHide) {
       btnModeHide.disabled = isBusy;
@@ -399,6 +494,16 @@
       btnPiiCheck.classList.toggle('has-strong', !isOcrRunning && piiOverlayVisible && piiStrongCount > 0);
       btnPiiCheck.textContent = isOcrRunning ? '🔍 解析中' : '🔍 確認';
     }
+    if (btnAnnotateUndo) {
+      btnAnnotateUndo.disabled = !annotateHistory || !annotateHistory.canUndo();
+    }
+    if (btnAnnotateRedo) {
+      btnAnnotateRedo.disabled = !annotateHistory || !annotateHistory.canRedo();
+    }
+    if (btnAnnotateClear) {
+      // リロード直後や別端末の注記を緊急消去できるよう、OBS 接続中は履歴 0 件でも押下可能にする
+      btnAnnotateClear.disabled = !Annotate || !annotateHistory || (!isConnected && annotateHistory.count() === 0);
+    }
     updatePiiBar();
     if (blurCountEl) {
       if (isReveal) {
@@ -413,14 +518,14 @@
       blurCountEl.classList.toggle('warn', isUnblurredHide);
     }
     if (shareStatusPill) {
-      const isLive = Boolean(liveState && liveState.active);
-      shareStatusPill.textContent = isLive ? '配信中（共有中）' : '未共有';
+      shareStatusPill.textContent = isLive ? '共有中' : '未共有';
       shareStatusPill.classList.toggle('live', isLive);
     }
     if (draftDirtyBadge) {
-      draftDirtyBadge.hidden = !(hasDraft && draftDirty);
+      draftDirtyBadge.hidden = isAnnotate || !(hasDraft && draftDirty);
     }
     if (btnShare) {
+      btnShare.hidden = isAnnotate;
       btnShare.disabled = !hasDraft || revealEmpty || isBusy;
       btnShare.classList.toggle('warn-unblurred', isUnblurredHide);
       btnShare.textContent = isUnblurredHide ? '⚠️ 無加工' : '📺 共有';
@@ -433,7 +538,7 @@
       }
     }
     if (btnUnshare) {
-      btnUnshare.disabled = !(liveState && liveState.active) || isShareBusy;
+      btnUnshare.disabled = !isLive || isShareBusy;
     }
   }
 
@@ -480,7 +585,7 @@
     if (!piiBar) return;
     const hasDraft = Boolean(draftBaseImage);
     const hasDisplayableState = isOcrRunning || Boolean(piiErrorMessage) || piiHasResult;
-    const shouldShow = hasDraft && piiOverlayVisible && hasDisplayableState;
+    const shouldShow = padMode === 'share' && hasDraft && piiOverlayVisible && hasDisplayableState;
     piiBar.hidden = !shouldShow;
     if (!shouldShow) {
       piiBar.classList.remove('has-strong', 'has-error');
@@ -636,6 +741,19 @@
   }
 
   function renderPreview() {
+    if (padMode === 'annotate') {
+      if (canvasStage) canvasStage.hidden = true;
+      if (emptyGuide) emptyGuide.hidden = true;
+      if (annotateStage) annotateStage.hidden = false;
+      updatePiiBar();
+      layoutAnnotateStage();
+      redrawAnnotateCanvas();
+      updateActionButtons();
+      return;
+    }
+
+    if (annotateStage) annotateStage.hidden = true;
+
     if (!draftBaseImage) {
       if (canvasStage) canvasStage.hidden = true;
       if (emptyGuide) emptyGuide.hidden = false;
@@ -697,7 +815,9 @@
   }
 
   window.addEventListener('resize', () => {
-    if (draftBaseImage) {
+    if (padMode === 'annotate') {
+      layoutAnnotateStage();
+    } else if (draftBaseImage) {
       layoutStage();
     }
   });
@@ -1191,6 +1311,7 @@
   }
 
   window.addEventListener('beforeunload', () => {
+    revokeAnnotateSharedBgUrl();
     if (tesseractWorkerInstance && typeof tesseractWorkerInstance.terminate === 'function') {
       try {
         tesseractWorkerInstance.terminate();
@@ -1198,6 +1319,556 @@
       tesseractWorkerInstance = null;
     }
   });
+
+  /* ========================================================
+   * 注記モード（ChatCanvasAnnotate 連携・16:9 ステージ・生キャプチャ隔離）
+   * ======================================================== */
+  function sendAnnotateEvent(rawPayload) {
+    if (!Annotate || !isConnected || !obs) return;
+    const safePayload = Annotate.validateCustomEventPayload(rawPayload);
+    if (!safePayload) return;
+    obs.call('BroadcastCustomEvent', { eventData: safePayload }).catch(() => {});
+  }
+
+  function syncAnnotateHistoryToOBS() {
+    if (!Annotate || !annotateHistory) return;
+    sendAnnotateEvent(Annotate.buildSyncHistoryPayload(annotateHistory.getItems()));
+  }
+
+  function redrawAnnotateCanvas() {
+    if (!Annotate || !annotateDrawCanvas || !annotateDrawCtx || !annotateHistory) return;
+    if (annotatePreviewCtx && annotatePreviewCanvas) {
+      annotatePreviewCtx.clearRect(0, 0, annotatePreviewCanvas.width, annotatePreviewCanvas.height);
+    }
+    Annotate.renderAnnotateHistory(
+      annotateDrawCtx,
+      annotateDrawCanvas.width,
+      annotateDrawCanvas.height,
+      annotateHistory.getItems()
+    );
+  }
+
+  function layoutAnnotateStage() {
+    if (!Annotate || !canvasContainer || !annotateStage) return;
+    const style = window.getComputedStyle(canvasContainer);
+    const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const availW = Math.max(1, canvasContainer.clientWidth - padX);
+    const availH = Math.max(1, canvasContainer.clientHeight - padY);
+    const dims = Annotate.computeStageLayout(availW, availH, 16, 9);
+    annotateStage.style.width = `${dims.width}px`;
+    annotateStage.style.height = `${dims.height}px`;
+  }
+
+  function cancelAnnotateStroke({ syncOverlay = true } = {}) {
+    const hadStroke = isAnnotateDrawing || annotateStrokePoints.length > 0 || annotateStartPoint !== null;
+    isAnnotateDrawing = false;
+    annotateStrokePoints = [];
+    annotateStartPoint = null;
+    annotateLastPoint = null;
+    if (annotatePreviewCtx && annotatePreviewCanvas) {
+      annotatePreviewCtx.clearRect(0, 0, annotatePreviewCanvas.width, annotatePreviewCanvas.height);
+    }
+    if (hadStroke) {
+      // ペン描画途中でキャンセルされた場合は確定済み履歴のみへ巻き戻し、OBS Overlay 側とも整合させる
+      redrawAnnotateCanvas();
+      if (syncOverlay) {
+        syncAnnotateHistoryToOBS();
+      }
+    }
+    return hadStroke;
+  }
+
+  function clearAnnotateLayer({ broadcast = true } = {}) {
+    if (!Annotate || !annotateHistory) return;
+    cancelAnnotateStroke({ syncOverlay: false });
+    annotateHistory.clear();
+    redrawAnnotateCanvas();
+    if (broadcast) {
+      sendAnnotateEvent(Annotate.buildClearPayload());
+    }
+    updateActionButtons();
+  }
+
+  function revokeAnnotateSharedBgUrl() {
+    if (annotateSharedBgUrl) {
+      try {
+        URL.revokeObjectURL(annotateSharedBgUrl);
+      } catch (_) {}
+      annotateSharedBgUrl = null;
+    }
+    annotateSharedBgKey = null;
+  }
+
+  function makeLiveImageKey(state) {
+    if (!state || !state.active) return '';
+    return `${state.seq || 0}:${state.updated_at || ''}`;
+  }
+
+  async function syncAnnotateBackground() {
+    if (!annotateBgImage) return;
+    const isLive = Boolean(liveState && liveState.active);
+    const myEpoch = ++annotateBgEpoch;
+
+    if (!isLive) {
+      const wasShared = annotateShowingSharedBg;
+      annotateShowingSharedBg = false;
+      revokeAnnotateSharedBgUrl();
+      if (wasShared) {
+        annotateBgImage.hidden = true;
+        annotateBgImage.removeAttribute('src');
+        if (
+          padMode === 'annotate' &&
+          Annotate &&
+          annotateHistory &&
+          Annotate.shouldRunAnnotateAutoSync({
+            padMode,
+            liveActive: false,
+            isAutoSyncEnabled,
+            documentHidden: document.hidden,
+            isDrawing: isAnnotateDrawing,
+            historyCount: annotateHistory.count(),
+            isConnected,
+            hasSource: Boolean(selectSource.value),
+            isFetchingScreenshot: isFetchingAnnotateScreenshot
+          })
+        ) {
+          fetchAnnotatePreviewScreenshot();
+        }
+      }
+      return;
+    }
+
+    // 共有中 (liveState.active === true): 注記モードの背景は必ず共有済み（マスク焼き込み済み）画像のみ
+    const desiredKey = makeLiveImageKey(liveState);
+    if (annotateShowingSharedBg && annotateSharedBgKey === desiredKey && annotateSharedBgUrl) {
+      annotateBgImage.hidden = false;
+      return;
+    }
+
+    // 未共有のライブプレビュー表示が残らないよう即座に隠してから共有画像を読み込む
+    annotateShowingSharedBg = true;
+    annotateBgImage.hidden = true;
+    annotateBgImage.removeAttribute('src');
+
+    const qs = `seq=${encodeURIComponent(String(liveState.seq || 0))}&t=${encodeURIComponent(String(liveState.updated_at || ''))}`;
+    let blobUrl = null;
+    try {
+      const res = await fetch(`/api/chatcanvas/image?${qs}`, { cache: 'no-store' });
+      if (myEpoch !== annotateBgEpoch || !(liveState && liveState.active)) return;
+      if (!res.ok) return;
+      const blob = await res.blob();
+      if (myEpoch !== annotateBgEpoch || !(liveState && liveState.active)) return;
+      blobUrl = URL.createObjectURL(blob);
+      await loadImageElement(blobUrl);
+      if (myEpoch !== annotateBgEpoch || !(liveState && liveState.active)) {
+        try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+        return;
+      }
+      const prevUrl = annotateSharedBgUrl;
+      annotateSharedBgUrl = blobUrl;
+      annotateSharedBgKey = desiredKey;
+      blobUrl = null;
+      annotateBgImage.src = annotateSharedBgUrl;
+      annotateBgImage.hidden = false;
+      if (prevUrl) {
+        try { URL.revokeObjectURL(prevUrl); } catch (_) {}
+      }
+    } catch (_) {
+      if (blobUrl) {
+        try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+      }
+    }
+  }
+
+  async function fetchAnnotatePreviewScreenshot() {
+    // 共有モード中または共有中は注記用ライブプレビューを取得しない
+    if (padMode !== 'annotate') return;
+    if (liveState && liveState.active) return;
+    if (!isConnected || !obs || !annotateBgImage) return;
+    const targetSource = selectSource.value;
+    if (!targetSource || isFetchingAnnotateScreenshot) return;
+
+    isFetchingAnnotateScreenshot = true;
+    const myPreviewSeq = ++annotatePreviewSeq;
+    updateActionButtons();
+
+    try {
+      const res = await obs.call('GetSourceScreenshot', {
+        sourceName: targetSource,
+        imageFormat: 'jpeg',
+        imageWidth: OBS_CONFIG.annotateScreenshotMaxWidth,
+        imageHeight: OBS_CONFIG.annotateScreenshotMaxHeight,
+        imageCompressionQuality: OBS_CONFIG.annotateScreenshotQuality
+      });
+      if (
+        myPreviewSeq !== annotatePreviewSeq ||
+        padMode !== 'annotate' ||
+        (liveState && liveState.active)
+      ) {
+        return;
+      }
+      if (res && res.imageData) {
+        annotateShowingSharedBg = false;
+        annotateBgImage.src = res.imageData;
+        annotateBgImage.hidden = false;
+      }
+    } catch (_) {
+      // 自動更新での一時的な取得失敗は無害に無視する
+    } finally {
+      isFetchingAnnotateScreenshot = false;
+      updateActionButtons();
+    }
+  }
+
+  setInterval(() => {
+    if (!Annotate || !annotateHistory) return;
+    if (
+      Annotate.shouldRunAnnotateAutoSync({
+        padMode,
+        liveActive: Boolean(liveState && liveState.active),
+        isAutoSyncEnabled,
+        documentHidden: document.hidden,
+        isDrawing: isAnnotateDrawing,
+        historyCount: annotateHistory.count(),
+        isConnected,
+        hasSource: Boolean(selectSource.value),
+        isFetchingScreenshot: isFetchingAnnotateScreenshot
+      })
+    ) {
+      fetchAnnotatePreviewScreenshot();
+    }
+  }, OBS_CONFIG.annotateAutoSyncIntervalMs);
+
+  function getStylusTouch(touchList) {
+    if (!touchList) return null;
+    for (let i = 0; i < touchList.length; i++) {
+      const t = touchList.item(i);
+      if (t && t.touchType === 'stylus') {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  function getAnnotateCoords(clientX, clientY) {
+    if (!Annotate || !annotateDrawCanvas) return null;
+    return Annotate.clientToNormalizedStage(
+      clientX,
+      clientY,
+      annotateDrawCanvas.getBoundingClientRect(),
+      annotateDrawCanvas.width,
+      annotateDrawCanvas.height
+    );
+  }
+
+  function startAnnotateStroke(pt) {
+    if (!Annotate || !annotateDrawCtx || !pt) return;
+    isAnnotateDrawing = true;
+    annotateStartPoint = pt;
+    annotateLastPoint = pt;
+    annotateStrokePoints = [{ normX: pt.normX, normY: pt.normY }];
+  }
+
+  function moveAnnotateStroke(pt) {
+    if (!isAnnotateDrawing || !Annotate || !annotateDrawCtx || !pt) return;
+
+    if (annotateTool === Annotate.TOOLS.PEN) {
+      if (annotateLastPoint) {
+        Annotate.drawPenSegment(
+          annotateDrawCtx,
+          annotateLastPoint.pxX,
+          annotateLastPoint.pxY,
+          pt.pxX,
+          pt.pxY,
+          annotateColor,
+          annotateWidth
+        );
+        sendAnnotateEvent(
+          Annotate.buildDrawLinePayload(
+            annotateLastPoint.normX,
+            annotateLastPoint.normY,
+            pt.normX,
+            pt.normY,
+            annotateColor,
+            annotateWidth
+          )
+        );
+      }
+      annotateStrokePoints.push({ normX: pt.normX, normY: pt.normY });
+      annotateLastPoint = pt;
+    } else if (annotateStartPoint && annotatePreviewCtx && annotatePreviewCanvas) {
+      annotatePreviewCtx.clearRect(0, 0, annotatePreviewCanvas.width, annotatePreviewCanvas.height);
+      if (annotateTool === Annotate.TOOLS.ARROW) {
+        Annotate.drawArrow(
+          annotatePreviewCtx,
+          annotateStartPoint.pxX,
+          annotateStartPoint.pxY,
+          pt.pxX,
+          pt.pxY,
+          annotateColor,
+          annotateWidth
+        );
+      } else if (annotateTool === Annotate.TOOLS.RECT) {
+        Annotate.drawRect(
+          annotatePreviewCtx,
+          annotateStartPoint.pxX,
+          annotateStartPoint.pxY,
+          pt.pxX,
+          pt.pxY,
+          annotateColor,
+          annotateWidth
+        );
+      } else if (annotateTool === Annotate.TOOLS.ELLIPSE) {
+        Annotate.drawEllipse(
+          annotatePreviewCtx,
+          annotateStartPoint.pxX,
+          annotateStartPoint.pxY,
+          pt.pxX,
+          pt.pxY,
+          annotateColor,
+          annotateWidth
+        );
+      }
+    }
+  }
+
+  function endAnnotateStroke(pt) {
+    if (!isAnnotateDrawing || !Annotate || !annotateHistory) return;
+    isAnnotateDrawing = false;
+
+    const endPt = pt || annotateLastPoint;
+    if (annotatePreviewCtx && annotatePreviewCanvas) {
+      annotatePreviewCtx.clearRect(0, 0, annotatePreviewCanvas.width, annotatePreviewCanvas.height);
+    }
+
+    let pushed = false;
+    if (annotateTool === Annotate.TOOLS.PEN) {
+      if (endPt) {
+        annotateStrokePoints.push({ normX: endPt.normX, normY: endPt.normY });
+      }
+      pushed = annotateHistory.push({
+        type: Annotate.TOOLS.PEN,
+        color: annotateColor,
+        width: annotateWidth,
+        points: annotateStrokePoints
+      });
+    } else if (annotateStartPoint && endPt) {
+      pushed = annotateHistory.push({
+        type: annotateTool,
+        color: annotateColor,
+        width: annotateWidth,
+        x1: annotateStartPoint.normX,
+        y1: annotateStartPoint.normY,
+        x2: endPt.normX,
+        y2: endPt.normY
+      });
+    }
+
+    annotateStrokePoints = [];
+    annotateStartPoint = null;
+    annotateLastPoint = null;
+
+    redrawAnnotateCanvas();
+    if (pushed) {
+      syncAnnotateHistoryToOBS();
+    }
+    updateActionButtons();
+  }
+
+  if (annotateDrawCanvas) {
+    // iPad Apple Pencil（スタイラス限定・パームリジェクション）
+    annotateDrawCanvas.addEventListener('touchstart', (e) => {
+      if (padMode !== 'annotate') return;
+      const stylus = getStylusTouch(e.touches);
+      if (!stylus) return;
+      lastStylusTouchTime = Date.now();
+      e.preventDefault();
+      if (isAnnotateDrawing) {
+        endAnnotateStroke(annotateLastPoint);
+      }
+      const pt = getAnnotateCoords(stylus.clientX, stylus.clientY);
+      if (pt) startAnnotateStroke(pt);
+    }, { passive: false });
+
+    annotateDrawCanvas.addEventListener('touchmove', (e) => {
+      if (padMode !== 'annotate' || !isAnnotateDrawing) return;
+      const stylus = getStylusTouch(e.touches);
+      if (!stylus) return;
+      lastStylusTouchTime = Date.now();
+      e.preventDefault();
+      const pt = getAnnotateCoords(stylus.clientX, stylus.clientY);
+      if (pt) moveAnnotateStroke(pt);
+    }, { passive: false });
+
+    annotateDrawCanvas.addEventListener('touchend', (e) => {
+      if (padMode !== 'annotate' || !isAnnotateDrawing) return;
+      lastStylusTouchTime = Date.now();
+      const stylus = getStylusTouch(e.changedTouches);
+      const pt = stylus ? getAnnotateCoords(stylus.clientX, stylus.clientY) : annotateLastPoint;
+      endAnnotateStroke(pt);
+    }, { passive: false });
+
+    annotateDrawCanvas.addEventListener('touchcancel', () => {
+      if (isAnnotateDrawing) {
+        cancelAnnotateStroke();
+      }
+    });
+
+    // PC マウス操作
+    annotateDrawCanvas.addEventListener('mousedown', (e) => {
+      if (padMode !== 'annotate' || e.button !== 0) return;
+      if (Date.now() - lastStylusTouchTime < 500) return;
+      const pt = getAnnotateCoords(e.clientX, e.clientY);
+      if (pt) startAnnotateStroke(pt);
+    });
+  }
+
+  window.addEventListener('mousemove', (e) => {
+    if (padMode !== 'annotate' || !isAnnotateDrawing) return;
+    if (Date.now() - lastStylusTouchTime < 500) return;
+    const pt = getAnnotateCoords(e.clientX, e.clientY);
+    if (pt) moveAnnotateStroke(pt);
+  });
+
+  window.addEventListener('mouseup', (e) => {
+    if (padMode !== 'annotate' || !isAnnotateDrawing) return;
+    if (Date.now() - lastStylusTouchTime < 500) return;
+    const pt = getAnnotateCoords(e.clientX, e.clientY);
+    endAnnotateStroke(pt);
+  });
+
+  function setAnnotateTool(nextTool) {
+    if (!Annotate || !Annotate.ALLOWED_TOOLS.includes(nextTool)) return;
+    cancelAnnotateStroke();
+    annotateTool = nextTool;
+    annotateToolBtns.forEach((btn) => {
+      const active = btn.dataset.tool === nextTool;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  annotateToolBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setAnnotateTool(btn.dataset.tool);
+    });
+  });
+
+  annotateWidthBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!Annotate) return;
+      annotateWidth = Annotate.sanitizeWidth(Number(btn.dataset.width));
+      annotateWidthBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+    });
+  });
+
+  annotateColorBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!Annotate) return;
+      annotateColor = Annotate.sanitizeColor(btn.dataset.color);
+      annotateColorBtns.forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+    });
+  });
+
+  if (btnAnnotateUndo) {
+    btnAnnotateUndo.addEventListener('click', () => {
+      if (!annotateHistory) return;
+      cancelAnnotateStroke();
+      if (annotateHistory.undo()) {
+        redrawAnnotateCanvas();
+        syncAnnotateHistoryToOBS();
+        updateActionButtons();
+      }
+    });
+  }
+
+  if (btnAnnotateRedo) {
+    btnAnnotateRedo.addEventListener('click', () => {
+      if (!annotateHistory) return;
+      cancelAnnotateStroke();
+      if (annotateHistory.redo()) {
+        redrawAnnotateCanvas();
+        syncAnnotateHistoryToOBS();
+        updateActionButtons();
+      }
+    });
+  }
+
+  if (btnAnnotateClear) {
+    btnAnnotateClear.addEventListener('click', () => {
+      clearAnnotateLayer({ broadcast: true });
+      if (
+        !(liveState && liveState.active) &&
+        isAutoSyncEnabled &&
+        padMode === 'annotate'
+      ) {
+        fetchAnnotatePreviewScreenshot();
+      }
+    });
+  }
+
+  if (btnAutoSync) {
+    btnAutoSync.addEventListener('click', () => {
+      if (liveState && liveState.active) return;
+      isAutoSyncEnabled = !isAutoSyncEnabled;
+      updateActionButtons();
+      if (
+        isAutoSyncEnabled &&
+        annotateHistory &&
+        annotateHistory.count() === 0 &&
+        padMode === 'annotate'
+      ) {
+        fetchAnnotatePreviewScreenshot();
+      }
+    });
+  }
+
+  if (btnAnnotateCapture) {
+    btnAnnotateCapture.addEventListener('click', () => {
+      fetchAnnotatePreviewScreenshot();
+    });
+  }
+
+  function setPadMode(nextMode) {
+    if (!Annotate) return;
+    if (nextMode !== Annotate.PAD_MODES.SHARE && nextMode !== Annotate.PAD_MODES.ANNOTATE) return;
+    if (nextMode === padMode) return;
+
+    // 進行中操作を安全にキャンセルし、別モードへのリスナー・未確定描画漏れを防ぐ
+    cancelActiveDrag();
+    cancelAnnotateStroke();
+    padMode = nextMode;
+    renderPreview();
+
+    if (padMode === Annotate.PAD_MODES.ANNOTATE) {
+      fetchServerShareState();
+      syncAnnotateBackground();
+      if (
+        !(liveState && liveState.active) &&
+        isAutoSyncEnabled &&
+        annotateHistory &&
+        annotateHistory.count() === 0 &&
+        annotateBgImage &&
+        !annotateBgImage.getAttribute('src')
+      ) {
+        fetchAnnotatePreviewScreenshot();
+      }
+    }
+  }
+
+  if (btnPadShare) {
+    btnPadShare.addEventListener('click', () => setPadMode('share'));
+  }
+  if (btnPadAnnotate) {
+    btnPadAnnotate.addEventListener('click', () => setPadMode('annotate'));
+  }
 
   /* ========================================================
    * 共有 / 共有解除（焼き込み済み合成 Canvas のみ送信）
@@ -1222,6 +1893,7 @@
       if (data && typeof data === 'object') {
         liveState = data;
         updateActionButtons();
+        syncAnnotateBackground();
       }
     } catch (_) {}
   }
@@ -1284,6 +1956,9 @@
       if (draftRevision === sharedRevision) {
         draftDirty = false;
       }
+      // 別画像への再共有時に旧注記が残存しないよう注記レイヤーを連動クリアする (REQ-06 / A9)
+      clearAnnotateLayer({ broadcast: true });
+      syncAnnotateBackground();
       showNotice('マスク焼き込み済みの画像を配信（overlay）へ共有しました。', 'success');
     } catch (_) {
       showNotice('共有の送信に失敗しました。サーバー接続を確認してください。', 'error');
@@ -1327,7 +2002,10 @@
       if (draftBaseImage) {
         draftDirty = true;
       }
-      showNotice('共有を解除し、配信（overlay）を空白に戻しました。', 'info');
+      // 緊急共有解除時は注記レイヤーも同時クリアする (Fail-Closed, REQ-06 / A3)
+      clearAnnotateLayer({ broadcast: true });
+      syncAnnotateBackground();
+      showNotice('共有を解除し、配信（overlay）の共有画像と注記を消去しました。', 'info');
     } catch (_) {
       showNotice('共有解除の送信に失敗しました。サーバー接続を確認してください。', 'error');
     } finally {
@@ -1415,6 +2093,24 @@
       if (res && Array.isArray(res.inputs)) {
         populateSourceDropdown(res.inputs);
       }
+      if (
+        padMode === 'annotate' &&
+        Annotate &&
+        annotateHistory &&
+        Annotate.shouldRunAnnotateAutoSync({
+          padMode,
+          liveActive: Boolean(liveState && liveState.active),
+          isAutoSyncEnabled,
+          documentHidden: document.hidden,
+          isDrawing: isAnnotateDrawing,
+          historyCount: annotateHistory.count(),
+          isConnected,
+          hasSource: Boolean(selectSource.value),
+          isFetchingScreenshot: isFetchingAnnotateScreenshot
+        })
+      ) {
+        fetchAnnotatePreviewScreenshot();
+      }
     },
     onDisconnected: (err) => {
       isConnected = false;
@@ -1461,11 +2157,15 @@
   }
 
   selectSource.addEventListener('change', () => {
+    cancelAnnotateStroke();
     if (selectSource.value) {
       try {
         localStorage.setItem(SOURCE_STORAGE_KEYS.selected, selectSource.value);
       } catch (_) {}
       updateSourceFilterUI();
+      if (padMode === 'annotate' && !(liveState && liveState.active)) {
+        fetchAnnotatePreviewScreenshot();
+      }
     }
   });
 
@@ -1496,13 +2196,18 @@
     fetchServerShareState();
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
+    if (document.hidden) {
+      if (cancelActiveDrag()) {
+        renderPreview();
+      }
+      cancelAnnotateStroke();
+    } else {
       fetchServerShareState();
     }
   });
 
-  // 初期化: サーバーの公開状態を取得し、OBS へ接続する（自動キャプチャは行わない）
-  updateActionButtons();
+  // 初期化: サーバーの公開状態を取得し、OBS へ接続する（共有モードでは自動キャプチャを行わない）
+  renderPreview();
   fetchServerShareState();
   obsClient.connect();
 })();

@@ -132,7 +132,7 @@ PACKAGE_SPECS = {
             },
             {
                 "path": "ChatCanvas/overlay.html",
-                "selectors": ["#stage", "#shared-image"],
+                "selectors": ["#stage", "#shared-image", "#annotate-canvas"],
             },
         ],
     },

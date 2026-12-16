@@ -3,27 +3,37 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>ChatCanvas（確認付き画面共有）</title>
+  <title>安心画面共有＋注記（ChatCanvas）</title>
   <script src="https://cdn.jsdelivr.net/npm/obs-websocket-js@5.0.8/dist/obs-ws.global.js" integrity="sha384-lY77rD++w3IGkFCrXckuC7IRv29rr92Bx9Ofo6vqsf4y3mFyPzWbHmNkCo5I3hbe" crossorigin="anonymous"></script>
   <link rel="stylesheet" href="css/pad.css">
 </head>
 <body>
 
   <header id="toolbar">
-    <!-- 1. OBS ソース選択・手動キャプチャ -->
+    <!-- 0. 機能モード切替（共有 / 注記） -->
+    <div class="tool-group">
+      <div id="pad-mode-segment" class="mode-segment pad-mode-segment" role="group" aria-label="機能モード">
+        <button id="btn-pad-share" type="button" class="btn-mode active-share" data-pad-mode="share" aria-pressed="true" title="共有モード: OBS ソースを手動キャプチャしてマスク加工・承認共有します">共有</button>
+        <button id="btn-pad-annotate" type="button" class="btn-mode" data-pad-mode="annotate" aria-pressed="false" title="注記モード: ペン・矢印・図形でオーバーレイへリアルタイム注記します">注記</button>
+      </div>
+    </div>
+
+    <!-- 1. OBS ソース選択・キャプチャ -->
     <div class="tool-group">
       <select id="select-source" title="キャプチャする OBS ソースを選択">
         <option value="">ソース取得中...</option>
       </select>
       <button id="btn-fav-source" type="button" class="btn-toggle" title="選択中のソースをお気に入り(★)にピン留め/解除">☆</button>
       <button id="btn-filter-source" type="button" class="btn-toggle active" title="映像キャプチャ＆お気に入りのみ表示 / 全ソース表示を切替">🎯 映像のみ</button>
-      <button id="btn-capture" type="button" class="btn-capture" title="選択中のソースを手動キャプチャ（配信にはまだ出ません）" disabled>📸 キャプチャ</button>
+      <button id="btn-capture" type="button" class="btn-capture share-only-control" title="選択中のソースを手動キャプチャ（配信にはまだ出ません）" disabled>📸 取得</button>
+      <button id="btn-auto-sync" type="button" class="btn-toggle active annotate-only-control" title="未共有時の背景プレビュー自動更新を切替" hidden>🔄 自動</button>
+      <button id="btn-annotate-capture" type="button" class="btn-icon annotate-only-control" title="背景プレビューを今すぐ手動更新（未共有時のみ）" aria-label="背景プレビューを手動更新" hidden disabled>📸</button>
       <div id="status-pill">未接続</div>
       <button id="btn-api-token" type="button" title="API トークン設定">🔑</button>
     </div>
 
-    <!-- 2. ボカシ・塗りつぶし編集（ドラッグで矩形指定） -->
-    <div class="tool-group">
+    <!-- 2A. 共有モード専用: ボカシ・塗りつぶし編集（ドラッグで矩形指定） -->
+    <div id="share-tools-group" class="tool-group">
       <div id="mode-segment" class="mode-segment" role="group" aria-label="ボカシモード">
         <button id="btn-mode-hide" type="button" class="btn-mode" data-mode="hide" aria-pressed="false" title="隠すモード: 選択した矩形内を選択方式（モザイク / ブラー / 単色）で隠します">隠す</button>
         <button id="btn-mode-reveal" type="button" class="btn-mode active-reveal" data-mode="reveal" aria-pressed="true" title="見せるモード: 選択した矩形内のみ表示し、それ以外を選択方式（モザイク / ブラー / 単色）で全面マスクします">見せる</button>
@@ -33,19 +43,40 @@
         <option value="blur">ブラー</option>
         <option value="solid">単色</option>
       </select>
-      <button id="btn-undo" type="button" class="btn-icon" title="直前の操作を元に戻す" aria-label="直前の操作を元に戻す" disabled>↩️</button>
-      <button id="btn-redo" type="button" class="btn-icon" title="元に戻した操作をやり直す" aria-label="元に戻した操作をやり直す" disabled>↪️</button>
+      <button id="btn-undo" type="button" class="btn-icon" title="直前のマスク操作を元に戻す" aria-label="直前のマスク操作を元に戻す" disabled>↩️</button>
+      <button id="btn-redo" type="button" class="btn-icon" title="元に戻したマスク操作をやり直す" aria-label="元に戻したマスク操作をやり直す" disabled>↪️</button>
       <button id="btn-clear-blur" type="button" class="btn-icon" title="下書きの表示領域をすべて解除" aria-label="下書きの表示領域をすべて解除" disabled>🧹</button>
       <button id="btn-pii-check" type="button" class="btn-pii" title="編集ブラウザ内で個人情報の候補をチェック（初回は OCR ライブラリを読み込みます）" disabled>🔍 確認</button>
       <span id="blur-count" class="meta-badge" title="見せる矩形数（1 個以上選択するまで共有できません）">見せる: 0</span>
     </div>
 
-    <!-- 3. 共有・共有解除（配信への反映はここだけ） -->
-    <div class="tool-group share-group">
+    <!-- 2B. 注記モード専用: ペン・図形・太さ・色・注記履歴 -->
+    <div id="annotate-tools-group" class="tool-group" hidden>
+      <button id="tool-pen" type="button" class="btn-toggle btn-icon btn-annotate-tool active" data-tool="pen" aria-pressed="true" title="フリーハンド（ペン）">✏️</button>
+      <button id="tool-arrow" type="button" class="btn-toggle btn-icon btn-annotate-tool" data-tool="arrow" aria-pressed="false" title="矢印">➔</button>
+      <button id="tool-rect" type="button" class="btn-toggle btn-icon btn-annotate-tool" data-tool="rect" aria-pressed="false" title="四角">□</button>
+      <button id="tool-ellipse" type="button" class="btn-toggle btn-icon btn-annotate-tool" data-tool="ellipse" aria-pressed="false" title="丸・楕円">○</button>
+      <span class="tool-sep" aria-hidden="true"></span>
+      <button type="button" class="btn-toggle btn-width" data-width="4" aria-pressed="false" title="細い線">細</button>
+      <button type="button" class="btn-toggle btn-width active" data-width="8" aria-pressed="true" title="中くらいの線">中</button>
+      <button type="button" class="btn-toggle btn-width" data-width="14" aria-pressed="false" title="太い線">太</button>
+      <span class="tool-sep" aria-hidden="true"></span>
+      <button type="button" class="color-btn active" data-color="#ef4444" aria-label="赤" title="赤" style="background:#ef4444;"></button>
+      <button type="button" class="color-btn" data-color="#facc15" aria-label="黄" title="黄" style="background:#facc15;"></button>
+      <button type="button" class="color-btn" data-color="#06b6d4" aria-label="水色" title="水色" style="background:#06b6d4;"></button>
+      <button type="button" class="color-btn" data-color="#ffffff" aria-label="白" title="白" style="background:#ffffff;"></button>
+      <span class="tool-sep" aria-hidden="true"></span>
+      <button id="btn-annotate-undo" type="button" class="btn-icon" title="注記を元に戻す" aria-label="注記を元に戻す" disabled>↩️</button>
+      <button id="btn-annotate-redo" type="button" class="btn-icon" title="注記をやり直す" aria-label="注記をやり直す" disabled>↪️</button>
+      <button id="btn-annotate-clear" type="button" class="btn-icon" title="注記を全消去" aria-label="注記を全消去" disabled>🗑️</button>
+    </div>
+
+    <!-- 3. 共有・緊急共有解除（共有解除は注記モード中でも常時 1 タップ実行可能） -->
+    <div id="share-actions-group" class="tool-group share-group">
       <span id="share-status-pill" class="share-pill">未共有</span>
-      <span id="draft-dirty-badge" class="dirty-badge" title="共有後にマスク設定またはキャプチャが変更されています" hidden>未反映あり</span>
-      <button id="btn-share" type="button" class="btn-share" title="マスク焼き込み済みの画像を配信（overlay）に反映" disabled>📺 共有</button>
-      <button id="btn-unshare" type="button" class="btn-unshare" title="配信（overlay）を空白に戻す（下書きは残ります）" disabled>🚫 共有解除</button>
+      <span id="draft-dirty-badge" class="dirty-badge share-only-control" title="共有後にマスク設定またはキャプチャが変更されています" hidden>未反映</span>
+      <button id="btn-share" type="button" class="btn-share share-only-control" title="マスク焼き込み済みの画像を配信（overlay）に反映" disabled>📺 共有</button>
+      <button id="btn-unshare" type="button" class="btn-unshare" title="配信（overlay）の共有画像と注記を即時消去します（下書きは残ります）" disabled>🚫 共有解除</button>
     </div>
   </header>
 
@@ -67,12 +98,17 @@
       <canvas id="preview-canvas"></canvas>
     </div>
     <div id="empty-guide">
-      <p class="guide-title">確認付き画面共有（ChatCanvas）</p>
+      <p class="guide-title">安心画面共有＋注記（ChatCanvas）</p>
       <p class="guide-desc">
-        1. 上のメニューから OBS ソースを選び「📸 キャプチャ」を押します（この時点では配信に出ません）。<br>
+        1. 上のメニューから OBS ソースを選び「📸 取得」を押します（この時点では配信に出ません）。<br>
         2. 既定の「見せる」モードでは、プレビューを見ながら見せたい部分をドラッグで選択します（1 個以上選択すると外側が選択方式（モザイク / ブラー / 単色）でマスクされ共有可能になります）。「隠す」モードに切り替えると、隠したい部分をドラッグでマスクできます。<br>
-        3. 確認できたら「📺 共有」を押すと、マスク焼き込み済みの画像だけが overlay に表示されます。
+        3. 確認できたら「📺 共有」を押すと、マスク焼き込み済みの画像だけが overlay に表示されます。共有後は左上の「注記」モードへ切り替えてペン・矢印・図形を重ね書きできます。
       </p>
+    </div>
+    <div id="annotate-stage" hidden>
+      <img id="annotate-bg-image" alt="" hidden>
+      <canvas id="annotate-draw-canvas" width="1920" height="1080"></canvas>
+      <canvas id="annotate-preview-canvas" width="1920" height="1080"></canvas>
     </div>
   </main>
 
@@ -98,6 +134,7 @@
   <script src="../shared/page-ready.js"></script>
   <script src="js/blur.js"></script>
   <script src="js/pii.js"></script>
+  <script src="js/annotate.js"></script>
   <script src="js/pad.js"></script>
 </body>
 </html>

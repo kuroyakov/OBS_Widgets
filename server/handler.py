@@ -1586,6 +1586,15 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             rewritten = "/Admin/" + unquoted_path[len("/admin/"):]
             self.path = urllib.parse.quote(rewritten, safe="/:@-._~") + (f"?{parsed_head.query}" if parsed_head.query else "")
             unquoted_path = rewritten
+        if unquoted_path in ("/pad.html", "/WebCanvas", "/WebCanvas/", "/WebCanvas/pad.html"):
+            try:
+                self.send_response(302)
+                self.send_header("Location", "/ChatCanvas/pad.html?mode=annotate")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if self._is_static_blocked(unquoted_path) or not self._is_static_request_allowed(unquoted_path):
             try:
                 self.send_response(403)
@@ -1645,7 +1654,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         # 0-A2. iPad Safari のブックマーク互換リダイレクト & 統合管理画面ルーティング (Issue #154)
         #   - Private (_CONTROLLER_ENABLED=True): "/" -> "/Controller/" を維持、"/admin/" でも管理画面を提供
         #   - Public (_CONTROLLER_ENABLED=False): "/" -> "/Admin/"（統合管理画面）
-        #   - 旧 WebCanvas 単体サーバー時代のパス "/pad.html" -> "/WebCanvas/pad.html"
+        #   - 旧 WebCanvas pad パス ("/pad.html", "/WebCanvas", "/WebCanvas/", "/WebCanvas/pad.html")
+        #     -> 統合版 "/ChatCanvas/pad.html?mode=annotate" (Issue #161 オーナー裁定)
         if unquoted_path in (
             "/",
             "/index.html",
@@ -1672,9 +1682,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             parsed = urllib.parse.urlparse(self.path)
             unquoted_path = rewritten
 
-        if unquoted_path in ("/pad.html", "/WebCanvas", "/WebCanvas/"):
+        if unquoted_path in ("/pad.html", "/WebCanvas", "/WebCanvas/", "/WebCanvas/pad.html"):
             self.send_response(302)
-            self.send_header("Location", "/WebCanvas/pad.html")
+            self.send_header("Location", "/ChatCanvas/pad.html?mode=annotate")
             self.end_headers()
             return
 

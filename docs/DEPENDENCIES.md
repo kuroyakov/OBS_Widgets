@@ -26,7 +26,7 @@ python3 tools/sbom_audit.py --generate-sbom
 
 | コンポーネント | バージョン | 取得元 / 参照 | 整合性保護 | 利用ウィジェット | 脆弱性・事案時の対応 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **obs-websocket-js** | `5.0.8` | `https://cdn.jsdelivr.net/npm/obs-websocket-js@5.0.8/dist/obs-ws.global.js` | SRI (`sha384-lY77rD++w3IGkFCrXckuC7IRv29rr92Bx9Ofo6vqsf4y3mFyPzWbHmNkCo5I3hbe`) | `ChatCanvas/pad.html`, `CommentViewer/index.html`, `Ticker/info.html`, `WebCanvas/overlay.html`, `WebCanvas/pad.html`, `KeyboardVisualizer/keyboard.html`, `KeyboardVisualizer/viewer.html` | CDN 改ざん時は SRI により実行が拒否される。ライブラリ脆弱性時はバージョン更新＋SRI 再計算。 |
+| **obs-websocket-js** | `5.0.8` | `https://cdn.jsdelivr.net/npm/obs-websocket-js@5.0.8/dist/obs-ws.global.js` | SRI (`sha384-lY77rD++w3IGkFCrXckuC7IRv29rr92Bx9Ofo6vqsf4y3mFyPzWbHmNkCo5I3hbe`) | `ChatCanvas/overlay.html`, `ChatCanvas/pad.html`, `CommentViewer/index.html`, `Ticker/info.html`, `WebCanvas/overlay.html`, `KeyboardVisualizer/keyboard.html`, `KeyboardVisualizer/viewer.html` | CDN 改ざん時は SRI により実行が拒否される。ライブラリ脆弱性時はバージョン更新＋SRI 再計算。 |
 | **tesseract.js** | `7.0.0` | `https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js`（初回チェックボタン押下時に遅延ロード、`jpn+eng`、Apache-2.0） | SRI (`sha384-2BQ3U3OdKOb0Uczxqr41I9UvZkzr4V9Hv8uSzMMZAlmhsFClvdZX5wi5fDCzG+tM`)（本体のみ。Worker 内部の WASM・言語データは動的取得のため SRI 対象外） | `ChatCanvas/js/pii.js`, `ChatCanvas/js/pad.js` | 解析は編集ブラウザ内で完結し画像やテキストは外部送信しない。脆弱性・CDN 障害時はバージョン更新またはチェック機能未使用（目視確認）で回避可能。 |
 | **OneSDK (OneComme)** | わんコメ本体準拠 | `../../preset/__origin/js/onesdk.js`（ローカル相対参照・未同梱） | ローカル配置 | `EndRoll/index.html` | わんコメ本体のアップデートに追従。 |
 | **Google Fonts** | — | `fonts.googleapis.com` / `fonts.gstatic.com` | — | `Clock/Date.html`, `Ticker/info.html`, `EndRoll/index.html` | フォント配信障害時はシステムフォントへフォールバック。 |
