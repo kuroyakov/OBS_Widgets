@@ -61,7 +61,7 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
    - **macOS / Linux（または Python 導入済みの環境）**: `obs-widgets-vX.Y.Z.zip` をダウンロードして展開します（Python 3 が必要です）。
    - **重要（解凍場所を固定してください）**: OBS のスクリプト登録パスが展開先フォルダを参照します。デスクトップやダウンロードフォルダでの一時展開は避け、`C:\OBS_Widgets\` や `~/OBS_Widgets/` のような**固定フォルダへ展開し、登録後はフォルダを移動・リネームしないでください**。
 2. **OBS Studio に Lua ランチャーを登録する**
-   - OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ内の `obs_widgets_launcher.lua` を登録します。
+   - OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（例: Windowsで `C:\OBS_Widgets\` へ展開した場合は `C:\OBS_Widgets\obs_widgets_launcher.lua`、macOSで `~/OBS_Widgets/` へ展開した場合は `~/OBS_Widgets/obs_widgets_launcher.lua`）。
    - 登録すると OBS 起動時にローカルサーバーが自動起動（Windows は窓なし）し、OBS 終了時に自動停止します（macOS / Linux では展開フォルダで `python3 server.py` を手動起動することもできます）。
 3. **管理画面を開いて初回セットアップを完了する**
    - スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/admin/`）を開き、初回セットアップウィザードに沿って機能選択・OBS 接続テスト・OBS ブラウザソース登録を行います。
