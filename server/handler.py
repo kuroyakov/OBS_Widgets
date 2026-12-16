@@ -983,9 +983,11 @@ def _parse_multipart_file_upload(content_type, body_bytes):
 # 静的配信を許可するウィジェットディレクトリ（大文字・小文字を区別した完全一致, Issue #52 / SPEC.md §1・§4）
 ALLOWED_STATIC_DIRS = frozenset({
     "Admin",
+    "AwayAgent",
     "ChatCanvas",
     "Clock",
     "CommentViewer",
+    "Controller",
     "EndRoll",
     "KeyboardVisualizer",
     "PngTuber",
