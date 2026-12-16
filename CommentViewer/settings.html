@@ -406,6 +406,10 @@
           <a class="btn" href="/admin/#integrations" style="text-decoration:none;">🔗 API連携・認可設定</a>
         </div>
 
+        <div id="yt-live-port-warning" class="scope-warning" role="alert" style="padding:8px 10px;">
+          ⚠️ サーバーポートが 8080 以外のため、YouTube OAuth 認可（<code>http://localhost:8080/api/youtube/callback</code> 固定）は利用できません。YouTube 認可を行う場合は既定ポート 8080 で起動してください。
+        </div>
+
         <div id="yt-live-redirect-warning" class="scope-warning" style="padding:8px 10px;">
           ⚠️ クライアント設定の <code>redirect_uris</code> に <code>http://localhost:8080/api/youtube/callback</code> が見つかりません。統合管理画面の外部連携から設定を確認してください。
         </div>

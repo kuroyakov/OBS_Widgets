@@ -379,6 +379,15 @@ async function loadTwitchConfig() {
     if (inpTcUserId && document.activeElement !== inpTcUserId && !inpTcUserId.dataset.edited) {
       inpTcUserId.value = cfg.twitcasting_user_id || '';
     }
+    const ytLivePortWarning = document.getElementById('yt-live-port-warning');
+    if (ytLivePortWarning) {
+      const serverPort = Number(cfg.server_port) || Number(window.location.port) || 8080;
+      const isNon8080 = serverPort !== 8080;
+      ytLivePortWarning.classList.toggle('visible', isNon8080);
+      if (isNon8080) {
+        ytLivePortWarning.textContent = `⚠️ 現在サーバーはポート ${serverPort} で起動しているため、YouTube OAuth 認可（http://localhost:8080/api/youtube/callback 固定）は利用できません。YouTube 認可を行う場合は既定ポート 8080 で起動してください。`;
+      }
+    }
   } catch (e) {
     setLog(`⚠️ 設定読み込みエラー: ${e.message}`);
   }

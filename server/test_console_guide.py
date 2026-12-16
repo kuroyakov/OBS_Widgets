@@ -806,6 +806,8 @@ class TestUiStaticAndJsSyntax(unittest.TestCase):
         self.assertIn("https://twitcasting.tv/developer.php", text)
         self.assertIn("https://console.cloud.google.com/apis/credentials", text)
         self.assertIn("ポート 8080 固定", text)
+        self.assertIn('id="ext-yt-port-warning"', text)
+        self.assertIn('id="ext-yt-port-warning-detail"', text)
         self.assertIn('id="ext-yt-dropzone"', text)
         self.assertIn('id="ext-yt-client-id"', text)
         self.assertIn('id="btn-ext-twitch-test"', text)
@@ -817,6 +819,7 @@ class TestUiStaticAndJsSyntax(unittest.TestCase):
         with open(cv_html, "r", encoding="utf-8") as f:
             text = f.read()
         self.assertIn('href="/admin/#integrations"', text)
+        self.assertIn('id="yt-live-port-warning"', text)
         self.assertNotIn("tc-setup-guide", text)
         self.assertNotIn("yt-live-setup-guide", text)
 
@@ -1027,6 +1030,137 @@ vm.runInNewContext(code, sandbox);
         )
         self.assertEqual(proc.returncode, 0, f"admin.js behavior test failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("ADMIN_JS_BEHAVIOR_OK", proc.stdout)
+
+    def test_admin_js_youtube_port_8080_warning_behavior(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not available")
+        admin_js_path = os.path.join(REPO_ROOT, "Admin", "js", "admin.js")
+        harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+
+async function runCase(portNum) {
+  function makeEl(id, tag = 'DIV') {
+    const listeners = {};
+    return {
+      id,
+      tagName: tag,
+      value: '',
+      textContent: '',
+      placeholder: '',
+      title: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute() {},
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    };
+  }
+  const elements = {};
+  function getEl(id, tag) {
+    if (!elements[id]) elements[id] = makeEl(id, tag);
+    return elements[id];
+  }
+  getEl('ext-yt-port-warning', 'DIV').hidden = true;
+  getEl('ext-yt-client-type', 'SELECT').value = 'web';
+
+  const document = {
+    activeElement: null,
+    getElementById(id) { return getEl(id); },
+    querySelectorAll() { return []; },
+    createElement(tag) { return makeEl('anon-' + tag, tag.toUpperCase()); },
+    createTextNode(t) { return { textContent: t }; },
+    body: { appendChild() {}, removeChild() {} },
+  };
+  const window = {
+    location: { origin: `http://localhost:${portNum}`, hostname: 'localhost', port: String(portNum), hash: '#integrations' },
+    addEventListener() {},
+    open() {},
+  };
+  const cfg = {
+    server_port: portNum,
+    redirect_uris: {
+      twitch: `http://localhost:${portNum}/api/twitch/callback`,
+      twitcasting: `http://localhost:${portNum}/api/twitcasting/callback`,
+      youtube: 'http://localhost:8080/api/youtube/callback',
+    },
+    wizard_completed: true,
+  };
+  const ytStatus = {
+    client_secret_configured: true,
+    client_id: 'yt-cid',
+    client_type: 'web',
+    redirect_uri_warning: false,
+    has_refresh_token: false,
+    reauth_required: false,
+    state: 'configured',
+  };
+  const makeJsonResp = (obj) => ({ ok: true, status: 200, json: async () => obj });
+  const sandbox = {
+    window,
+    document,
+    fetch: async (url) => {
+      if (url === '/api/config') return makeJsonResp(cfg);
+      if (url === '/api/youtube/live/status') return makeJsonResp(ytStatus);
+      return makeJsonResp({ status: 'ok' });
+    },
+    console,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    BroadcastChannel: function() { this.onmessage = null; this.postMessage = () => {}; this.close = () => {}; },
+    FileReader: function() {},
+  };
+  vm.runInNewContext(code, sandbox);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  return {
+    warnHidden: getEl('ext-yt-port-warning').hidden,
+    warnDetail: getEl('ext-yt-port-warning-detail').textContent,
+    portNote: getEl('ext-yt-port-note').textContent,
+    authDisabled: getEl('btn-ext-yt-auth').disabled,
+    authTitle: getEl('btn-ext-yt-auth').title,
+  };
+}
+
+(async () => {
+  const r8080 = await runCase(8080);
+  if (r8080.warnHidden !== true) throw new Error('expected warning hidden on 8080');
+  if (r8080.authDisabled !== false) throw new Error('expected auth enabled on 8080 when configured');
+  if (r8080.authTitle !== '') throw new Error('expected empty auth title on 8080');
+
+  const r18080 = await runCase(18080);
+  if (r18080.warnHidden !== false) throw new Error('expected warning visible on 18080');
+  if (!r18080.warnDetail.includes('18080')) throw new Error('warnDetail missing current port 18080: ' + r18080.warnDetail);
+  if (!r18080.warnDetail.includes('http://localhost:8080/api/youtube/callback')) {
+    throw new Error('warnDetail missing fixed callback URI: ' + r18080.warnDetail);
+  }
+  if (!r18080.portNote.includes('18080')) throw new Error('portNote missing 18080: ' + r18080.portNote);
+  if (r18080.authDisabled !== true) throw new Error('expected auth disabled on 18080');
+  if (!r18080.authTitle.includes('8080') || !r18080.authTitle.includes('18080')) {
+    throw new Error('authTitle should explain 8080 requirement: ' + r18080.authTitle);
+  }
+  console.log('YT_PORT_WARNING_OK');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness, admin_js_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"YouTube port warning test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("YT_PORT_WARNING_OK", proc.stdout)
 
 
 if __name__ == "__main__":
