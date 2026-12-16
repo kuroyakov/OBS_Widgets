@@ -77,13 +77,11 @@ PACKAGES = {
             "VoiceCommand",
             "WebCanvas",
             "jimakuChan-auto-lang",
-            "twitch-audio-panner",
         ],
         "shared": "ALL",
         "exclude": [
             "ChatCanvas/test/",
             "CommentViewer/test/",
-            "twitch-audio-panner/generate_icons.py",
         ],
         "extra": [
             "README.md",

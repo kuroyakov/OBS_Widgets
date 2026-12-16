@@ -58,8 +58,8 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
             "EndRoll/index.html",
             "EndRoll/README.md",
             "Admin/index.html",
-            "twitch-audio-panner/manifest.json",
-            "twitch-audio-panner/generate_icons.py",
+            "ChatCanvas/overlay.html",
+            "ChatCanvas/test/overlay.test.js",
             ".github/workflows/checks.yml",
         ):
             p = self.repo / rel
@@ -80,9 +80,9 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
         _git(self.repo, "add", "LICENSE")
         _git(self.repo, "commit", "-m", "docs: update LICENSE year")
 
-        (self.repo / "twitch-audio-panner/generate_icons.py").write_text("gen v2\n", encoding="utf-8")
-        _git(self.repo, "add", "twitch-audio-panner/generate_icons.py")
-        _git(self.repo, "commit", "-m", "chore(panner): update excluded icon generator")
+        (self.repo / "ChatCanvas/test/overlay.test.js").write_text("test v2\n", encoding="utf-8")
+        _git(self.repo, "add", "ChatCanvas/test/overlay.test.js")
+        _git(self.repo, "commit", "-m", "test(chatcanvas): update excluded unit test")
 
         # obs-widgets 対象ファイルの変更 (Admin/index.html)
         (self.repo / "Admin/index.html").write_text("admin v2\n", encoding="utf-8")
@@ -93,10 +93,10 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
 
         self.mini_obs_spec = dict(
             build_package.PACKAGES["obs-widgets"],
-            dirs=["Admin", "EndRoll", "twitch-audio-panner"],
+            dirs=["Admin", "EndRoll", "ChatCanvas"],
             shared=[],
             extra=["README.md"],
-            exclude=["twitch-audio-panner/generate_icons.py"],
+            exclude=["ChatCanvas/test/"],
         )
 
     def tearDown(self):
@@ -128,7 +128,7 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
         )
         self.assertNotIn("ci: run server unit tests", notes)
         self.assertNotIn("docs: update LICENSE year", notes)
-        self.assertNotIn("update excluded icon generator", notes)
+        self.assertNotIn("update excluded unit test", notes)
 
     def test_endroll_zero_matching_commits_uses_fallback(self):
         with mock.patch.object(build_package, "REPO", self.repo):
@@ -142,7 +142,7 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
         self.assertIn("### 主な変更点（endroll-v0.1.0 → endroll-v0.1.1）", notes)
         self.assertIn("このパッケージに含まれるファイルへの直接の変更はありません", notes)
         self.assertNotIn("fix(admin): update EndRoll guide", notes)
-        self.assertNotIn("update excluded icon generator", notes)
+        self.assertNotIn("update excluded unit test", notes)
 
     def test_without_prev_tag_omits_changelog_section(self):
         with mock.patch.object(build_package, "REPO", self.repo):

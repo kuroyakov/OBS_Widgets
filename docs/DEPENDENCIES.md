@@ -88,7 +88,7 @@ Python 本体に脆弱性（CVE）が公表された際、以下のモジュー�
 | `socket` | ネットワーク境界、バインド制御、タイムアウト | `server.py`, `server/handler.py`, `server/obs_ws.py`, `tools/e2e_smoke.py`, `tools/windows_smoke.py` |
 | `ipaddress` | プライベート IP / SSRF 判定ロジック | `server/handler.py`, `server/voicevox.py` |
 | `subprocess` | コマンドインジェクション、PATH 解決 | `server.py`, `tools/build_package.py`, `tools/ci_coverage_check.py`, `tools/e2e_smoke.py`, `tools/sbom_audit.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
-| `zipfile` / `zlib` | Zip Slip（パストラバーサル）、Zip Bomb | `tools/build_package.py`, `tools/e2e_smoke.py`, `twitch-audio-panner/generate_icons.py` |
+| `zipfile` | Zip Slip（パストラバーサル）、Zip Bomb | `tools/build_package.py`, `tools/e2e_smoke.py` |
 | `tempfile` / `shutil` | 一時ファイル競合、シンボリックリンク攻撃 | `server/comment_viewer_users.py`, `server/config.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
 | `hashlib` / `hmac` / `secrets` | 認証トークン生成、WebSocket 署名・定数時間比較 | `server/config.py`, `server/handler.py`, `server/obs_ws.py`, `tools/build_package.py`, `tools/e2e_smoke.py` |
 | `html` | XSS エスケープ処理 | `server/handler.py` |
