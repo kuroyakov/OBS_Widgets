@@ -138,8 +138,6 @@ flowchart LR
   - macOS（python.org 版 Python）では `Install Certificates.command` を実行するか、`pip3 install certifi` または環境変数 `SSL_CERT_FILE` で CA バンドル（`.pem`）を指定してください（詳細は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#トラブル-tls-warning-や-certificate_verify_failed-が出る場合)）。
 - **コメントが出ない / EventSub アラートが来ない**:
   - `http://localhost:8080/CommentViewer/settings.html` で接続ステータスを確認し、Twitch 認可が完了しているか・`data/twitch_config.json` の `channel_name` が正しいか確認してください。
-- **サーバーログに `env-config.local.js` の `404` が毎回出る**:
-  - 正常な動作です。設定の正本は `data/twitch_config.json`（`/api/config` 経由で自動反映）に集約されており、旧 `shared/env-config.local.js` が存在しない場合は 404 が出ても問題ありません。
 - **読み上げが鳴らない**:
   - VOICEVOX Engine が起動しているか、管理ページの VOICEVOX 接続ステータスと **「VOICEVOX 読み上げ」** チェックを確認してください。
 

@@ -1560,6 +1560,37 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 return False
         return True
 
+    def _maybe_serve_missing_env_local_js(self, unquoted_path, head_only=False):
+        """shared/env-config.local.js が未配置（または data/ へ移行済み）のとき、
+        localhost からの GET/HEAD に空の JS スタブ (200) を返す (Issue #177)。
+
+        Issue #153 以降、通常運用では shared/env-config.local.js は存在せず
+        /api/config から設定を取得する。各 HTML の file:// フォールバック用
+        <script src="../shared/env-config.local.js"> が 404 でコンソールエラーや
+        E2E スモーク失敗を起こさないよう、ファイル不在時のみ 200 を返す。
+        LAN クライアントは事前に _is_static_blocked() で 403 遮断済み。
+        """
+        normalized = posixpath.normpath("/" + unquoted_path.replace("\\", "/").lstrip("/"))
+        if normalized != "/shared/env-config.local.js":
+            return False
+        if not self._client_is_local():
+            return False
+        base_dir = getattr(self, "directory", None) or BASE_DIR
+        fs_path = os.path.join(base_dir, "shared", "env-config.local.js")
+        if os.path.lexists(fs_path):
+            return False
+        body = b"// shared/env-config.local.js is optional; settings are loaded via /api/config.\n"
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        return True
+
     def do_HEAD(self):
         # SimpleHTTPRequestHandler.do_HEAD は do_GET のガードを通らないため、
         # 同じ静的ガードを適用してから親実装に委ねる (PR #186 レビュー指摘 1)。
@@ -1605,6 +1636,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            return
+        if self._maybe_serve_missing_env_local_js(unquoted_path, head_only=True):
             return
         super().do_HEAD()
 
@@ -2824,6 +2857,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         static_unquoted_path = urllib.parse.unquote(parsed.path)
         if not self._is_static_request_allowed(static_unquoted_path):
             self.send_json({"error": "Forbidden"}, 403)
+            return
+        if self._maybe_serve_missing_env_local_js(static_unquoted_path, head_only=False):
             return
 
         super().do_GET()
