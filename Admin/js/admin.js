@@ -448,6 +448,10 @@
     }
   }
 
+  function getEffectiveServerPort(cfg) {
+    return Number(cfg && cfg.server_port) || Number(window.location.port) || 8080;
+  }
+
   function renderIntegrationsFromConfig(cfg, options = {}) {
     if (!cfg) return;
     const preserveInputs = Boolean(options.preserveInputs);
@@ -457,7 +461,8 @@
 
     const redirects = cfg.redirect_uris || {};
     const currentOrigin = window.location.origin || 'http://localhost:8080';
-    const serverPort = Number(cfg.server_port) || Number(window.location.port) || 8080;
+    const serverPort = getEffectiveServerPort(cfg);
+    const isNon8080Port = serverPort !== 8080;
 
     const twRedirect = redirects.twitch || `${currentOrigin}/api/twitch/callback`;
     const tcRedirect = redirects.twitcasting || `http://localhost:${serverPort}/api/twitcasting/callback`;
@@ -472,11 +477,28 @@
 
     const ytPortNote = document.getElementById('ext-yt-port-note');
     if (ytPortNote) {
-      if (serverPort !== 8080) {
+      if (isNon8080Port) {
         ytPortNote.textContent = `Google OAuth 仕様によりポート 8080 固定です（現在のポートは ${serverPort} のため、YouTube 認可時はポート 8080 で起動してください）。`;
       } else {
         ytPortNote.textContent = 'Google OAuth 仕様によりポート 8080 固定です。';
       }
+    }
+
+    const ytPortWarning = document.getElementById('ext-yt-port-warning');
+    const ytPortWarningDetail = document.getElementById('ext-yt-port-warning-detail');
+    if (ytPortWarning) {
+      ytPortWarning.hidden = !isNon8080Port;
+    }
+    if (ytPortWarningDetail && isNon8080Port) {
+      ytPortWarningDetail.textContent = `現在サーバーはポート ${serverPort} で起動しているため、YouTube OAuth 認可（${ytRedirect} 固定）は利用できません。YouTube 認可を行う場合は OBS_WIDGETS_PORT の変更を解除し、既定ポート 8080 で起動してください。`;
+    }
+    const ytAuthBtn = document.getElementById('btn-ext-yt-auth');
+    if (ytAuthBtn) {
+      const ytConfigured = Boolean(state.ytLiveStatus && state.ytLiveStatus.client_secret_configured);
+      ytAuthBtn.disabled = !ytConfigured || isNon8080Port;
+      ytAuthBtn.title = isNon8080Port
+        ? `YouTube OAuth 認可はポート 8080 固定のため、ポート ${serverPort} では実行できません`
+        : '';
     }
 
     if (applyTwitch) {
@@ -602,7 +624,12 @@
       warnEl.hidden = !(st && st.redirect_uri_warning);
     }
     if (authBtn) {
-      authBtn.disabled = !configured;
+      const serverPort = getEffectiveServerPort(state.config);
+      const isNon8080Port = serverPort !== 8080;
+      authBtn.disabled = !configured || isNon8080Port;
+      authBtn.title = isNon8080Port
+        ? `YouTube OAuth 認可はポート 8080 固定のため、ポート ${serverPort} では実行できません`
+        : '';
     }
     const ytFingerprint = JSON.stringify([
       configured,

@@ -340,6 +340,11 @@
           <span id="stage-yt-api" class="stage-pill">3. API 疎通: 未実行</span>
         </div>
 
+        <div id="ext-yt-port-warning" class="alert alert-warn" role="alert" hidden>
+          <strong>⚠️ YouTube OAuth 認可はポート 8080 固定です</strong>
+          <p id="ext-yt-port-warning-detail">現在サーバーはポート 8080 以外で起動しているため、YouTube OAuth 認可（<code>http://localhost:8080/api/youtube/callback</code> 固定）は利用できません。YouTube 認可を行う場合は既定ポート 8080 で起動してください。</p>
+        </div>
+
         <ol class="ext-steps">
           <li>Google Cloud Console で「YouTube Data API v3」を有効にし、OAuth クライアント ID を作成します。</li>
           <li>「ウェブ アプリケーション」の場合は、下の Redirect URI（<strong>ポート 8080 固定</strong>）を「承認済みのリダイレクト URI」へ登録します。</li>
