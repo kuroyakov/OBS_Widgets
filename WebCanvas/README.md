@@ -1,6 +1,8 @@
-# `WebCanvas/` — 画面注記ペン（Telestrator）
+# `WebCanvas/` — 画面注記ペン（統合版へ移行・オーバーレイ互換維持）
 
-iPad の Safari やブラウザから OBS の映像ソースをキャプチャしながら、Apple Pencil・指・マウスでペン・矢印・四角・楕円を描き込み、OBS の透過ブラウザソース（`overlay.html`）にリアルタイムで重ね合わせる注記ツールです。
+> **統合版への移行**: 編集画面（`WebCanvas/pad.html`）は [ChatCanvas/](../ChatCanvas/README.md)（「安心画面共有＋注記」）の統合版編集画面 `/ChatCanvas/pad.html?mode=annotate` へリダイレクト統一されました。`WebCanvas/overlay.html` は既存環境互換のためそのまま利用でき、統合版 `ChatCanvas/pad.html` からの注記イベントも受信できます。
+
+iPad の Safari やブラウザから OBS の映像ソースをキャプチャしながら、Apple Pencil・マウスでペン・矢印・四角・楕円を描き込み、OBS の透過ブラウザソース（`ChatCanvas/overlay.html` または互換 `WebCanvas/overlay.html`）にリアルタイムで重ね合わせる注記ツールです。
 
 ## 動作前提・構成イメージ
 
@@ -71,7 +73,7 @@ flowchart LR
 ```text
 WebCanvas/
 ├── README.md          # 本ドキュメント
-├── pad.html           # iPad / ブラウザ操作用キャンバス＆ツールバー画面
+├── pad.html           # 統合版 /ChatCanvas/pad.html?mode=annotate へのリダイレクトページ
 ├── overlay.html       # OBS ブラウザソース用透過キャンバス画面 (1920x1080)
 ├── start.command      # macOS 向けサーバー起動ラッパー（server.py を起動）
 ├── css/

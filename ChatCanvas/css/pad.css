@@ -45,6 +45,19 @@ html, body {
   border: 1px solid #334155;
 }
 
+.tool-group[hidden],
+.share-only-control[hidden],
+.annotate-only-control[hidden] {
+  display: none;
+}
+
+.tool-sep {
+  width: 1px;
+  height: 22px;
+  background: #334155;
+  flex-shrink: 0;
+}
+
 button {
   height: 38px;
   padding: 0 12px;
@@ -157,6 +170,37 @@ button:disabled {
 .mode-segment .btn-mode.active-reveal {
   background: #7c3aed;
   color: #ffffff;
+}
+
+.pad-mode-segment .btn-mode.active-share {
+  background: #059669;
+  color: #ffffff;
+}
+
+.pad-mode-segment .btn-mode.active-annotate {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+#btn-auto-sync.paused {
+  background: #f59e0b;
+  color: #0f172a;
+}
+
+.color-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.color-btn.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px #0284c7;
+  transform: scale(1.08);
 }
 
 #select-blur-style {
@@ -413,6 +457,54 @@ button:disabled {
   touch-action: none;
 }
 
+#annotate-stage {
+  position: relative;
+  background: #000000;
+  border: 1px solid #0284c7;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(2, 132, 199, 0.45);
+  overflow: hidden;
+}
+
+#annotate-stage[hidden] {
+  display: none;
+}
+
+#annotate-bg-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+  z-index: 1;
+}
+
+#annotate-bg-image[hidden] {
+  display: none;
+}
+
+#annotate-draw-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+  touch-action: none;
+  z-index: 2;
+}
+
+#annotate-preview-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  z-index: 3;
+}
+
 #empty-guide {
   max-width: 560px;
   background: #1e293b;
@@ -553,9 +645,18 @@ button:disabled {
   }
 
   #select-source {
-    max-width: 100px;
+    max-width: 92px;
     padding: 0 5px;
     font-size: 12px;
+  }
+
+  .color-btn {
+    width: 22px;
+    height: 22px;
+  }
+
+  .tool-sep {
+    height: 18px;
   }
 
   #select-blur-style {

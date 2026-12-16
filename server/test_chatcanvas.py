@@ -11,8 +11,10 @@ import http.client
 import importlib
 import json
 import os
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -417,6 +419,49 @@ class TestChatCanvasHttpApi(unittest.TestCase):
                 headers={"Content-Type": "application/json"},
             )
             self.assertEqual(st_unshare, 404)
+
+
+class TestChatCanvasAnnotateJs(unittest.TestCase):
+    """統合版 ChatCanvas/WebCanvas の JS 構文検査・注記モジュール単体テスト (Issue #161)。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.node_bin = shutil.which("node")
+        if not cls.node_bin:
+            raise unittest.SkipTest("node binary is not available")
+
+    def test_chatcanvas_js_syntax_check(self):
+        js_files = (
+            "ChatCanvas/js/annotate.js",
+            "ChatCanvas/js/overlay.js",
+            "ChatCanvas/js/pad.js",
+            "Admin/js/admin.js",
+        )
+        for rel_path in js_files:
+            proc = subprocess.run(
+                [self.node_bin, "--check", os.path.join(REPO_ROOT, rel_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"node --check failed for {rel_path}:\n{proc.stderr}",
+            )
+
+    def test_annotate_unit_tests_pass(self):
+        proc = subprocess.run(
+            [self.node_bin, "--test", os.path.join(REPO_ROOT, "ChatCanvas/test/annotate.test.js")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"annotate.test.js failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
 
 if __name__ == "__main__":
