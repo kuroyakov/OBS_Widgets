@@ -24,7 +24,7 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 | **jimakuChan-auto-lang** | 音声認識字幕ちゃんの翻訳言語自動切替・音声コマンド連携 Chrome 拡張 |
 | **server/** | 上記を配信するローカル Web サーバー（HTTP `8080` / TLS `8443`）と拡張機構 |
 
-各ウィジェットの導入手順はそれぞれのフォルダ内の `README.md` が正本です。OBS WebSocket・サーバー起動・API トークン確認・Chrome 拡張読み込みなどの共通手順は [docs/COMMON_SETUP.md](docs/COMMON_SETUP.md) にまとめています。
+導入と設定は統合管理画面のウィザードから行います。各フォルダ内のREADMEは開発・保守向けの詳細資料です。
 
 ## 安心画面共有＋注記
 
@@ -42,9 +42,13 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 
 *配信画面に映っている状態（マスク済み共有画像＋注記）*
 
+## 字幕ちゃん連携（翻訳コメントと字幕の対応）
+
+海外視聴者から英語以外のコメントが来た場合、コメント＆リスナー管理がコメントを自動翻訳して表示し、あわせて音声認識字幕ちゃんの翻訳言語をその言語へ自動で切り替えます。例えば韓国語のコメントが来れば、コメントは日本語訳付きで表示され、字幕ちゃんの翻訳先も韓国語に切り替わるため、海外視聴者は自分の言語で字幕を読めます。Chrome拡張 `jimakuChan-auto-lang` が字幕ちゃん側の言語切替を担います。
+
 ## セットアップ（配布パッケージ利用時）
 
-配布形態は **統合パッケージ（`obs-widgets-vX.Y.Z`）** に一本化しています。エンドロールは統合対象ではなく、わんコメ専用テンプレートとして単独配布（`endroll-vX.Y.Z.zip`）を継続提供します（統合パッケージにも同梱されますが、動作はわんコメ配置が前提です）。
+配布形態は **統合パッケージ（`obs-widgets-vX.Y.Z`）** に一本化しています。
 
 ### 統合パッケージの導入（Lua 導入 3 ステップ・推奨）
 
@@ -67,15 +71,10 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 3. 旧フォルダ内の `data/` フォルダを、新しい展開フォルダ直下へ丸ごとコピーします。
 4. OBS Studio を起動し、「ツール → スクリプト」から旧フォルダの `obs_widgets_launcher.lua` を削除して、新フォルダの `obs_widgets_launcher.lua` を登録し直します。
 
-### EndRoll（わんコメ連携エンドロール）の導入導線
-
-- `EndRoll/` は統合パッケージ内に同梱されているほか、単独パッケージ（`endroll-vX.Y.Z.zip`）でも入手できます。
-- `EndRoll/index.html` はわんコメの OneSDK（`../../preset/__origin/js/onesdk.js`）を相対参照するため、**`http://localhost:8080/EndRoll/index.html` では動作しません**（OneSDK 未検出になります）。
-- 必ず展開フォルダ内の `EndRoll/` を**わんコメの `templates` フォルダの 2 階層下（例: `templates/custom/EndRoll/`）へコピー**し、OBS のブラウザソースで **「ローカルファイル」にチェックを入れて `EndRoll/index.html` を指定**してください（詳細: [EndRoll/README.md](EndRoll/README.md)）。
-
 ### 過去の単体ウィジェット配布版について
 
 - 旧来の単体ウィジェット配布パッケージ（`clock` / `commentviewer` / `pngtuber` 等）は統合版 `obs-widgets` へ一本化しました。過去の単体版が必要な場合は GitHub の既存 Releases を参照してください（新規保守対象外）。
+- エンドロールは統合対象ではなく、わんコメ専用テンプレートとして単独配布（`endroll-vX.Y.Z.zip`）を継続しています。導入方法は [EndRoll/README.md](EndRoll/README.md) を参照してください。
 - Chrome 拡張機能 `twitch-audio-panner`（MixConsole）は独立リポジトリ [kuroyakov/mix-console](https://github.com/kuroyakov/mix-console) へ切り出しました。過去リリース（`twitch-audio-panner-v0.1.0`〜`v0.1.2`）は引き続き本リポジトリの [Releases](https://github.com/kuroyakov/OBS_Widgets/releases) に残っています。
 
 ## 使い方
@@ -90,7 +89,7 @@ python3 server.py
 
 サーバー起動後、ブラウザで `http://localhost:8080/admin/`を開くと**統合管理画面**が表示され、初回アクセス時は**セットアップウィザード**が自動で開きます（使う機能の選択、OBS WebSocket 接続テスト、配信者名・チャンネル設定、OBS ブラウザソース URL コピーを案内します）。
 
-ブラウザソースの URL は `http://localhost:8080/<WidgetName>/` の形式です（統合管理画面の各機能カードからワンクリックでコピーできます。なお、`EndRoll` のみわんコメ配置＋ローカルファイル指定が必要です）。
+ブラウザソースの URL は `http://localhost:8080/<WidgetName>/` の形式です（統合管理画面の各機能カードからワンクリックでコピーできます）。
 
 ### 設定
 
@@ -105,8 +104,8 @@ python3 server.py
   - サーバー経由（`http://localhost:<PORT>/...`）で開くウィジェットは接続先ポートを自動追従するため追加設定は不要です（`file://` 直接起動時のみ既定 `8080` へ接続します）。
   - Chrome 拡張 `jimakuChan-auto-lang`: `chrome://extensions` から対象拡張機能の「拡張機能のオプション」を開き、統合サーバーのポート番号を変更・保存してください（既定値 `8080`）。
   - **ポート `8080` 固定の制約（YouTube OAuth 認可）**: YouTube Live 枠作成 API の Google OAuth 2.0 認可リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定です。`OBS_WIDGETS_PORT` を `8080` 以外に変更している場合は `/api/youtube/auth` / `/api/youtube/callback` による YouTube 認可は利用できないため、YouTube 認可を行う場合は既定ポート `8080` で起動してください。
-  - **セキュリティ注意（TLS ポート `8443` / `/obs-ws` トンネル利用時）**:
-    - TLS（ポート `8443`）および `/obs-ws` トンネルを利用する場合は、**OBS 側の「ツール → WebSocket サーバー設定」でパスワード認証を必ず有効にしてください**（設定したパスワードを `data/twitch_config.json` の `obs_password` または設定 API 経由で保存します）。
+  - **別端末からアクセスする場合（TLS ポート `8443`）**: iPad等の別端末ブラウザから自宅LAN経由でpad等へアクセスする場合は、HTTPS（ポート `8443`）を使います。同一PCのlocalhostアクセスはHTTP（`8080`）で完結し、TLSは不要です。
+    - 別端末からTLS（ポート `8443`）および `/obs-ws` トンネルを利用する場合は、**OBS 側の「ツール → WebSocket サーバー設定」でパスワード認証を必ず有効にしてください**（設定したパスワードを `data/twitch_config.json` の `obs_password` または設定 API 経由で保存します）。
     - ポート `8443` をルーターのポート開放等でインターネット側へ公開せず、信頼された自宅 LAN 内でのみ使用してください。
 
 - **TLS 証明書ストアの警告 (`CERTIFICATE_VERIFY_FAILED` / `tls_store_ok: false`) が出る場合**:
