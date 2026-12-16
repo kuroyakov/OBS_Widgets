@@ -8,7 +8,7 @@
 4. **Gate 1（CI）**: チェック（構文・プライバシースキャン）とワークフローセキュリティの両ジョブが green であること。
 5. **Gate 2（独立レビュー）**: 実装者とは別のレビュアーが、差分と Issue の受け入れ条件に対して独立にレビューする。指摘は同じブランチへの追加コミットで直す。
 6. **Gate 3（実機確認）**: OBS が動作する実機で、変更の挙動を確認する。手順は次節のとおり。
-7. **マージとリリース**: ゲートをすべて通過したらマージする。配布パッケージのリリースはパッケージごとのタグ（`<pkg>-vX.Y.Z`）で行う（パッケージ構成は SPEC.md §6 を参照）。
+7. **マージとリリース**: ゲートをすべて通過したらマージする。配布パッケージのリリースは対象パッケージのタグ（`obs-widgets-vX.Y.Z` または `endroll-vX.Y.Z`）で行う（パッケージ構成は SPEC.md §6 を参照）。
 
 Issue を書くときは、[brief チェックリスト](docs/BRIEF_CHECKLIST.md) で繰り返し出るテーマへの該当を確認し、該当する場合は扱いを brief に明記する。レビューで繰り返し指摘された型と先回り策は [ピットフォール集](docs/REVIEW_PITFALLS.md) に集めてあり、brief からは節番号（T1〜T9）で参照する。
 
@@ -55,15 +55,15 @@ playwright install chromium
 ### 実行コマンド
 
 ```bash
-# 全11パッケージを一括実行
+# 配布対象パッケージ（obs-widgets / endroll）を一括実行
 python3 tools/e2e_smoke.py
 
 # 特定パッケージのみ実行（複数指定可）
-python3 tools/e2e_smoke.py --package clock --package webcanvas
+python3 tools/e2e_smoke.py --package obs-widgets
 
 # 失敗時のスクリーンショット・ログ保存先を指定
 python3 tools/e2e_smoke.py --artifacts-dir e2e-artifacts
 ```
 
-サーバー同梱パッケージ（`webcanvas` / `chatcanvas` / `pngtuber` / `commentviewer` / `voicecommand`）はポート `8080`（および必要に応じて偽 obs-websocket 用ポート `4455`）を一時的に使用するため、ローカルでウィジェットサーバーや OBS を起動したまま実行するとポート競合します。実行前にローカルの `server.py` を停止してください。
+サーバー同梱パッケージ（`obs-widgets`）はポート `8080`（およびカスタムポート検証で `18080`、偽 obs-websocket 用ポート `4455`）を一時的に使用するため、ローカルでウィジェットサーバーや OBS を起動したまま実行するとポート競合します。実行前にローカルの `server.py` を停止してください。
 

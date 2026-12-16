@@ -56,6 +56,27 @@ def _resolve_zip_ref(html_zip_path, ref):
     return posixpath.normpath(joined)
 
 
+def _extract_release_yml_tags(yml_text):
+    tags = []
+    in_tags = False
+    tags_indent = None
+    for line in yml_text.splitlines():
+        if not in_tags:
+            if re.match(r"^\s*tags:\s*$", line):
+                in_tags = True
+                tags_indent = len(line) - len(line.lstrip())
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= tags_indent:
+            break
+        m = re.match(r'^\s*-\s*["\']?([^"\']+)["\']?\s*$', line)
+        if m:
+            tags.append(m.group(1).strip())
+    return tags
+
+
 def _extract_release_yml_package_options(yml_text):
     options = []
     in_options = False
@@ -127,7 +148,7 @@ class TestBuildPackageIntegrity(unittest.TestCase):
                 f"{pkg}: {readme_rel} missing '## セットアップ（配布パッケージ利用時）' section",
             )
 
-    def test_release_yml_options_match_packages_keys(self):
+    def test_release_yml_options_and_tags_match_packages_keys(self):
         release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         yml_options = _extract_release_yml_package_options(release_yml)
         self.assertEqual(
@@ -137,13 +158,32 @@ class TestBuildPackageIntegrity(unittest.TestCase):
         )
         self.assertEqual(len(yml_options), len(set(yml_options)), "release.yml has duplicate package options")
 
-    def test_e2e_smoke_specs_match_packages_keys(self):
+        yml_tags = _extract_release_yml_tags(release_yml)
+        expected_tags = {f"{pkg}-v*.*.*" for pkg in build_package.PACKAGES.keys()}
+        self.assertEqual(
+            set(yml_tags),
+            expected_tags,
+            f"release.yml tags {yml_tags} do not match expected {sorted(expected_tags)}",
+        )
+        self.assertEqual(len(yml_tags), len(set(yml_tags)), "release.yml has duplicate tag triggers")
+
+    def test_e2e_smoke_specs_and_allowlists_match_packages_keys(self):
         import e2e_smoke
+        pkg_keys = set(build_package.PACKAGES.keys())
         self.assertEqual(
             set(e2e_smoke.PACKAGE_SPECS.keys()),
-            set(build_package.PACKAGES.keys()),
+            pkg_keys,
             "e2e_smoke.PACKAGE_SPECS keys do not match build_package.PACKAGES keys",
         )
+        for name, allowlist in (
+            ("CONSOLE_ERROR_ALLOWLIST", e2e_smoke.CONSOLE_ERROR_ALLOWLIST),
+            ("LOCAL_RESOURCE_FAILURE_ALLOWLIST", e2e_smoke.LOCAL_RESOURCE_FAILURE_ALLOWLIST),
+            ("HTTP_ERROR_ALLOWLIST", e2e_smoke.HTTP_ERROR_ALLOWLIST),
+        ):
+            extra = set(allowlist.keys()) - pkg_keys
+            self.assertEqual(extra, set(), f"e2e_smoke.{name} has unknown package keys: {extra}")
+        self.assertEqual(e2e_smoke.CUSTOM_PORT_CHECK_PACKAGE, "obs-widgets")
+        self.assertIn(e2e_smoke.CUSTOM_PORT_CHECK_PACKAGE, e2e_smoke.PACKAGE_SPECS)
 
     def test_obs_widgets_includes_all_runtime_server_modules_admin_and_launcher(self):
         items = build_package.collect("obs-widgets")

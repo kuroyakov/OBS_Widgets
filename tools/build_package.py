@@ -56,178 +56,10 @@ _SAFE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[A-Za-z0-9._-]+)?$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # パッケージ定義: 同梱ディレクトリ / shared の同梱ファイル / 追加パス / リリースノート用メタ情報
+# Issue #159: 配布形態を統合版 obs-widgets 中心に一本化し、わんコメ専用テンプレートの
+# endroll のみ単独配布を残置する（旧単体パッケージは既存 Releases を参照）。
 PACKAGES = {
-    "clock": {
-        "dirs": ["Clock"],
-        "shared": ["widget-style.js"],
-        "extra": [],
-        "title": "Clock（日付・デジタル時計ウィジェット）",
-        "summary": "OBS の配信画面隅に配置する、日付・曜日・現在時刻（hh:mm）のデジタル時計オーバーレイです。",
-        "runtime": "Python サーバー不要（OBS のブラウザソースでローカルファイル `Clock/Date.html` を指定）",
-        "readme": "Clock/README.md",
-    },
-    "endroll": {
-        "dirs": ["EndRoll"],
-        "shared": [],
-        "extra": [],
-        "title": "EndRoll（わんコメ連携エンドロール）",
-        "summary": "わんコメ (OneComme) が収集したチャット・通知から配信参加者を自動集計し、映画風のエンドロールを流すウィジェットです。",
-        "runtime": "Python サーバー不要（わんコメのテンプレートフォルダ配下、例: templates/custom/EndRoll/ へ配置して使用）",
-        "readme": "EndRoll/README.md",
-    },
-    "stampalert-twitch": {
-        "dirs": ["StampAlert_Twitch"],
-        "shared": ["env-config.js", "env-config.example.local.js", "widget-style.js"],
-        "extra": ["docs/COMMON_SETUP.md"],
-        "title": "StampAlert_Twitch（Twitch スタンプカットインアラート）",
-        "summary": "Twitch IRC チャットに直接接続し、スタンプ付きコメントを画面左端付近にカットイン表示するオーバーレイウィジェットです。",
-        "runtime": "Python サーバー不要（OBS のブラウザソースで `StampAlert_Twitch/stamp-alert.html` を指定）",
-        "readme": "StampAlert_Twitch/README.md",
-    },
-    "twitch-audio-panner": {
-        "dirs": ["twitch-audio-panner"],
-        "shared": [],
-        "extra": [],
-        "exclude": ["twitch-audio-panner/generate_icons.py"],
-        "title": "twitch-audio-panner（Chrome タブ別ミキサー＆パンニング拡張）",
-        "summary": "Chrome タブ別の L/R パンニング・3バンド EQ・LUFS メーター・オートパン＆オートレベラー（聖徳太子モード）を提供する Chrome 拡張機能です。",
-        "runtime": "Chrome 拡張（ZIP を展開し、`chrome://extensions` の「パッケージ化されていない拡張機能を読み込む」から `twitch-audio-panner/` を選択）",
-        "readme": "twitch-audio-panner/README.md",
-    },
-    # WebCanvas セット: iPad 等の別端末から pad.html を開くために統合サーバーを同梱する
-    # (HTTPS ポート 8443 および /obs-ws トンネルを提供)。
-    "webcanvas": {
-        "dirs": ["WebCanvas"],
-        "shared": ["api-token.js", "env-config.js", "env-config.example.local.js",
-                   "obs-client.js", "page-ready.js"],
-        "extra": ["docs/COMMON_SETUP.md", "server.py",
-                  "server/__init__.py", "server/config.py", "server/event_log.py",
-                  "server/extensions.py", "server/feed_log.py", "server/handler.py",
-                  "server/twitch_api.py", "server/voicevox.py",
-                  "server/youtube_chat.py"],
-        "title": "WebCanvas（画面注記ペン / Telestrator）",
-        "summary": "タブレットやブラウザから OBS 映像ソースへペン・矢印・図形を描き込み、OBS 透過オーバーレイへリアルタイム反映する注記ツールです。",
-        "runtime": "Python 3（iPad 等から描く場合は同梱の `python3 server.py` 起動が必要、同一 PC 内のみならローカルファイル動作も可）＋ OBS Studio 28+（obs-websocket 有効）",
-        "readme": "WebCanvas/README.md",
-    },
-    "keyboard": {
-        "dirs": ["KeyboardVisualizer"],
-        "shared": ["api-token.js", "env-config.js", "env-config.example.local.js",
-                   "obs-client.js", "page-ready.js"],
-        "extra": ["docs/COMMON_SETUP.md"],
-        "title": "KeyboardVisualizer（MIDI 鍵盤ビジュアライザー）",
-        "summary": "Web MIDI API で受け取った演奏入力を OBS 透過オーバーレイ上の鍵盤・コード表示にリアルタイム反映し、演奏中の BGM 自動ダッキングも行うビジュアライザーです。",
-        "runtime": "Python サーバー不要・OBS Studio 28+（obs-websocket 有効）および Web MIDI 対応ブラウザ（Chrome 等）が必要",
-        "readme": "KeyboardVisualizer/README.md",
-    },
-    "ticker": {
-        "dirs": ["Ticker"],
-        "shared": ["api-token.js", "env-config.js", "env-config.example.local.js",
-                   "obs-client.js", "page-ready.js", "widget-style.js"],
-        "extra": ["docs/COMMON_SETUP.md"],
-        "title": "Ticker（配信情報スクロールティッカー）",
-        "summary": "OBS 配信画面の上部・下部にお知らせテキストをシームレスにスクロール表示するティッカーウィジェットです。",
-        "runtime": "Python サーバー不要（OBS ブラウザソースで `Ticker/info.html` を指定、他画面連携時は obs-websocket 使用）",
-        "readme": "Ticker/README.md",
-    },
-    # PngTuber セット: 統合サーバーと OBS 音声計測モジュールを同梱する。
-    # handler.py がトップレベルで import する基本モジュール群に加え、
-    # obs_ws / pngtuber_audio と設定テンプレートを含める。
-    "pngtuber": {
-        "dirs": ["PngTuber"],
-        "shared": ["api-token.js", "env-config.js", "env-config.example.local.js",
-                   "page-ready.js"],
-        "extra": ["docs/COMMON_SETUP.md", "server.py",
-                  "server/__init__.py", "server/config.py", "server/event_log.py",
-                  "server/extensions.py", "server/feed_log.py", "server/handler.py",
-                  "server/obs_ws.py", "server/pngtuber_audio.py",
-                  "server/twitch_api.py", "server/voicevox.py",
-                  "server/youtube_chat.py", "pngtuber_config.example.json"],
-        "title": "PngTuber（OBS 音声連動 PNGTuber オーバーレイ）",
-        "summary": "OBS のマイク音量に連動した口パク・瞬きおよび複数アバター設定 UI に対応した PNGTuber オーバーレイウィジェットです。",
-        "runtime": "Python 3（同梱の `python3 server.py` 起動）＋ OBS Studio 28+（obs-websocket 有効）が必要",
-        "readme": "PngTuber/README.md",
-    },
-    # CommentViewer セット: サーバーを同梱ランタイムとして含む。
-    # 同梱サーバーは CommentViewer が使うモジュールだけに限定する (Issue #150 PR-3):
-    # Controller 系 (launcher / browser_refresh / display_recapture /
-    # controller_status) と、その専用依存 obs_ws は含めない。handler は
-    # それらの不在を検出して関連 API を無効化する。
-    # 起動用の .command や obs_mothership.lua は配布に含めない (決定事項)。
-    "commentviewer": {
-        "dirs": ["CommentViewer", "jimakuChan-auto-lang"],
-        "shared": "ALL",
-        "exclude": ["CommentViewer/test/"],
-        "extra": ["docs/COMMON_SETUP.md", "docs/youtube_live_setup.md",
-                  "PRIVACY.md", "server.py",
-                  "server/__init__.py", "server/away_reactors.py",
-                  "server/away_state.py", "server/comment_viewer_users.py",
-                  "server/config.py", "server/event_log.py",
-                  "server/extensions.py", "server/feed_log.py", "server/handler.py",
-                  "server/obs_ws.py", "server/subtitle_lang.py",
-                  "server/translator.py", "server/tts_state.py",
-                  "server/twitcasting_chat.py", "server/twitch_api.py",
-                  "server/voice_command.py", "server/voicevox.py",
-                  "server/youtube_chat.py", "server/youtube_live_api.py",
-                  "twitch_config.example.json",
-                  "voice_command_config.example.json"],
-        "title": "CommentViewer（Twitch ＆ YouTube Live ＆ ツイキャス統合コメント＆アラートビュワー）",
-        "summary": "Twitch・YouTube Live・ツイキャス（TwitCasting）のチャット・アラートを統合表示し、自動翻訳・VOICEVOX 読み上げ・音声認識字幕ちゃん連動（`jimakuChan-auto-lang` 同梱）を行うウィジェットセットです。",
-        "runtime": "Python 3（同梱の `python3 server.py` 起動）が必要",
-        "readme": "CommentViewer/README.md",
-    },
-    "voicecommand": {
-        "dirs": ["VoiceCommand", "jimakuChan-auto-lang"],
-        "shared": ["api-token.js", "env-config.js", "env-config.example.local.js"],
-        "extra": ["docs/COMMON_SETUP.md", "server.py",
-                  "server/__init__.py", "server/away_reactors.py",
-                  "server/away_state.py", "server/config.py", "server/event_log.py",
-                  "server/extensions.py", "server/feed_log.py", "server/handler.py",
-                  "server/obs_ws.py", "server/subtitle_lang.py",
-                  "server/subtitle_mute_link.py",
-                  "server/twitch_api.py",
-                  "server/voice_command.py", "server/voicevox.py",
-                  "server/youtube_chat.py", "voice_command_config.example.json"],
-        "title": "VoiceCommand（音声認識字幕ちゃん連動 OBS 音声コマンド）",
-        "summary": "音声認識字幕ちゃんの確定発話で OBS の音量調整・ミュート・フィルタ切替・ホットキー実行・離席中モード切替を行う設定 UI とバックエンドです。",
-        "runtime": "Python 3（同梱の `python3 server.py` 起動）＋ OBS Studio 28+（obs-websocket 有効）＋ Chrome 拡張 `jimakuChan-auto-lang` が必要",
-        "readme": "VoiceCommand/README.md",
-    },
-    # ChatCanvas セット: 統合サーバーと ChatCanvas 共有画像ストア (server/chatcanvas.py) を同梱する。
-    # handler.py がトップレベルで必須 import する基本モジュール群に限定し、
-    # 不在の任意モジュール関連 API は handler.py 側の ImportError 検出で自動無効化する。
-    # OBS 接続はブラウザ側 obs-websocket-js (+ HTTPS 時の /obs-ws 生ソケットトンネル) で行うため
-    # server/obs_ws.py は不要 (webcanvas 前例と同型)。
-    "chatcanvas": {
-        "dirs": ["ChatCanvas"],
-        "shared": [
-            "api-token.js",
-            "env-config.js",
-            "env-config.example.local.js",
-            "obs-client.js",
-            "page-ready.js",
-        ],
-        "exclude": ["ChatCanvas/test/"],
-        "extra": [
-            "docs/COMMON_SETUP.md",
-            "server.py",
-            "server/__init__.py",
-            "server/chatcanvas.py",
-            "server/config.py",
-            "server/event_log.py",
-            "server/extensions.py",
-            "server/feed_log.py",
-            "server/handler.py",
-            "server/twitch_api.py",
-            "server/voicevox.py",
-            "server/youtube_chat.py",
-        ],
-        "title": "ChatCanvas（雑談配信向け・確認付き画面共有）",
-        "summary": "OBS ソースの静止画を編集ページで確認し、見せたい部分だけを残す反転マスクやモザイク／ブラー／単色塗りつぶしを不可逆に焼き込んでから配信オーバーレイへ表示する確認付き画面共有ウィジェットです。",
-        "runtime": "Python 3（同梱の `python3 server.py` 起動）＋ OBS Studio 28+（obs-websocket 有効）が必要（iPad 等は任意、同一 PC ブラウザのみで完結）",
-        "readme": "ChatCanvas/README.md",
-    },
-    # 統合配布パッケージ (Issue #158):
+    # 統合配布パッケージ (Issue #158 / #159):
     # 統合管理画面 (Admin)・OBS 自動起動 Lua ランチャー (obs_widgets_launcher.lua)・
     # 統合サーバー (server.py + server/*.py)・全ウィジェット・Chrome 拡張をひとまとめにする。
     # Windows 向けビルドでは --embed-python により python/ 配下へ Embeddable Python を同梱する。
@@ -292,6 +124,17 @@ PACKAGES = {
         "runtime": "Windows (64-bit) は Python 同梱版（`-win64.zip`）で追加インストール不要。macOS / Linux は通常版（`.zip`）＋ Python 3 が必要です（OBS Studio 28+ 推奨）。",
         "readme": "README.md",
     },
+    # EndRoll 単独配布パッケージ (Issue #159 オーナー裁定により単独残置):
+    # わんコメ (OneComme) のテンプレートフォルダ 2 階層下へ配置する独立テンプレート。
+    "endroll": {
+        "dirs": ["EndRoll"],
+        "shared": [],
+        "extra": [],
+        "title": "EndRoll（わんコメ連携エンドロール）",
+        "summary": "わんコメ (OneComme) が収集したチャット・通知から配信参加者を自動集計し、映画風のエンドロールを流すウィジェットです。",
+        "runtime": "Python サーバー不要（わんコメのテンプレートフォルダ 2 階層下、例: `templates/custom/EndRoll/` へ配置し、OBS ブラウザソースで「ローカルファイル」を指定して使用）",
+        "readme": "EndRoll/README.md",
+    },
 }
 
 
@@ -321,16 +164,28 @@ def render_release_notes(pkg, version, repo=None, prev_tag=None, target="HEAD"):
     readme = spec["readme"]
     if repo:
         readme_ref = f"[{readme}](https://github.com/{repo}/blob/{tag}/{readme})"
+        common_setup_ref = f"[docs/COMMON_SETUP.md](https://github.com/{repo}/blob/{tag}/docs/COMMON_SETUP.md)"
+        releases_ref = f"[既存 Releases](https://github.com/{repo}/releases)"
     else:
         readme_ref = f"`{readme}`"
+        common_setup_ref = "`docs/COMMON_SETUP.md`"
+        releases_ref = "既存 Releases"
     if pkg == "obs-widgets":
         win_zip_name = f"{tag}-win64.zip"
-        install_step = (
+        install_steps = [
             f"1. 下部のアセットから、Windows (64-bit) をお使いの方は `{win_zip_name}`（Python 同梱）、"
-            f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードして展開してください。"
-        )
+            f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、**固定フォルダ**（例: `C:\\OBS_Widgets\\`）へ展開してください（登録後はフォルダを移動しないでください）。",
+            "2. OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）から初回セットアップウィザードを実行します（Lua 導入 3 ステップの詳細は "
+            f"{readme_ref} / {common_setup_ref} を参照）。",
+            "3. アップデート時は OBS を終了してから旧フォルダの `data/` を新しい展開フォルダへコピーしてください。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
+            f"4. 過去の単体ウィジェット配布版が必要な場合は {releases_ref} を参照してください（今後の保守は統合版 `obs-widgets` およびわんコメ用 `endroll` のみ）。",
+        ]
     else:
-        install_step = f"1. 下部のアセットから `{zip_name}` をダウンロードして展開してください。"
+        install_steps = [
+            f"1. 下部のアセットから `{zip_name}` をダウンロードして展開してください。",
+            f"2. 詳細なセットアップ手順は同梱の {readme_ref} を参照してください。",
+            "3. ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
+        ]
 
     lines = [
         f"## {spec['title']} (`v{version}`)",
@@ -341,9 +196,7 @@ def render_release_notes(pkg, version, repo=None, prev_tag=None, target="HEAD"):
         f"- {spec['runtime']}",
         "",
         "### 導入方法",
-        install_step,
-        f"2. 詳細なセットアップ手順は同梱の {readme_ref} を参照してください。",
-        "3. ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
+        *install_steps,
         "",
     ]
     if prev_tag:

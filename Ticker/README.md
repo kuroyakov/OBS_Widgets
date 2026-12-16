@@ -18,8 +18,9 @@ flowchart LR
 
 > 配布 ZIP の展開・OBS ブラウザソース追加・OBS WebSocket 設定の詳細は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
 
-1. **表示テキスト・定型文を確認・編集する（初回追加前がおすすめ）**:
-   - パッケージ単体には編集 UI が含まれないため、既定の文面を変えたい場合は [js/info.js](js/info.js) 冒頭の `CONFIG.defaultText` / `CONFIG.defaultPresets` / `CONFIG.speedPxPerSec` を編集します。
+1. **表示テキスト・定型文を確認・編集する**:
+   - 統合パッケージのローカルサーバー起動時は、統合管理画面（`http://localhost:8080/Admin/`）の「お知らせバー」タブから文面・プリセット・速度を編集できます。
+   - サーバーを使わずローカルファイル単体で利用する場合は、[js/info.js](js/info.js) 冒頭の `CONFIG.defaultText` / `CONFIG.defaultPresets` / `CONFIG.speedPxPerSec` を編集します。
    - **注意**: `info.html` を一度開くと表示文面がブラウザの `localStorage` に保存され、それ以降は `js/info.js` の `defaultText` を書き換えても上書きされません（後から変更する場合は「トラブル切り分け」を参照）。
 2. **OBS ブラウザソースを追加する**:
    - OBS で「ブラウザ」ソースを追加し、**「ローカルファイル」** にチェックを入れて `Ticker/info.html` を指定します。

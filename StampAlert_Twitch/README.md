@@ -17,8 +17,8 @@ flowchart LR
 
 > 配布 ZIP の展開ルールや OBS ブラウザソースの追加手順の詳細は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
 
-1. **配布 ZIP を展開する**:
-   - 展開後の `StampAlert_Twitch/` と `shared/` のフォルダ構成を保ったまま任意の場所へ置きます。
+1. **統合パッケージを展開する**:
+   - 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip` または `obs-widgets-vX.Y.Z.zip`）を展開し、`StampAlert_Twitch/` と `shared/` のフォルダ構成を保ったまま配置します。
 2. **対象の Twitch チャンネルを設定する**:
    - **ローカル統合サーバー併用時（推奨）**: `data/twitch_config.json` の `channel_name` に自分の Twitch チャンネル名（英小文字・数字・`_`）を設定すると、`/api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要です）。
    - **サーバーを使わず単体で利用する場合**: URL パラメータ `?channel=your_channel` を指定してください（OBS で「ローカルファイル」ではなく `http://localhost:8080/StampAlert_Twitch/stamp-alert.html` を開く場合は `data/twitch_config.json` の設定が自動反映されます）。

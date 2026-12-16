@@ -99,9 +99,14 @@
       id: 'end_roll',
       name: 'エンドロール',
       requiresExternal: true,
-      description: '配信参加者を自動でまとめて映画風のエンドロールを流します。',
-      obsUrl: '/EndRoll/index.html',
+      description: '配信参加者を自動でまとめて映画風のエンドロールを流します（わんコメ連携）。',
+      obsUrl: '',
       obsSize: '1920 × 1080',
+      obsLocalGuide: {
+        label: 'OBS ブラウザソース（ローカルファイル指定必須）',
+        summary:
+          'わんコメのテンプレートフォルダ 2 階層下（例: templates/custom/EndRoll/）へ EndRoll/ をコピーし、OBS の「ローカルファイル」にチェックを入れて EndRoll/index.html を指定してください（http://localhost 経由では OneSDK 未検出になります）。',
+      },
       hasStyleEditor: false,
       links: [],
     },
@@ -873,6 +878,26 @@
         row.appendChild(copyBtn);
         urlBox.appendChild(row);
         card.appendChild(urlBox);
+      } else if (w.obsLocalGuide) {
+        const guideBox = document.createElement('div');
+        guideBox.className = 'obs-url-box obs-local-guide';
+
+        const meta = document.createElement('div');
+        meta.className = 'obs-url-meta';
+        const metaLabel = document.createElement('span');
+        metaLabel.textContent = w.obsLocalGuide.label;
+        const metaSize = document.createElement('span');
+        metaSize.textContent = `推奨: ${w.obsSize}`;
+        meta.appendChild(metaLabel);
+        meta.appendChild(metaSize);
+        guideBox.appendChild(meta);
+
+        const guideText = document.createElement('p');
+        guideText.className = 'hint';
+        guideText.style.margin = '0';
+        guideText.textContent = w.obsLocalGuide.summary;
+        guideBox.appendChild(guideText);
+        card.appendChild(guideBox);
       }
 
       const actions = document.createElement('div');
@@ -991,7 +1016,9 @@
     const list = document.getElementById('wizard-obs-guide-list');
     if (!list) return;
     list.innerHTML = '';
-    const selected = WIDGET_CATALOG.filter((w) => state.wizardDraftEnabled[w.id] && w.obsUrl);
+    const selected = WIDGET_CATALOG.filter(
+      (w) => state.wizardDraftEnabled[w.id] && (w.obsUrl || w.obsLocalGuide),
+    );
     if (selected.length === 0) {
       const p = document.createElement('p');
       p.className = 'hint';
@@ -1002,7 +1029,6 @@
     for (const w of selected) {
       const item = document.createElement('div');
       item.className = 'guide-item';
-      const urlFull = fullObsUrl(w.obsUrl);
       const top = document.createElement('div');
       top.className = 'obs-url-meta';
       const nameStrong = document.createElement('strong');
@@ -1012,22 +1038,30 @@
       sizeSpan.textContent = `推奨サイズ: ${w.obsSize}`;
       top.appendChild(nameStrong);
       top.appendChild(sizeSpan);
-
-      const row = document.createElement('div');
-      row.className = 'obs-url-row';
-      const urlSpan = document.createElement('span');
-      urlSpan.className = 'obs-url-text';
-      urlSpan.textContent = urlFull;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-sm btn-secondary';
-      btn.textContent = 'URL コピー';
-      btn.addEventListener('click', () => copyText(urlFull));
-      row.appendChild(urlSpan);
-      row.appendChild(btn);
-
       item.appendChild(top);
-      item.appendChild(row);
+
+      if (w.obsUrl) {
+        const urlFull = fullObsUrl(w.obsUrl);
+        const row = document.createElement('div');
+        row.className = 'obs-url-row';
+        const urlSpan = document.createElement('span');
+        urlSpan.className = 'obs-url-text';
+        urlSpan.textContent = urlFull;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm btn-secondary';
+        btn.textContent = 'URL コピー';
+        btn.addEventListener('click', () => copyText(urlFull));
+        row.appendChild(urlSpan);
+        row.appendChild(btn);
+        item.appendChild(row);
+      } else if (w.obsLocalGuide) {
+        const guideText = document.createElement('p');
+        guideText.className = 'hint';
+        guideText.style.margin = '0';
+        guideText.textContent = w.obsLocalGuide.summary;
+        item.appendChild(guideText);
+      }
       list.appendChild(item);
     }
   }

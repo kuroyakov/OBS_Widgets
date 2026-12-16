@@ -17,6 +17,8 @@ flowchart LR
 
 ## セットアップ（配布パッケージ利用時）
 
+> `EndRoll/` は統合パッケージ（`obs-widgets-vX.Y.Z`）に同梱されているほか、単独パッケージ（`endroll-vX.Y.Z.zip`）としても配布しています。いずれの場合も、以下のとおりわんコメ配下へコピーして OBS の **「ローカルファイル」** として指定してください（`http://localhost:8080/EndRoll/index.html` では OneSDK 未検出となり動作しません）。
+
 ### 1. わんコメのテンプレートフォルダへ配置する（階層に注意）
 
 `index.html` は相対パス `../../preset/__origin/js/onesdk.js` でわんコメの OneSDK を読み込みます。そのため、わんコメの `templates` フォルダの **2 階層下（例: `templates/custom/EndRoll/`）** に `EndRoll/` フォルダごと配置してください。

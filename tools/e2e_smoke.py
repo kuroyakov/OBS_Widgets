@@ -3,8 +3,8 @@
 
 使い方:
     python3 tools/e2e_smoke.py
-    python3 tools/e2e_smoke.py --package clock --package webcanvas
-    python3 tools/e2e_smoke.py --package clock --zip dist/clock-v1.0.0.zip --artifacts-dir e2e-artifacts
+    python3 tools/e2e_smoke.py --package obs-widgets
+    python3 tools/e2e_smoke.py --package obs-widgets --zip dist/obs-widgets-v1.0.0.zip --artifacts-dir e2e-artifacts
 
 設計:
 - `tools/build_package.py` でビルドした ZIP (または --zip 指定の既存 ZIP) を
@@ -46,16 +46,11 @@ SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8080
 OBS_WS_HOST = "127.0.0.1"
 OBS_WS_PORT = 4455
+CUSTOM_PORT_CHECK_PACKAGE = "obs-widgets"
 
 # コンソールエラー許容リスト (Issue #43: パッケージ名 + パターン + 理由の明示リスト方式)
 # 無条件の握りつぶしは禁止。
 CONSOLE_ERROR_ALLOWLIST = {
-    "clock": [
-        (
-            re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 Google Fonts リクエストをテスト側で意図的に遮断しているため",
-        ),
-    ],
     "endroll": [
         (
             re.compile(r"Failed to load resource: net::ERR_FAILED"),
@@ -68,76 +63,6 @@ CONSOLE_ERROR_ALLOWLIST = {
         (
             re.compile(r"OneSDK が見つかりません"),
             "わんコメ OneSDK 未配置時の EndRoll 側の想定内エラーログ",
-        ),
-    ],
-    "stampalert-twitch": [
-        (
-            re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 Twitch API/CDN リクエストをテスト側で意図的に遮断しているため",
-        ),
-        (
-            re.compile(r"WebSocket connection to 'wss://irc-ws\.chat\.twitch\.tv"),
-            "外部 Twitch IRC WebSocket をテスト側で意図的に遮断しているため",
-        ),
-        (
-            re.compile(r"Failed to load resource: net::ERR_CONNECTION_REFUSED"),
-            "サーバー不要パッケージであり、任意の http://localhost:8080/api/config 接続が未起動のため拒否される想定挙動",
-        ),
-    ],
-    "webcanvas": [
-        (
-            re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
-        ),
-    ],
-    "keyboard": [
-        (
-            re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
-        ),
-        (
-            re.compile(r"Failed to load resource: net::ERR_FILE_NOT_FOUND"),
-            "ユーザー任意素材の KeyboardVisualizer/keyboard.png 未配置時フォールバック (keyboard.example.png へ切替)",
-        ),
-        (
-            re.compile(r"Failed to load resource: net::ERR_CONNECTION_REFUSED"),
-            "サーバー不要パッケージであり、任意の http://localhost:8080/api/* 接続が未起動のため拒否される想定挙動",
-        ),
-    ],
-    "ticker": [
-        (
-            re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 Google Fonts / CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
-        ),
-        (
-            re.compile(r"Failed to load resource: net::ERR_CONNECTION_REFUSED"),
-            "サーバー不要パッケージであり、任意の http://localhost:8080/api/* 接続が未起動のため拒否される想定挙動",
-        ),
-    ],
-    "pngtuber": [
-        (
-            re.compile(r"Failed to load resource: the server responded with a status of 404"),
-            "初回セットアップ前（アバター画像未アップロード状態）では PngTuber/images/mouth_*.png が未配置のため",
-        ),
-    ],
-    "commentviewer": [
-        (
-            re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
-        ),
-        (
-            re.compile(r"Failed to load resource: net::ERR_CONNECTION_REFUSED"),
-            "任意のローカル VOICEVOX Engine (127.0.0.1:50021) がテスト環境では未起動のため",
-        ),
-        (
-            re.compile(r"Failed to load resource: the server responded with a status of 401"),
-            "twitch_config.example.json の未認可状態では /api/twitch/eventsub/subscribe が 401 を返す想定挙動",
-        ),
-    ],
-    "chatcanvas": [
-        (
-            re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
         ),
     ],
     "obs-widgets": [
@@ -164,34 +89,6 @@ LOCAL_RESOURCE_FAILURE_ALLOWLIST = {
             "わんコメ本体が提供する onesdk.js は単独展開では不在のため",
         ),
     ],
-    "stampalert-twitch": [
-        (
-            re.compile(r"^http://localhost:8080/api/config$"),
-            "サーバー不要パッケージのため localhost:8080 は未起動",
-        ),
-    ],
-    "keyboard": [
-        (
-            re.compile(r"KeyboardVisualizer/keyboard\.png$"),
-            "ユーザー任意素材の keyboard.png 未配置時は onerror で keyboard.example.png にフォールバックするため",
-        ),
-        (
-            re.compile(r"^http://localhost:8080/api/(config|heartbeat)(\?.*)?$"),
-            "サーバー不要パッケージのため localhost:8080 は未起動",
-        ),
-    ],
-    "ticker": [
-        (
-            re.compile(r"^http://localhost:8080/api/(config|launcher/action)$"),
-            "サーバー不要パッケージのため localhost:8080 は未起動",
-        ),
-    ],
-    "commentviewer": [
-        (
-            re.compile(r"^http://127\.0\.0\.1:50021/"),
-            "任意のローカル VOICEVOX Engine がテスト環境では未起動のため",
-        ),
-    ],
     "obs-widgets": [
         (
             re.compile(r"^http://127\.0\.0\.1:50021/"),
@@ -202,20 +99,6 @@ LOCAL_RESOURCE_FAILURE_ALLOWLIST = {
 
 # サーバー応答 (>= 400) の明示許容リスト: (HTTP status, URL regex, reason)
 HTTP_ERROR_ALLOWLIST = {
-    "pngtuber": [
-        (
-            404,
-            re.compile(r"/PngTuber/images/mouth_(open|closed)_eye_(open|closed)\.png$"),
-            "初回セットアップ前（アバター画像未アップロード状態）では未配置のため",
-        ),
-    ],
-    "commentviewer": [
-        (
-            401,
-            re.compile(r"/api/twitch/eventsub/subscribe$"),
-            "twitch_config.example.json の未認可状態では 401 Unauthorized を返す想定挙動のため",
-        ),
-    ],
     "obs-widgets": [
         (
             401,
@@ -227,137 +110,6 @@ HTTP_ERROR_ALLOWLIST = {
 
 # パッケージ別のエントリーポイント・確認条件
 PACKAGE_SPECS = {
-    "clock": {
-        "server": False,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "Clock/Date.html",
-                "selectors": ["#date-text", "#day-text", "#h1", "#m1"],
-            },
-        ],
-    },
-    "endroll": {
-        "server": False,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "EndRoll/index.html",
-                "selectors": ["#viewport", "#credits-track", "#ui-closing"],
-            },
-        ],
-    },
-    "stampalert-twitch": {
-        "server": False,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "StampAlert_Twitch/stamp-alert.html",
-                "selectors": ["#stage", "#monitor-panel", "#conn-status"],
-            },
-        ],
-    },
-    "twitch-audio-panner": {
-        "server": False,
-        "mock_obs_ws": False,
-        "extension_dir": "twitch-audio-panner",
-        "extension_has_sw": True,
-        "pages": [
-            {
-                "path": "popup.html",
-                "is_extension_page": True,
-                "selectors": [".brand", "#mixerRack", "#masterVol"],
-            },
-        ],
-    },
-    "webcanvas": {
-        "server": True,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "WebCanvas/overlay.html",
-                "selectors": ["#canvas"],
-            },
-            {
-                "path": "WebCanvas/pad.html",
-                "selectors": ["#toolbar", "#draw-canvas", "#select-source"],
-            },
-        ],
-    },
-    "keyboard": {
-        "server": False,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "KeyboardVisualizer/keyboard.html",
-                "selectors": ["#keyboard-wrapper", "#white-keys", "#black-keys", "#midi-status"],
-            },
-        ],
-    },
-    "ticker": {
-        "server": False,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "Ticker/info.html",
-                "selectors": ["#ticker-wrap", ".ticker-badge", "#ticker-item"],
-            },
-        ],
-    },
-    "pngtuber": {
-        "server": True,
-        "mock_obs_ws": True,
-        "pages": [
-            {
-                "path": "PngTuber/index.html",
-                "selectors": ["#avatar-stage", "#avatar-canvas"],
-            },
-            {
-                "path": "PngTuber/settings.html",
-                "selectors": ["#conn-badge", "#avatar-select", "#mic-select"],
-            },
-        ],
-    },
-    "commentviewer": {
-        "server": True,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "CommentViewer/index.html",
-                "selectors": ["#viewer-stage"],
-            },
-            {
-                "path": "CommentViewer/settings.html",
-                "selectors": ["#sel-theme", "#hud-log"],
-            },
-        ],
-    },
-    "voicecommand": {
-        "server": True,
-        "mock_obs_ws": True,
-        "extension_dir": "jimakuChan-auto-lang",
-        "extension_has_sw": False,
-        "pages": [
-            {
-                "path": "VoiceCommand/settings.html",
-                "selectors": ["#conn-badge", "#cfg-enabled", "#cfg-wake-words"],
-            },
-        ],
-    },
-    "chatcanvas": {
-        "server": True,
-        "mock_obs_ws": False,
-        "pages": [
-            {
-                "path": "ChatCanvas/overlay.html",
-                "selectors": ["#stage", "#shared-image"],
-            },
-            {
-                "path": "ChatCanvas/pad.html",
-                "selectors": ["#toolbar", "#select-source", "#preview-canvas", "#btn-share"],
-            },
-        ],
-    },
     "obs-widgets": {
         "server": True,
         "mock_obs_ws": True,
@@ -381,6 +133,16 @@ PACKAGE_SPECS = {
             {
                 "path": "ChatCanvas/overlay.html",
                 "selectors": ["#stage", "#shared-image"],
+            },
+        ],
+    },
+    "endroll": {
+        "server": False,
+        "mock_obs_ws": False,
+        "pages": [
+            {
+                "path": "EndRoll/index.html",
+                "selectors": ["#viewport", "#credits-track", "#ui-closing"],
             },
         ],
     },
@@ -949,9 +711,12 @@ def main():
                     print(f"  - {err}")
 
         if args.port is None and args.package is None and not args.zip and args.custom_port_check > 0:
-            custom_pkg = "commentviewer"
+            custom_pkg = CUSTOM_PORT_CHECK_PACKAGE
             zip_path = built_zips.get(custom_pkg)
-            if zip_path is not None:
+            if zip_path is None:
+                print(f"[FAIL] {custom_pkg} (custom port {args.custom_port_check}): built ZIP not available")
+                failed.append(f"{custom_pkg}@port{args.custom_port_check}")
+            else:
                 ok, errs = run_package_smoke(
                     custom_pkg,
                     zip_path,

@@ -4,7 +4,7 @@
 
 ## 目次
 
-1. [配布 ZIP の展開](#1-配布-zip-の展開)
+1. [配布 ZIP の展開・Lua 導入 3 ステップ・`data/` 引き継ぎ](#1-配布-zip-の展開lua-導入-3-ステップdata-引き継ぎ)
 2. [OBS ブラウザソースの追加と基本設定](#2-obs-ブラウザソースの追加と基本設定)
 3. [OBS WebSocket の有効化とパスワード設定](#3-obs-websocket-の有効化とパスワード設定)
 4. [ローカル統合サーバー（`python3 server.py`）の起動と API トークン確認](#4-ローカル統合サーバーpython3-serverpyの起動と-api-トークン確認)
@@ -13,24 +13,44 @@
 
 ---
 
-## 1. 配布 ZIP の展開
+## 1. 配布 ZIP の展開・Lua 導入 3 ステップ・`data/` 引き継ぎ
 
-配布 ZIP（`<package>-vX.Y.Z.zip`）を任意のフォルダへそのまま展開してください。
+配布パッケージは **統合パッケージ（`obs-widgets-vX.Y.Z`）** に一本化しています（わんコメ専用テンプレートの `EndRoll` のみ単独版 `endroll-vX.Y.Z.zip` も継続提供。過去の単体ウィジェット配布版が必要な場合は GitHub の既存 Releases を参照してください・新規保守対象外）。
+
+- **Windows (64-bit)**: `obs-widgets-vX.Y.Z-win64.zip`（`python/` に Embeddable Python を同梱、Python の別途インストール不要）
+- **macOS / Linux**: `obs-widgets-vX.Y.Z.zip`（Python 3 が必要）
+
+### Lua 導入 3 ステップ（推奨）
+
+1. **固定フォルダへ展開する（解凍場所固定）**: デスクトップやダウンロードフォルダでの一時展開は避け、`C:\OBS_Widgets\` や `~/OBS_Widgets/` などの**固定フォルダへそのまま展開**します。登録後はフォルダを移動・リネームしないでください。
+2. **OBS に Lua ランチャーを登録する**: OBS Studio の **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（OBS 起動時にローカルサーバーが自動起動し、OBS 終了時に自動停止します）。
+3. **管理画面で初回セットアップを完了する**: スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/Admin/`）を開き、初回セットアップウィザードに沿って設定します。
 
 ```text
-<展開先フォルダ>/
-├── Admin/               # 統合管理画面（統合パッケージ obs-widgets のみ）
-├── <WidgetDir>/         # 各ウィジェット本体（例: CommentViewer/, Ticker/ など）
+<固定の展開先フォルダ>/
+├── Admin/               # 統合管理画面
+├── <WidgetDir>/         # 各ウィジェット本体（CommentViewer/, Ticker/, EndRoll/ 等）
 ├── shared/              # 共通設定・通信スクリプト（相対パス ../shared/ で参照）
 ├── docs/                # 共通セットアップガイド等
-├── obs_widgets_launcher.lua  # OBS 自動起動 Lua ランチャー（統合パッケージ obs-widgets のみ）
+├── obs_widgets_launcher.lua  # OBS 自動起動 Lua ランチャー
 ├── python/              # 同梱 Embeddable Python（Windows 同梱版 -win64.zip のみ）
-├── server.py            # ローカル統合サーバー（サーバー同梱パッケージのみ）
-├── server/              # サーバーモジュール群（サーバー同梱パッケージのみ）
+├── server.py            # ローカル統合サーバー
+├── server/              # サーバーモジュール群
+├── data/                # ユーザー設定・認証情報・ログ・証明書・画像の保存先（起動後に生成）
 └── LICENSE
 ```
 
-> **重要**: `<WidgetDir>/` だけを取り出して別フォルダへ移動すると、HTML が相対参照している `../shared/` が読み込めず動作しません。展開されたフォルダ構成を保ったまま配置してください（わんコメ用テンプレートの `EndRoll/` のみ配置ルールが異なります）。
+> **重要（フォルダ構成の維持と EndRoll の例外）**:
+> - `<WidgetDir>/` だけを取り出して別フォルダへ移動すると、HTML が相対参照している `../shared/` が読み込めず動作しません。展開されたフォルダ構成を保ったまま配置してください。
+> - **EndRoll のみ配置ルールが異なります**: `EndRoll/index.html` はわんコメの `../../preset/__origin/js/onesdk.js` を相対参照するため、`http://localhost:8080/EndRoll/index.html` では動作しません（OneSDK 未検出）。`EndRoll/` フォルダごとわんコメの `templates` フォルダの **2 階層下（例: `templates/custom/EndRoll/`）** へコピーし、OBS ブラウザソースで **「ローカルファイル」** を指定してください（詳細: [EndRoll/README.md](../EndRoll/README.md)）。
+> - `twitch-audio-panner/` は別リポジトリ切り出し予定（#160）までの暫定同梱です。
+
+### アップデート時の `data/` 引き継ぎ手順
+
+1. **OBS Studio を終了**し、ローカルサーバーが完全に停止していることを確認します。
+2. 新しいバージョンの ZIP を新しい固定フォルダへ展開します（旧フォルダへの上書き展開は非推奨）。
+3. 旧フォルダ内の `data/` フォルダを、新しい展開フォルダ直下へ丸ごとコピーします。
+4. OBS Studio の「ツール → スクリプト」で旧 `obs_widgets_launcher.lua` を削除し、新しい展開フォルダの `obs_widgets_launcher.lua` を登録し直します。
 
 ---
 
@@ -59,7 +79,7 @@ OBS と連携するウィジェット（シーン連動・BGM 自動ダッキン
 2. **「WebSocket サーバーを有効にする」** にチェックを入れます。
 3. **サーバーポート** は既定の `4455` のままにします。
 4. **「認証を有効にする」** にチェックを入れ、任意のパスワードを設定して「OK」を押します（LAN 経由利用時は必須、同一 PC 内のみでも設定を推奨します）。
-5. 設定したパスワードや OBS 共通設定（ポート・シーン名・ソース名・フィルタ名等）はサーバー設定（正本: `data/twitch_config.json`）に一元保存され、各ウィジェットへ `/api/config` 経由で自動配信されます。統合管理画面（`http://localhost:8080/admin/`）の初回セットアップウィザードまたは「共通設定」タブから接続テストと保存を行えます。
+5. 設定したパスワードや OBS 共通設定（ポート・シーン名・ソース名・フィルタ名等）はサーバー設定（正本: `data/twitch_config.json`）に一元保存され、各ウィジェットへ `/api/config` 経由で自動配信されます。統合管理画面（`http://localhost:8080/Admin/`）の初回セットアップウィザードまたは「共通設定」タブから接続テストと保存を行えます。
 
 ### 設定の保存先と移行
 
@@ -80,7 +100,7 @@ OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `
 
 - **Windows 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip`）の場合（推奨）**:
   - `python/` フォルダに Embeddable Python が同梱されているため、Python の別途インストールは不要です。OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録すると、OBS 起動時に自動で窓なし起動し、OBS 終了時に自動停止します。
-- **手動起動（macOS / Linux / 単体ウィジェットパッケージ）の場合**:
+- **手動起動（macOS / Linux / Lua ランチャーを使わない場合）**:
 1. ターミナル（Windows の場合はコマンドプロンプトまたは PowerShell）を開き、展開したパッケージのルートフォルダへ移動します。
 2. 以下を実行してサーバーを起動します（Python 3 標準ライブラリのみで動作し、`pip install` は不要です）。
    ```bash
@@ -88,8 +108,8 @@ OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `
    ```
    （Windows では `py server.py` または `python server.py` を使用してください。Python が未導入の場合は [python.org](https://www.python.org/downloads/windows/) から Python 3 を導入してください（`.msix` が開けない場合は PowerShell で `Add-AppxPackage .\python-manager-*.msix` と `py install --configure -y` を実行）。なお、`.py` が Python に関連付けられていれば `server.py` のダブルクリック起動も可能です。）
 3. `http://localhost:8080` で待ち受けが開始されれば起動完了です。ウィジェット利用中はターミナルを閉じずに起動したままにしてください（終了は `Ctrl+C`）。
-4. ブラウザで `http://localhost:8080/`（または `http://localhost:8080/admin/`）を開くと**統合管理画面**が表示されます。初回起動時は**初回セットアップウィザード**が自動で開くため、案内に沿って使う機能の選択・OBS 接続テスト・共通設定・OBS ブラウザソース URL のコピーを行ってください（ウィザードは管理画面右上のボタンからいつでも再実行できます）。
-5. Twitch / ツイキャス / YouTube 枠作成 API の外部連携が必要な場合は、統合管理画面の **「外部連携」タブ**（`http://localhost:8080/admin/#integrations`）を開いてください。画面内の手順ガイド・開発者コンソールへの直リンク・Redirect URI のワンクリックコピー・認証情報入力（YouTube は JSON ファイル選択/ドロップ対応）・OAuth 認可・接続テストをファイル手編集やサーバー再起動なしで完結できます（時計・お知らせバー・PNGアバター・音声コマンド・YouTube コメント読み取り等は開発者登録不要です）。
+4. ブラウザで `http://localhost:8080/`（または `http://localhost:8080/Admin/`）を開くと**統合管理画面**が表示されます。初回起動時は**初回セットアップウィザード**が自動で開くため、案内に沿って使う機能の選択・OBS 接続テスト・共通設定・OBS ブラウザソース URL のコピーを行ってください（ウィザードは管理画面右上のボタンからいつでも再実行できます）。
+5. Twitch / ツイキャス / YouTube 枠作成 API の外部連携が必要な場合は、統合管理画面の **「外部連携」タブ**（`http://localhost:8080/Admin/#integrations`）を開いてください。画面内の手順ガイド・開発者コンソールへの直リンク・Redirect URI のワンクリックコピー・認証情報入力（YouTube は JSON ファイル選択/ドロップ対応）・OAuth 認可・接続テストをファイル手編集やサーバー再起動なしで完結できます（時計・お知らせバー・PNGアバター・音声コマンド・YouTube コメント読み取り等は開発者登録不要です）。
 
 ### 待ち受けポートを変更する場合
 
