@@ -45,7 +45,29 @@
     }
   }
 
+  function clearAnnotationCanvas() {
+    try {
+      const canvas = document.getElementById('annotate-canvas');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    } catch (_) {}
+  }
+
+  function shouldClearAnnotationsOnTransition(prevActive, prevKey, nextActive, nextKey) {
+    const Annotate = window.ChatCanvasAnnotate;
+    if (Annotate && typeof Annotate.shouldClearOverlayAnnotations === 'function') {
+      return Annotate.shouldClearOverlayAnnotations(prevActive, prevKey, nextActive, nextKey);
+    }
+    if (prevActive !== true) return false;
+    if (nextActive !== true) return true;
+    return prevKey !== null && prevKey !== '' && prevKey !== nextKey;
+  }
+
   function clearDisplay() {
+    const wasActive = desiredActive;
+    const prevKey = latestDesiredKey;
     desiredActive = false;
     appliedImageKey = null;
     latestDesiredKey = null;
@@ -54,6 +76,9 @@
       imgEl.removeAttribute('src');
     }
     revokeCurrentUrl();
+    if (shouldClearAnnotationsOnTransition(wasActive, prevKey, false, null)) {
+      clearAnnotationCanvas();
+    }
   }
 
   function decodeImageUrl(url) {
@@ -127,8 +152,17 @@
       return;
     }
     const imageKey = makeImageKey(seq, state.updated_at);
+    const shouldClearAnnotations = shouldClearAnnotationsOnTransition(
+      desiredActive,
+      latestDesiredKey,
+      true,
+      imageKey
+    );
     desiredActive = true;
     latestDesiredKey = imageKey;
+    if (shouldClearAnnotations) {
+      clearAnnotationCanvas();
+    }
     if (appliedImageKey === imageKey && imgEl && !imgEl.hidden) {
       return;
     }

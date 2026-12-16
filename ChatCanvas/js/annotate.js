@@ -289,6 +289,18 @@
     return true;
   }
 
+  /**
+   * 共有状態 (SSE) の遷移に伴い、オーバーレイの注記キャンバスをクリアすべきか判定する。
+   * - active: true -> false（共有解除 / Fail-Closed）で true
+   * - active: true のまま (seq, updated_at) キーが変化（別画像への再共有）で true
+   * - active: false 継続中（未共有時の SSE 切断・再接続を含む）は false（障害分離・未共有注記を維持）
+   */
+  function shouldClearOverlayAnnotations(prevActive, prevImageKey, nextActive, nextImageKey) {
+    if (prevActive !== true) return false;
+    if (nextActive !== true) return true;
+    return prevImageKey !== null && prevImageKey !== '' && prevImageKey !== nextImageKey;
+  }
+
   function cloneStrokeItem(item) {
     if (item.type === TOOLS.PEN) {
       return {
@@ -544,6 +556,7 @@
     computeStageLayout,
     clientToNormalizedStage,
     shouldRunAnnotateAutoSync,
+    shouldClearOverlayAnnotations,
     createAnnotateHistory,
     drawPenSegment,
     drawArrow,

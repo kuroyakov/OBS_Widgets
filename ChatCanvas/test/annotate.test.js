@@ -257,3 +257,38 @@ test('pad.js invariant: /api/chatcanvas/share only sends composeFinalCanvas() ou
   const broadcastMatches = padSource.match(/BroadcastCustomEvent/g) || [];
   assert.equal(broadcastMatches.length, 1, 'BroadcastCustomEvent must be funneled through a single helper in pad.js');
 });
+
+test('shouldClearOverlayAnnotations clears on unshare and re-share transitions while preserving unshared notes (M-2 / REQ-06 / A11)', () => {
+  // active: true -> false（共有解除・Fail-Closed）はクリア
+  assert.equal(annotate.shouldClearOverlayAnnotations(true, '1:100', false, null), true);
+  // active: true -> true で (seq, updated_at) キー変化（別画像への再共有）はクリア
+  assert.equal(annotate.shouldClearOverlayAnnotations(true, '1:100', true, '2:200'), true);
+  assert.equal(annotate.shouldClearOverlayAnnotations(true, '1:100', true, '1:200'), true);
+  // active: true -> true で同一キー（SSE 再接続再同期など）は維持
+  assert.equal(annotate.shouldClearOverlayAnnotations(true, '1:100', true, '1:100'), false);
+  // active: false -> false（未共有継続・SSE 切断再接続）は維持
+  assert.equal(annotate.shouldClearOverlayAnnotations(false, null, false, null), false);
+  // active: false -> true（初回共有受信）は維持
+  assert.equal(annotate.shouldClearOverlayAnnotations(false, null, true, '1:100'), false);
+});
+
+test('pad.js and overlay.js invariants for M-1 (cancel sync), M-2 (SSE annotation clear), and L-1 (clear button)', () => {
+  const padSource = fs.readFileSync(path.join(__dirname, '..', 'js', 'pad.js'), 'utf8');
+  const overlaySource = fs.readFileSync(path.join(__dirname, '..', 'js', 'overlay.js'), 'utf8');
+
+  // M-1: cancelAnnotateStroke は syncOverlay 有効時に syncAnnotateHistoryToOBS() を呼ぶ
+  const cancelFnMatch = padSource.match(/function cancelAnnotateStroke\([^)]*\)[\s\S]*?^  \}/m);
+  assert.ok(cancelFnMatch, 'cancelAnnotateStroke must exist');
+  assert.ok(cancelFnMatch[0].includes('syncAnnotateHistoryToOBS()'), 'cancelAnnotateStroke must resync OBS overlay on stroke cancel');
+  assert.ok(padSource.includes('cancelAnnotateStroke({ syncOverlay: false })'), 'clearAnnotateLayer must avoid double-send with syncOverlay: false');
+
+  // L-1: btnAnnotateClear は OBS 接続中であればローカル履歴 0 件でも押下可能
+  assert.ok(
+    padSource.includes('btnAnnotateClear.disabled = !Annotate || !annotateHistory || (!isConnected && annotateHistory.count() === 0);'),
+    'btnAnnotateClear must remain enabled while connected even with 0 local strokes'
+  );
+
+  // M-2: overlay.js は共有解除・再共有遷移時に clearAnnotationCanvas() を呼ぶ
+  assert.ok(overlaySource.includes('function clearAnnotationCanvas()'), 'overlay.js must define clearAnnotationCanvas()');
+  assert.ok(overlaySource.includes('shouldClearAnnotationsOnTransition('), 'overlay.js must check state transitions for annotation clearing');
+});

@@ -501,7 +501,8 @@
       btnAnnotateRedo.disabled = !annotateHistory || !annotateHistory.canRedo();
     }
     if (btnAnnotateClear) {
-      btnAnnotateClear.disabled = !annotateHistory || annotateHistory.count() === 0;
+      // リロード直後や別端末の注記を緊急消去できるよう、OBS 接続中は履歴 0 件でも押下可能にする
+      btnAnnotateClear.disabled = !Annotate || !annotateHistory || (!isConnected && annotateHistory.count() === 0);
     }
     updatePiiBar();
     if (blurCountEl) {
@@ -1359,7 +1360,7 @@
     annotateStage.style.height = `${dims.height}px`;
   }
 
-  function cancelAnnotateStroke() {
+  function cancelAnnotateStroke({ syncOverlay = true } = {}) {
     const hadStroke = isAnnotateDrawing || annotateStrokePoints.length > 0 || annotateStartPoint !== null;
     isAnnotateDrawing = false;
     annotateStrokePoints = [];
@@ -1369,15 +1370,18 @@
       annotatePreviewCtx.clearRect(0, 0, annotatePreviewCanvas.width, annotatePreviewCanvas.height);
     }
     if (hadStroke) {
-      // ペン描画途中でキャンセルされた場合は確定済み履歴のみへ巻き戻す
+      // ペン描画途中でキャンセルされた場合は確定済み履歴のみへ巻き戻し、OBS Overlay 側とも整合させる
       redrawAnnotateCanvas();
+      if (syncOverlay) {
+        syncAnnotateHistoryToOBS();
+      }
     }
     return hadStroke;
   }
 
   function clearAnnotateLayer({ broadcast = true } = {}) {
     if (!Annotate || !annotateHistory) return;
-    cancelAnnotateStroke();
+    cancelAnnotateStroke({ syncOverlay: false });
     annotateHistory.clear();
     redrawAnnotateCanvas();
     if (broadcast) {
