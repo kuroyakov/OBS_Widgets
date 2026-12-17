@@ -557,7 +557,7 @@ class ConfigCorruptError(RuntimeError):
     """twitch_config.json が破損しているため保存を抑止した際に送出される例外 (Issue #148)。"""
 
 
-_CONFIG_CACHE = {"key": None, "value": None, "status": None}
+_CONFIG_CACHE = {"key": None, "value": None, "status": None, "explicit_enabled_widgets": None}
 
 
 def _make_config_status(status, error_code=None, line=None, column=None):
@@ -591,12 +591,19 @@ def _ensure_config_loaded_locked():
     key = _config_file_key()
     cached = _CONFIG_CACHE["value"]
     cached_status = _CONFIG_CACHE.get("status")
-    if cached is not None and cached_status is not None and _CONFIG_CACHE["key"] == key:
+    cached_explicit = _CONFIG_CACHE.get("explicit_enabled_widgets")
+    if (
+        cached is not None
+        and cached_status is not None
+        and cached_explicit is not None
+        and _CONFIG_CACHE["key"] == key
+    ):
         return
-    fresh, status = _load_twitch_config_uncached_with_status()
+    fresh, status, explicit_enabled = _load_twitch_config_uncached_with_meta()
     _CONFIG_CACHE["key"] = key
     _CONFIG_CACHE["value"] = fresh
     _CONFIG_CACHE["status"] = status
+    _CONFIG_CACHE["explicit_enabled_widgets"] = explicit_enabled
 
 
 def load_twitch_config():
@@ -610,6 +617,13 @@ def get_twitch_config_status():
     with _CONFIG_LOCK:
         _ensure_config_loaded_locked()
         return copy.deepcopy(_CONFIG_CACHE["status"])
+
+
+def get_explicit_enabled_widgets():
+    """twitch_config.json に明示保存されていた enabled_widgets の真偽値マップを返す（防御コピー）。"""
+    with _CONFIG_LOCK:
+        _ensure_config_loaded_locked()
+        return dict(_CONFIG_CACHE["explicit_enabled_widgets"])
 
 
 def _apply_category_preset_overrides():
@@ -1163,7 +1177,22 @@ def _normalize_loaded_obs_fields(cfg):
     cfg["widget_styles"] = merged_styles
 
 
-def _load_twitch_config_uncached_with_status():
+def _extract_explicit_enabled_widgets(raw_cfg):
+    """twitch_config.json の生辞書から明示記載された bool 値の enabled_widgets のみを抽出する。"""
+    explicit = {}
+    if not isinstance(raw_cfg, dict):
+        return explicit
+    raw_enabled = raw_cfg.get("enabled_widgets")
+    if not isinstance(raw_enabled, dict):
+        return explicit
+    for wkey in KNOWN_WIDGET_IDS:
+        val = raw_enabled.get(wkey)
+        if isinstance(val, bool):
+            explicit[wkey] = val
+    return explicit
+
+
+def _load_twitch_config_uncached_with_meta():
     with _CONFIG_LOCK:
         base = {
             "client_id": "",
@@ -1196,11 +1225,12 @@ def _load_twitch_config_uncached_with_status():
             "viewer_settings": DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
         }
         if not os.path.exists(CONFIG_FILE):
-            return base, _make_config_status(CONFIG_STATUS_MISSING)
+            return base, _make_config_status(CONFIG_STATUS_MISSING), {}
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
+                explicit_enabled = _extract_explicit_enabled_widgets(loaded)
                 base.update(loaded)
                 if "viewer_settings" in loaded and isinstance(loaded["viewer_settings"], dict):
                     merged_vs = DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
@@ -1208,16 +1238,16 @@ def _load_twitch_config_uncached_with_status():
                     base["viewer_settings"] = merged_vs
                 _scrub_template_placeholders(base)
                 _normalize_loaded_obs_fields(base)
-                return base, _make_config_status(CONFIG_STATUS_OK)
+                return base, _make_config_status(CONFIG_STATUS_OK), explicit_enabled
             print("Error loading twitch_config.json: root_not_object (root must be a JSON object)")
             _backup_corrupt_config_file()
-            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_ROOT_NOT_OBJECT)
+            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_ROOT_NOT_OBJECT), {}
         except FileNotFoundError:
-            return base, _make_config_status(CONFIG_STATUS_MISSING)
+            return base, _make_config_status(CONFIG_STATUS_MISSING), {}
         except UnicodeDecodeError:
             print("Error loading twitch_config.json: invalid_encoding")
             _backup_corrupt_config_file()
-            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_INVALID_ENCODING)
+            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_INVALID_ENCODING), {}
         except json.JSONDecodeError as e:
             status = _make_config_status(
                 CONFIG_STATUS_CORRUPT,
@@ -1230,11 +1260,16 @@ def _load_twitch_config_uncached_with_status():
                 f" (line {status['line']}, column {status['column']})"
             )
             _backup_corrupt_config_file()
-            return base, status
+            return base, status, {}
         except Exception:
             print("Error loading twitch_config.json: read_error")
             _backup_corrupt_config_file()
-            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_READ_ERROR)
+            return base, _make_config_status(CONFIG_STATUS_CORRUPT, CONFIG_ERROR_READ_ERROR), {}
+
+
+def _load_twitch_config_uncached_with_status():
+    cfg, status, _explicit = _load_twitch_config_uncached_with_meta()
+    return cfg, status
 
 
 def _load_twitch_config_uncached():
@@ -1294,6 +1329,7 @@ def save_twitch_config(
         if _CONFIG_CACHE["status"].get("status") == CONFIG_STATUS_CORRUPT:
             raise ConfigCorruptError("twitch_config.json is corrupt; save aborted")
         current = copy.deepcopy(_CONFIG_CACHE["value"])
+        explicit_enabled = dict(_CONFIG_CACHE.get("explicit_enabled_widgets") or {})
         sanitized = {}
 
         for k, v in data.items():
@@ -1315,6 +1351,9 @@ def save_twitch_config(
             sanitized["viewer_settings"] = vs
 
         if "enabled_widgets" in sanitized and isinstance(sanitized["enabled_widgets"], dict):
+            for wkey in KNOWN_WIDGET_IDS:
+                if wkey in sanitized["enabled_widgets"] and isinstance(sanitized["enabled_widgets"][wkey], bool):
+                    explicit_enabled[wkey] = sanitized["enabled_widgets"][wkey]
             ew = dict(DEFAULT_ENABLED_WIDGETS)
             if isinstance(current.get("enabled_widgets"), dict):
                 ew.update(current["enabled_widgets"])
@@ -1334,12 +1373,20 @@ def save_twitch_config(
 
         current.update(sanitized)
 
+        # enabled_widgets を明示保存していない状態で他設定（api_token / obs_password 等）を
+        # 保存しても、DEFAULT_ENABLED_WIDGETS が明示設定としてディスクに固定化されないようにする (Issue #181)。
+        to_write = copy.deepcopy(current)
+        if explicit_enabled:
+            to_write["enabled_widgets"] = dict(explicit_enabled)
+        else:
+            to_write.pop("enabled_widgets", None)
+
         parent_dir = os.path.dirname(os.path.abspath(CONFIG_FILE))
         tmp_file = f"{CONFIG_FILE}.tmp.{threading.get_ident()}"
         try:
             os.makedirs(parent_dir, exist_ok=True)
             with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(current, f, indent=2, ensure_ascii=False)
+                json.dump(to_write, f, indent=2, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
             if os.name == "posix":
@@ -1817,6 +1864,271 @@ def migrate_env_local_to_config(env_file=None):
                     file=sys.stderr,
                 )
                 return "error"
+
+
+_PNGTUBER_IMAGE_EXTENSIONS = frozenset({
+    ".png",
+    ".apng",
+    ".webp",
+    ".gif",
+    ".jpg",
+    ".jpeg",
+    ".avif",
+})
+
+
+def _is_non_empty_setting(value):
+    """空文字・空白のみ・テンプレートプレースホルダ (YOUR_...) を除外して実値有無を判定する。"""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped or stripped.startswith("YOUR_"):
+        return False
+    return True
+
+
+def _is_valid_json_object_file(path, label):
+    """補助設定ファイルが存在し有効な JSON オブジェクトとして読めるかを読み取り専用で検査する (T4)。"""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            parsed = json.load(f)
+        if not isinstance(parsed, dict):
+            print(f"[wizard-detect] {label} のルートが JSON オブジェクトではないため未設定扱いとします", file=sys.stderr)
+            return False
+        return True
+    except UnicodeDecodeError:
+        print(f"[wizard-detect] {label} が UTF-8 で読めないため未設定扱いとします", file=sys.stderr)
+        return False
+    except json.JSONDecodeError:
+        print(f"[wizard-detect] {label} の JSON 構文が不正なため未設定扱いとします", file=sys.stderr)
+        return False
+    except OSError as exc:
+        print(f"[wizard-detect] {label} の読み込みに失敗したため未設定扱いとします ({type(exc).__name__})", file=sys.stderr)
+        return False
+
+
+def _has_comment_viewer_users_file(path):
+    """comment_viewer_users.json に 1 件以上のユーザー記録があるかを読み取り専用で検査する (T4)。"""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            parsed = json.load(f)
+        if not isinstance(parsed, dict):
+            print("[wizard-detect] comment_viewer_users.json のルートが JSON オブジェクトではないため未設定扱いとします", file=sys.stderr)
+            return False
+        return any(isinstance(k, str) and isinstance(v, dict) for k, v in parsed.items())
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+        print(
+            f"[wizard-detect] comment_viewer_users.json の読み込みに失敗したため未設定扱いとします ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return False
+
+
+def _has_pngtuber_custom_images(dir_path):
+    """pngtuber_images ディレクトリ配下に有効な画像ファイルが存在するかを読み取り専用で検査する (T4)。"""
+    if not dir_path or not os.path.isdir(dir_path):
+        return False
+    try:
+        for _root, dirs, files in os.walk(dir_path):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in files:
+                if name.startswith("."):
+                    continue
+                _, ext = os.path.splitext(name)
+                if ext.lower() in _PNGTUBER_IMAGE_EXTENSIONS:
+                    return True
+        return False
+    except OSError as exc:
+        print(
+            f"[wizard-detect] pngtuber_images の走査に失敗したため未設定扱いとします ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return False
+
+
+def _viewer_settings_modified(viewer_settings):
+    if not isinstance(viewer_settings, dict):
+        return False
+    for key, default_val in DEFAULT_COMMENT_VIEWER_SETTINGS.items():
+        if key not in viewer_settings:
+            continue
+        val = viewer_settings[key]
+        if isinstance(default_val, bool):
+            if not isinstance(val, bool) or val != default_val:
+                return True
+        elif isinstance(val, bool) or val != default_val:
+            return True
+    return False
+
+
+def _widget_style_modified(widget_styles, wkey):
+    if not isinstance(widget_styles, dict):
+        return False
+    current = widget_styles.get(wkey)
+    default = DEFAULT_WIDGET_STYLES.get(wkey)
+    if not isinstance(current, dict) or not isinstance(default, dict):
+        return False
+    for key, default_val in default.items():
+        if key not in current:
+            continue
+        val = current[key]
+        if isinstance(default_val, bool):
+            if not isinstance(val, bool) or val != default_val:
+                return True
+        elif isinstance(val, bool) or val != default_val:
+            return True
+    return False
+
+
+def _resolve_widget_detect_dirs(data_dir=None, base_dir=None):
+    """補助設定ファイル探索用の data_dir / legacy base_dir を解決する。
+
+    テスト等で CONFIG_FILE がデフォルト以外へ差し替えられている場合は、
+    CONFIG_FILE の親ディレクトリを data_dir とし、リポジトリ直下の旧ファイル誤検出を防ぐ。
+    """
+    if data_dir is not None:
+        resolved_data = data_dir
+    elif CONFIG_FILE != _DEFAULT_CONFIG_FILE:
+        resolved_data = os.path.dirname(os.path.abspath(CONFIG_FILE))
+    else:
+        resolved_data = DATA_DIR
+
+    if base_dir is not None:
+        resolved_base = base_dir
+    elif CONFIG_FILE == _DEFAULT_CONFIG_FILE and data_dir is None:
+        resolved_base = BASE_DIR
+    else:
+        resolved_base = None
+    return resolved_data, resolved_base
+
+
+def detect_configured_widgets(
+    config=None,
+    *,
+    explicit_enabled_widgets=None,
+    data_dir=None,
+    base_dir=None,
+):
+    """全 9 機能について、現在構成から観測可能な「設定済み」状態を読み取り専用で判定する (Issue #181)。
+
+    - 補助設定ファイル検査は読み取り専用とし、未存在時のファイル作成や自動移行を行わない (T4)。
+    - pngtuber_config.example.json フォールバックは設定済みと誤認しない (T4)。
+    - screen_share_annotate / midi_keyboard / end_roll はサーバー側専用設定ファイルを持たないため、
+      明示的な enabled_widgets[id] === True のみで判定する (T9)。
+    - stamp_alert は Twitch 認証のみでは comment_viewer と区別不能なため、
+      widget_styles.stamp_alert の変更のみで判定する (T9)。
+    """
+    cfg = load_twitch_config() if config is None else (config if isinstance(config, dict) else {})
+    if explicit_enabled_widgets is None:
+        explicit = get_explicit_enabled_widgets() if config is None else {}
+    elif isinstance(explicit_enabled_widgets, dict):
+        explicit = explicit_enabled_widgets
+    else:
+        explicit = {}
+
+    resolved_data, resolved_base = _resolve_widget_detect_dirs(data_dir=data_dir, base_dir=base_dir)
+
+    def _candidate_paths(filename):
+        paths = [os.path.join(resolved_data, filename)]
+        if resolved_base is not None:
+            legacy = os.path.join(resolved_base, filename)
+            if not _same_path(legacy, paths[0]):
+                paths.append(legacy)
+        return paths
+
+    # 1. comment_viewer
+    yt_handle = cfg.get("youtube_handle")
+    has_yt_handle = _is_non_empty_setting(yt_handle) and str(yt_handle).strip().lower() != "@your_channel"
+    comment_viewer_configured = (
+        (_is_non_empty_setting(cfg.get("client_id")) and _is_non_empty_setting(cfg.get("access_token")))
+        or _is_non_empty_setting(cfg.get("channel_name"))
+        or has_yt_handle
+        or (
+            _is_non_empty_setting(cfg.get("twitcasting_access_token"))
+            and _is_non_empty_setting(cfg.get("twitcasting_user_id"))
+        )
+        or _viewer_settings_modified(cfg.get("viewer_settings"))
+        or _widget_style_modified(cfg.get("widget_styles"), "comment_viewer")
+        or any(_has_comment_viewer_users_file(p) for p in _candidate_paths("comment_viewer_users.json"))
+    )
+
+    # 2. png_avatar (pngtuber_config.example.json は参照しない)
+    env_obs_names = read_env_local_obs_names()
+    env_pngtuber_src = env_obs_names.get("pngtuber_source_name") if isinstance(env_obs_names, dict) else ""
+    png_img_dirs = [os.path.join(resolved_data, "pngtuber_images")]
+    if resolved_base is not None:
+        legacy_img_dir = os.path.join(resolved_base, "PngTuber", "images")
+        if not _same_path(legacy_img_dir, png_img_dirs[0]):
+            png_img_dirs.append(legacy_img_dir)
+    png_avatar_configured = (
+        any(_is_valid_json_object_file(p, "pngtuber_config.json") for p in _candidate_paths("pngtuber_config.json"))
+        or _is_non_empty_setting(cfg.get("pngtuber_source_name"))
+        or _is_non_empty_setting(env_pngtuber_src)
+        or any(_has_pngtuber_custom_images(d) for d in png_img_dirs)
+    )
+
+    # 3. voice_command
+    voice_command_configured = any(
+        _is_valid_json_object_file(p, "voice_command_config.json")
+        for p in _candidate_paths("voice_command_config.json")
+    )
+
+    # 4. clock
+    clock_configured = _widget_style_modified(cfg.get("widget_styles"), "clock")
+
+    # 5. ticker
+    raw_speed = cfg.get("ticker_speed")
+    ticker_speed_modified = (
+        not isinstance(raw_speed, bool)
+        and isinstance(raw_speed, (int, float))
+        and raw_speed != 80
+    )
+    raw_presets = cfg.get("ticker_presets")
+    ticker_configured = (
+        _is_non_empty_setting(cfg.get("current_ticker"))
+        or (isinstance(raw_presets, list) and len(raw_presets) > 0)
+        or ticker_speed_modified
+        or _widget_style_modified(cfg.get("widget_styles"), "ticker")
+    )
+
+    # 6. stamp_alert (T9: Twitch 認証のみでは comment_viewer と区別できないため style 変更のみ)
+    stamp_alert_configured = _widget_style_modified(cfg.get("widget_styles"), "stamp_alert")
+
+    # 7-9. screen_share_annotate / midi_keyboard / end_roll (T9: 明示 enabled_widgets のみ)
+    return {
+        "comment_viewer": bool(comment_viewer_configured),
+        "png_avatar": bool(png_avatar_configured),
+        "voice_command": bool(voice_command_configured),
+        "screen_share_annotate": explicit.get("screen_share_annotate") is True,
+        "clock": bool(clock_configured),
+        "ticker": bool(ticker_configured),
+        "stamp_alert": bool(stamp_alert_configured),
+        "midi_keyboard": explicit.get("midi_keyboard") is True,
+        "end_roll": explicit.get("end_roll") is True,
+    }
+
+
+def resolve_wizard_initial_enabled(configured_widgets, explicit_enabled_widgets=None):
+    """ウィザード Step 1 の初期チェック状態を解決する (Issue #181)。
+
+    優先順位:
+    1. twitch_config.json に明示保存された enabled_widgets の真偽値 (bool) を正本とする。
+    2. 未記載のキーは configured_widgets（実構成の観測結果）を反映する（未設定は False）。
+    """
+    explicit = explicit_enabled_widgets if isinstance(explicit_enabled_widgets, dict) else {}
+    configured = configured_widgets if isinstance(configured_widgets, dict) else {}
+    resolved = {}
+    for wid in KNOWN_WIDGET_IDS:
+        val = explicit.get(wid)
+        if isinstance(val, bool):
+            resolved[wid] = val
+        else:
+            resolved[wid] = bool(configured.get(wid, False))
+    return resolved
 
 
 # 注: server.config の import だけで旧ファイル移行が発火しないよう、

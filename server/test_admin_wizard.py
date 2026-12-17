@@ -939,5 +939,624 @@ function createHarness(opts = {}) {
 """)
 
 
+class TestWizardConfigStateDetection(_AdminServerTestBase):
+    """Issue #181: 初期セットアップウィザードの現在構成反映・異常系耐性テスト (T2/T3/T4/T7/T9)。"""
+
+    def test_fresh_environment_all_unconfigured_and_read_only(self):
+        st, _, raw = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st, 200)
+        cfg = json.loads(raw.decode("utf-8"))
+
+        self.assertEqual(cfg["config_status"]["status"], "missing")
+        self.assertEqual(set(cfg["configured_widgets"].keys()), set(server_config.KNOWN_WIDGET_IDS))
+        self.assertEqual(set(cfg["wizard_initial_enabled"].keys()), set(server_config.KNOWN_WIDGET_IDS))
+        for wid in server_config.KNOWN_WIDGET_IDS:
+            self.assertFalse(cfg["configured_widgets"][wid], f"{wid} should be unconfigured")
+            self.assertFalse(cfg["wizard_initial_enabled"][wid], f"{wid} should be unchecked")
+        # 読み取り専用検査で未存在ファイルを作成しないこと (T4)
+        self.assertEqual(os.listdir(self._tmpdir.name), [])
+
+    def test_existing_environment_without_enabled_widgets_reflects_actual_config(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "client_id": "cid-real",
+                "access_token": "tok-real",
+                "current_ticker": "配信開始しました",
+                "widget_styles": {
+                    "clock": {"preset": "neon"},
+                    "stamp_alert": {"position": "right"},
+                },
+            }, f)
+        with open(os.path.join(self._tmpdir.name, "pngtuber_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"open_threshold": 0.05}, f)
+        with open(os.path.join(self._tmpdir.name, "voice_command_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"enabled": True}, f)
+
+        st, _, raw = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st, 200)
+        cfg = json.loads(raw.decode("utf-8"))
+
+        expected_true = {"comment_viewer", "png_avatar", "voice_command", "clock", "ticker", "stamp_alert"}
+        expected_false = {"screen_share_annotate", "midi_keyboard", "end_roll"}
+        for wid in expected_true:
+            self.assertTrue(cfg["configured_widgets"][wid], f"{wid} should be configured")
+            self.assertTrue(cfg["wizard_initial_enabled"][wid], f"{wid} should be initially checked")
+        for wid in expected_false:
+            self.assertFalse(cfg["configured_widgets"][wid], f"{wid} should be unconfigured (T9)")
+            self.assertFalse(cfg["wizard_initial_enabled"][wid], f"{wid} should be unchecked (T9)")
+
+        # enabled_widgets を含まない別設定保存（api_token / obs_password 等）で
+        # DEFAULT_ENABLED_WIDGETS が明示設定として固定化されないこと
+        server_config.save_twitch_config({"obs_password": "pw-keep"})
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            on_disk = json.load(f)
+        self.assertNotIn("enabled_widgets", on_disk)
+        self.assertEqual(server_config.get_explicit_enabled_widgets(), {})
+
+    def test_explicit_enabled_widgets_respected_independently_from_configured_badge(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "enabled_widgets": {
+                    "png_avatar": False,
+                    "end_roll": True,
+                    "screen_share_annotate": True,
+                    "midi_keyboard": False,
+                },
+            }, f)
+        with open(os.path.join(self._tmpdir.name, "pngtuber_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"open_threshold": 0.04}, f)
+
+        st, _, raw = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st, 200)
+        cfg = json.loads(raw.decode("utf-8"))
+
+        # png_avatar: 設定済みバッジは True だが、明示オフを尊重してチェックは False
+        self.assertTrue(cfg["configured_widgets"]["png_avatar"])
+        self.assertFalse(cfg["wizard_initial_enabled"]["png_avatar"])
+        # T9: サーバー側設定ファイルを持たない 3 機能は明示 enabled_widgets のみで判定
+        self.assertTrue(cfg["configured_widgets"]["end_roll"])
+        self.assertTrue(cfg["wizard_initial_enabled"]["end_roll"])
+        self.assertTrue(cfg["configured_widgets"]["screen_share_annotate"])
+        self.assertTrue(cfg["wizard_initial_enabled"]["screen_share_annotate"])
+        self.assertFalse(cfg["configured_widgets"]["midi_keyboard"])
+        self.assertFalse(cfg["wizard_initial_enabled"]["midi_keyboard"])
+
+    def test_observability_boundaries_and_auxiliary_signals(self):
+        # 1. Twitch 認証のみでは comment_viewer=True, stamp_alert=False (T9)
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump({"client_id": "cid", "access_token": "tok"}, f)
+        server_config._CONFIG_CACHE["key"] = None
+        detected = server_config.detect_configured_widgets(
+            server_config.load_twitch_config(),
+            explicit_enabled_widgets=server_config.get_explicit_enabled_widgets(),
+            data_dir=self._tmpdir.name,
+        )
+        self.assertTrue(detected["comment_viewer"])
+        self.assertFalse(detected["stamp_alert"])
+
+        # 2. プレースホルダ (YOUR_..., @your_channel) や pngtuber_config.example.json は未設定扱い (T3/T4)
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "client_id": "YOUR_CLIENT_ID",
+                "access_token": "YOUR_ACCESS_TOKEN",
+                "channel_name": "YOUR_CHANNEL_NAME",
+                "youtube_handle": "@your_channel",
+                "pngtuber_source_name": "   ",
+            }, f)
+        with open(os.path.join(self._tmpdir.name, "pngtuber_config.example.json"), "w", encoding="utf-8") as f:
+            json.dump({"open_threshold": 0.03}, f)
+        server_config._CONFIG_CACHE["key"] = None
+        detected_placeholder = server_config.detect_configured_widgets(
+            server_config.load_twitch_config(),
+            explicit_enabled_widgets=server_config.get_explicit_enabled_widgets(),
+            data_dir=self._tmpdir.name,
+        )
+        for wid in server_config.KNOWN_WIDGET_IDS:
+            self.assertFalse(detected_placeholder[wid], f"placeholder must not mark {wid} configured")
+
+        # 3. comment_viewer_users.json と pngtuber_images/ のカスタム画像で検出されること
+        with open(os.path.join(self._tmpdir.name, "comment_viewer_users.json"), "w", encoding="utf-8") as f:
+            json.dump({"twitch:alice": {"call_name": "Alice"}}, f)
+        img_dir = os.path.join(self._tmpdir.name, "pngtuber_images")
+        os.makedirs(img_dir, exist_ok=True)
+        with open(os.path.join(img_dir, "avatar.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+        detected_aux = server_config.detect_configured_widgets(
+            server_config.load_twitch_config(),
+            explicit_enabled_widgets=server_config.get_explicit_enabled_widgets(),
+            data_dir=self._tmpdir.name,
+        )
+        self.assertTrue(detected_aux["comment_viewer"])
+        self.assertTrue(detected_aux["png_avatar"])
+
+    def test_corrupt_auxiliary_and_partial_invalid_types_fail_safely_without_side_effects(self):
+        # 破損・非 UTF-8・ルート非オブジェクトの補助設定ファイル
+        pt_path = os.path.join(self._tmpdir.name, "pngtuber_config.json")
+        vc_path = os.path.join(self._tmpdir.name, "voice_command_config.json")
+        users_path = os.path.join(self._tmpdir.name, "comment_viewer_users.json")
+        with open(pt_path, "w", encoding="utf-8") as f:
+            f.write("{invalid json")
+        with open(vc_path, "wb") as f:
+            f.write(b"\xff\xfe\xfd")
+        with open(users_path, "w", encoding="utf-8") as f:
+            f.write("[]")
+
+        # 型不正混入の enabled_widgets (T3)
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "enabled_widgets": {
+                    "clock": "true",
+                    "ticker": 1,
+                    "png_avatar": None,
+                    "end_roll": True,
+                },
+            }, f)
+
+        st, _, raw = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st, 200)
+        cfg = json.loads(raw.decode("utf-8"))
+        self.assertFalse(cfg["configured_widgets"]["png_avatar"])
+        self.assertFalse(cfg["configured_widgets"]["voice_command"])
+        self.assertFalse(cfg["configured_widgets"]["comment_viewer"])
+        self.assertFalse(cfg["wizard_initial_enabled"]["clock"])
+        self.assertFalse(cfg["wizard_initial_enabled"]["ticker"])
+        self.assertFalse(cfg["wizard_initial_enabled"]["png_avatar"])
+        self.assertTrue(cfg["wizard_initial_enabled"]["end_roll"])
+
+        # 補助ファイルが退避・削除・上書きされていないこと (T4/T7)
+        with open(pt_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{invalid json")
+        with open(vc_path, "rb") as f:
+            self.assertEqual(f.read(), b"\xff\xfe\xfd")
+        with open(users_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "[]")
+
+    def test_corrupt_twitch_config_returns_corrupt_status_and_blocks_save(self):
+        corrupt_body = "{not-valid-json"
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write(corrupt_body)
+        server_config._CONFIG_CACHE["key"] = None
+
+        st, _, raw = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st, 200)
+        cfg = json.loads(raw.decode("utf-8"))
+        self.assertEqual(cfg["config_status"]["status"], "corrupt")
+
+        st_save, _, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/twitch/save-config",
+            body={"wizard_completed": True},
+        )
+        self.assertEqual(st_save, 409)
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), corrupt_body)
+
+    def test_default_production_constants_path_smoke(self):
+        # デフォルト引数・本番定数参照の経路を検証 (T7)
+        with mock.patch.object(server_config, "CONFIG_FILE", server_config._DEFAULT_CONFIG_FILE):
+            server_config._CONFIG_CACHE["key"] = None
+            res = server_config.detect_configured_widgets()
+            self.assertEqual(set(res.keys()), set(server_config.KNOWN_WIDGET_IDS))
+            for wid, val in res.items():
+                self.assertIsInstance(val, bool, f"{wid} must be bool")
+
+
+class TestAdminWizardJsBehavior(unittest.TestCase):
+    """Admin/js/admin.js のウィザード状態反映・世代ガード・非破壊保存の Node VM テスト (Issue #181)。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.node_bin = shutil.which("node")
+        if not cls.node_bin:
+            raise unittest.SkipTest("node binary is not available in PATH")
+        cls.admin_js_path = os.path.join(REPO_ROOT, "Admin", "js", "admin.js")
+
+    def _run_admin_script(self, test_body):
+        harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const jsPath = process.argv[1];
+const code = fs.readFileSync(jsPath, 'utf8');
+
+class FakeEl {
+  constructor(tag, id = '') {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.id = id;
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.type = '';
+    this.checked = false;
+    this.hidden = false;
+    this.disabled = false;
+    this.style = {};
+    this.dataset = {};
+    this.children = [];
+    this._listeners = {};
+    const clsSet = new Set();
+    this.classList = {
+      add: (c) => clsSet.add(c),
+      remove: (c) => clsSet.delete(c),
+      toggle: (c, f) => {
+        if (f === undefined) {
+          if (clsSet.has(c)) { clsSet.delete(c); return false; }
+          clsSet.add(c); return true;
+        }
+        if (f) clsSet.add(c); else clsSet.delete(c);
+        return Boolean(f);
+      },
+      contains: (c) => clsSet.has(c),
+    };
+  }
+  set innerHTML(v) { if (v === '') this.children = []; }
+  get innerHTML() { return ''; }
+  appendChild(c) { this.children.push(c); return c; }
+  addEventListener(evt, fn) { (this._listeners[evt] ||= []).push(fn); }
+  click() { for (const fn of (this._listeners.click || [])) fn({ target: this }); }
+  dispatchChange() { for (const fn of (this._listeners.change || [])) fn({ target: this }); }
+  scrollIntoView() {}
+}
+
+function collectText(el) {
+  return (el.textContent || '') + ' ' + (el.children || []).map(collectText).join(' ');
+}
+
+function findNodes(el, pred, out = []) {
+  if (pred(el)) out.push(el);
+  for (const c of (el.children || [])) findNodes(c, pred, out);
+  return out;
+}
+
+function bootAdmin(fetchImpl) {
+  const byId = {};
+  const document = {
+    getElementById(id) {
+      if (!byId[id]) {
+        const el = new FakeEl('div', id);
+        if (id === 'wizard-section' || id === 'config-error-banner' || id === 'toast-banner') {
+          el.hidden = true;
+        }
+        byId[id] = el;
+      }
+      return byId[id];
+    },
+    createElement(tag) { return new FakeEl(tag); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    body: new FakeEl('body'),
+  };
+
+  const sandbox = {
+    window: {
+      location: { origin: 'http://localhost:8080', hostname: 'localhost', protocol: 'http:', port: '8080', hash: '' },
+      addEventListener() {},
+      open() {},
+    },
+    document,
+    navigator: { clipboard: { writeText: async () => {} } },
+    fetch: fetchImpl,
+    setTimeout,
+    clearTimeout,
+    BroadcastChannel: class { constructor() {} postMessage() {} close() {} },
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: jsPath });
+  return { byId, sandbox };
+}
+
+(async () => {
+  __TEST_BODY__
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""".replace("__TEST_BODY__", test_body)
+        proc = subprocess.run(
+            [self.node_bin, "-e", harness, self.admin_js_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Admin wizard JS test failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+
+    def test_wizard_displays_configured_badges_and_refetches_on_reopen(self):
+        self._run_admin_script(r"""
+  let configCalls = 0;
+  let currentCfg = {
+    wizard_completed: true,
+    config_status: { status: 'ok' },
+    enabled_widgets: { comment_viewer: true, clock: true, ticker: true, png_avatar: false },
+    configured_widgets: { comment_viewer: true, png_avatar: true, voice_command: false, clock: false, ticker: true, stamp_alert: false, screen_share_annotate: false, midi_keyboard: false, end_roll: false },
+    wizard_initial_enabled: { comment_viewer: true, png_avatar: false, voice_command: false, clock: false, ticker: true, stamp_alert: false, screen_share_annotate: false, midi_keyboard: false, end_roll: false },
+    obs_ws_port: 4455,
+    obs_password_configured: true,
+    streamer_name: 'Alice',
+    channel_name: 'alice_ch',
+    youtube_handle: '@alice',
+    widget_styles: {},
+    ticker_presets: [],
+  };
+  const { byId } = bootAdmin(async (url, opts) => {
+    if (String(url).startsWith('/api/config')) {
+      configCalls += 1;
+      assert.strictEqual(opts && opts.cache, 'no-store');
+      return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(currentCfg)) };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(configCalls, 1);
+
+  // 手動起動 (#btn-open-wizard) で /api/config が再取得される
+  byId['btn-open-wizard'].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(configCalls, 2);
+
+  const freeLabels = byId['wizard-widgets-free'].children;
+  const extLabels = byId['wizard-widgets-ext'].children;
+  const allLabels = [...freeLabels, ...extLabels];
+  const byWid = {};
+  for (const lbl of allLabels) {
+    const chk = findNodes(lbl, (n) => n.tagName === 'INPUT')[0];
+    const badges = findNodes(lbl, (n) => String(n.className || '').includes('badge-configured'));
+    byWid[chk.dataset.widgetId] = { checked: chk.checked, hasBadge: badges.length > 0 };
+  }
+  assert.deepStrictEqual(byWid.comment_viewer, { checked: true, hasBadge: true });
+  assert.deepStrictEqual(byWid.ticker, { checked: true, hasBadge: true });
+  // 設定済みだが明示オフ -> チェックオフ + 設定済みバッジあり
+  assert.deepStrictEqual(byWid.png_avatar, { checked: false, hasBadge: true });
+  // 未設定 -> チェックオフ + バッジなし
+  assert.deepStrictEqual(byWid.clock, { checked: false, hasBadge: false });
+  assert.deepStrictEqual(byWid.voice_command, { checked: false, hasBadge: false });
+
+  // サーバー側で voice_command が設定された後、#btn-rerun-wizard で再取得反映される
+  currentCfg.configured_widgets.voice_command = true;
+  currentCfg.wizard_initial_enabled.voice_command = true;
+  byId['btn-rerun-wizard'].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(configCalls, 3);
+  const vcLabel = [...byId['wizard-widgets-free'].children].find((l) => {
+    const chk = findNodes(l, (n) => n.tagName === 'INPUT')[0];
+    return chk && chk.dataset.widgetId === 'voice_command';
+  });
+  assert.strictEqual(findNodes(vcLabel, (n) => n.tagName === 'INPUT')[0].checked, true);
+  assert.strictEqual(findNodes(vcLabel, (n) => String(n.className || '').includes('badge-configured')).length, 1);
+""")
+
+    def test_open_wizard_epoch_discards_stale_and_post_close_responses(self):
+        self._run_admin_script(r"""
+  let callNum = 0;
+  let resolveSlow = null;
+  let resolveFast = null;
+  const baseCfg = {
+    wizard_completed: true,
+    config_status: { status: 'ok' },
+    enabled_widgets: { clock: false },
+    configured_widgets: { clock: false },
+    wizard_initial_enabled: { clock: false },
+    obs_ws_port: 4455,
+    obs_password_configured: false,
+    streamer_name: 'Initial',
+    channel_name: '',
+    youtube_handle: '',
+    widget_styles: {},
+    ticker_presets: [],
+  };
+  const { byId } = bootAdmin((url) => {
+    if (String(url).startsWith('/api/config')) {
+      callNum += 1;
+      if (callNum === 1) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(baseCfg)) });
+      }
+      if (callNum === 2) {
+        return new Promise((r) => { resolveSlow = r; });
+      }
+      if (callNum === 3) {
+        return new Promise((r) => { resolveFast = r; });
+      }
+      return new Promise((r) => { resolveSlow = r; });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok' }) });
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. 連打: 1 回目 (slow) の後に 2 回目 (fast) を発火 -> fast 確定後に slow が返っても上書きされない (T1)
+  byId['btn-open-wizard'].click();
+  byId['btn-open-wizard'].click();
+  resolveFast({
+    ok: true,
+    status: 200,
+    json: async () => ({ ...baseCfg, streamer_name: 'NewerName', wizard_initial_enabled: { clock: true }, configured_widgets: { clock: true } }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(byId['wiz-streamer-name'].value, 'NewerName');
+
+  resolveSlow({
+    ok: true,
+    status: 200,
+    json: async () => ({ ...baseCfg, streamer_name: 'StaleName', wizard_initial_enabled: { clock: false }, configured_widgets: { clock: false } }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(byId['wiz-streamer-name'].value, 'NewerName');
+
+  // 2. closeWizard() 後に遅延応答が返っても上書きしない (T1)
+  byId['btn-open-wizard'].click();
+  byId['btn-close-wizard'].click();
+  assert.strictEqual(byId['wizard-section'].hidden, true);
+  resolveSlow({
+    ok: true,
+    status: 200,
+    json: async () => ({ ...baseCfg, streamer_name: 'AfterCloseStale' }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(byId['wiz-streamer-name'].value, 'NewerName');
+""")
+
+    def test_common_save_sync_and_wizard_non_destructive_completion(self):
+        self._run_admin_script(r"""
+  const saveCalls = [];
+  let serverCfg = {
+    wizard_completed: true,
+    config_status: { status: 'ok' },
+    enabled_widgets: { comment_viewer: true, ticker: true, clock: false },
+    configured_widgets: { comment_viewer: true, ticker: true, clock: false },
+    wizard_initial_enabled: { comment_viewer: true, ticker: true, clock: false },
+    obs_ws_port: 4455,
+    obs_password_configured: true,
+    streamer_name: 'OldName',
+    channel_name: 'old_ch',
+    youtube_handle: '@old_yt',
+    widget_styles: {},
+    ticker_presets: [],
+  };
+  const { byId } = bootAdmin(async (url, opts) => {
+    if (String(url).startsWith('/api/config')) {
+      return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(serverCfg)) };
+    }
+    if (String(url).startsWith('/api/twitch/save-config')) {
+      const body = JSON.parse(opts.body || '{}');
+      saveCalls.push(body);
+      Object.assign(serverCfg, body);
+      return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 共通設定タブで値を更新して保存 -> ウィザード入力欄へ同期されること
+  byId['common-obs-port'].value = '4466';
+  byId['common-streamer-name'].value = 'UpdatedStreamer';
+  byId['common-channel-name'].value = 'updated_ch';
+  byId['common-youtube-handle'].value = '@updated_yt';
+  byId['btn-common-save'].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(byId['wiz-obs-port'].value, '4466');
+  assert.strictEqual(byId['wiz-streamer-name'].value, 'UpdatedStreamer');
+  assert.strictEqual(byId['wiz-channel-name'].value, 'updated_ch');
+  assert.strictEqual(byId['wiz-youtube-handle'].value, '@updated_yt');
+  saveCalls.length = 0;
+
+  // ウィザードを再実行して変更せずに Step 1 -> 4 -> 完了
+  byId['btn-open-wizard'].click();
+  await new Promise((r) => setTimeout(r, 20));
+  byId['btn-wiz-next-1'].click();
+  byId['btn-wiz-next-2'].click();
+  byId['btn-wiz-next-3'].click();
+  await new Promise((r) => setTimeout(r, 15));
+  // Step 3 は未変更なので save-config を呼ばない (T2)
+  assert.strictEqual(saveCalls.length, 0);
+
+  byId['btn-wiz-finish'].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(saveCalls.length, 1);
+  assert.strictEqual(saveCalls[0].wizard_completed, true);
+  assert.strictEqual(saveCalls[0].enabled_widgets.comment_viewer, true);
+  assert.strictEqual(saveCalls[0].enabled_widgets.ticker, true);
+  assert.strictEqual(serverCfg.streamer_name, 'UpdatedStreamer');
+  assert.strictEqual(serverCfg.channel_name, 'updated_ch');
+  assert.strictEqual(serverCfg.youtube_handle, '@updated_yt');
+
+  // Step 3 で streamer_name のみ変更した場合は dirty フィールドのみ送信される
+  saveCalls.length = 0;
+  byId['btn-open-wizard'].click();
+  await new Promise((r) => setTimeout(r, 20));
+  byId['wiz-streamer-name'].value = 'RenamedOnly';
+  byId['btn-wiz-next-3'].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(saveCalls.length, 1);
+  assert.deepStrictEqual(saveCalls[0], { streamer_name: 'RenamedOnly' });
+""")
+
+    def test_wizard_guards_save_on_fetch_error_and_corrupt_config(self):
+        self._run_admin_script(r"""
+  // 1. openWizard() 時の /api/config 失敗で保存がガードされる (T2)
+  {
+    let cfgCalls = 0;
+    const saveCalls = [];
+    const { byId } = bootAdmin(async (url, opts) => {
+      if (String(url).startsWith('/api/config')) {
+        cfgCalls += 1;
+        if (cfgCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              wizard_completed: true,
+              config_status: { status: 'ok' },
+              enabled_widgets: { comment_viewer: true },
+              configured_widgets: { comment_viewer: true },
+              wizard_initial_enabled: { comment_viewer: true },
+              obs_ws_port: 4455,
+              obs_password_configured: false,
+              streamer_name: 'SafeName',
+              channel_name: '',
+              youtube_handle: '',
+              widget_styles: {},
+              ticker_presets: [],
+            }),
+          };
+        }
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      saveCalls.push(opts && opts.body);
+      return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    byId['btn-open-wizard'].click();
+    await new Promise((r) => setTimeout(r, 20));
+    byId['btn-wiz-obs-save'].click();
+    byId['wiz-streamer-name'].value = 'ShouldNotSave';
+    byId['btn-wiz-next-3'].click();
+    byId['btn-wiz-finish'].click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(saveCalls.length, 0, 'must not save when /api/config refresh failed');
+    assert.ok(byId['toast-banner'].textContent.includes('停止'), 'should show guard warning toast');
+  }
+
+  // 2. config_status === 'corrupt' 時に警告バナー表示＋保存ガード (T2/T4)
+  {
+    const saveCalls = [];
+    const { byId } = bootAdmin(async (url, opts) => {
+      if (String(url).startsWith('/api/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            wizard_completed: false,
+            config_status: { status: 'corrupt', error: 'invalid_json' },
+            enabled_widgets: {},
+            configured_widgets: {},
+            wizard_initial_enabled: {},
+            obs_ws_port: 4455,
+            obs_password_configured: false,
+            streamer_name: '',
+            channel_name: '',
+            youtube_handle: '',
+            widget_styles: {},
+            ticker_presets: [],
+          }),
+        };
+      }
+      saveCalls.push(opts && opts.body);
+      return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(byId['config-error-banner'].hidden, false);
+    byId['btn-wiz-finish'].click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(saveCalls.length, 0, 'must not save when config is corrupt');
+  }
+""")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,9 @@ from .config import (
     ConfigCorruptError,
     load_twitch_config,
     get_twitch_config_status,
+    get_explicit_enabled_widgets,
+    detect_configured_widgets,
+    resolve_wizard_initial_enabled,
     save_twitch_config,
     get_or_create_api_token,
     read_env_local_obs_password,
@@ -1756,6 +1759,15 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         # 0-D. 軽量ローカル設定取得エンドポイント（外部API通信を行わず数msで即答・初期ロードのフリーズ防止）
         if parsed.path == "/api/config":
             config = load_twitch_config()
+            explicit_enabled = get_explicit_enabled_widgets()
+            configured_widgets = detect_configured_widgets(
+                config,
+                explicit_enabled_widgets=explicit_enabled,
+            )
+            wizard_initial_enabled = resolve_wizard_initial_enabled(
+                configured_widgets,
+                explicit_enabled,
+            )
             # Controller 系が無効な構成では LAN 情報を空で返す (Issue #150 PR-3)。
             # クライアント側 (shared/env-config.js) は配列でなければ無視する。
             net_info = get_lan_network_info() if get_lan_network_info is not None else {
@@ -1804,6 +1816,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "x_share_prefix": config.get("x_share_prefix"),
                 "wizard_completed": bool(config.get("wizard_completed", False)),
                 "enabled_widgets": config.get("enabled_widgets", DEFAULT_ENABLED_WIDGETS),
+                "configured_widgets": configured_widgets,
+                "wizard_initial_enabled": wizard_initial_enabled,
                 "widget_styles": config.get("widget_styles", DEFAULT_WIDGET_STYLES),
                 "controller_enabled": bool(_CONTROLLER_ENABLED),
                 "viewer_settings": config.get("viewer_settings", DEFAULT_COMMENT_VIEWER_SETTINGS),

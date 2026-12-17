@@ -100,6 +100,7 @@ code {
 
 .badge-free { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
 .badge-ext { background: rgba(245, 158, 11, 0.18); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.35); }
+.badge-configured { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
 
 /* Buttons */
 .btn {
@@ -553,6 +554,18 @@ textarea {
   border: 1px solid var(--border);
   background: var(--card-soft);
   cursor: pointer;
+}
+
+.wizard-widget-opt.is-configured {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.wizard-widget-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
 }
 
 .wizard-widget-opt input {
