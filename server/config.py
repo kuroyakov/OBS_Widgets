@@ -1707,7 +1707,11 @@ def read_env_local_obs_names(env_file=None, cache=None):
                 with open(path, "r", encoding="utf-8") as f:
                     text = f.read()
                 parsed = _parse_obs_names_from_js(text)
-            except OSError:
+            except (OSError, UnicodeDecodeError) as exc:
+                print(
+                    f"[env-local] env-config.local.js の読み取りに失敗したため空値として扱います ({type(exc).__name__})",
+                    file=sys.stderr,
+                )
                 parsed = _empty_obs_names()
         cache_dict["key"] = key
         cache_dict["value"] = parsed
@@ -1950,17 +1954,28 @@ def _has_pngtuber_custom_images(dir_path):
         return False
 
 
+def _setting_value_modified(val, default_val):
+    """default_val と期待型が一致し、かつ値が既定値と異なる場合のみ True を返す (T3)。"""
+    if isinstance(default_val, bool):
+        return isinstance(val, bool) and val != default_val
+    if isinstance(default_val, (int, float)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False
+        if not math.isfinite(val):
+            return False
+        return val != default_val
+    if isinstance(default_val, str):
+        return isinstance(val, str) and val != default_val
+    return type(val) is type(default_val) and val != default_val
+
+
 def _viewer_settings_modified(viewer_settings):
     if not isinstance(viewer_settings, dict):
         return False
     for key, default_val in DEFAULT_COMMENT_VIEWER_SETTINGS.items():
         if key not in viewer_settings:
             continue
-        val = viewer_settings[key]
-        if isinstance(default_val, bool):
-            if not isinstance(val, bool) or val != default_val:
-                return True
-        elif isinstance(val, bool) or val != default_val:
+        if _setting_value_modified(viewer_settings[key], default_val):
             return True
     return False
 
@@ -1975,11 +1990,7 @@ def _widget_style_modified(widget_styles, wkey):
     for key, default_val in default.items():
         if key not in current:
             continue
-        val = current[key]
-        if isinstance(default_val, bool):
-            if not isinstance(val, bool) or val != default_val:
-                return True
-        elif isinstance(val, bool) or val != default_val:
+        if _setting_value_modified(current[key], default_val):
             return True
     return False
 
@@ -2057,8 +2068,12 @@ def detect_configured_widgets(
     )
 
     # 2. png_avatar (pngtuber_config.example.json は参照しない)
-    env_obs_names = read_env_local_obs_names()
-    env_pngtuber_src = env_obs_names.get("pngtuber_source_name") if isinstance(env_obs_names, dict) else ""
+    env_pngtuber_src = ""
+    if resolved_base is not None:
+        env_local_path = os.path.join(resolved_base, "shared", "env-config.local.js")
+        env_obs_names = read_env_local_obs_names(env_file=env_local_path)
+        if isinstance(env_obs_names, dict):
+            env_pngtuber_src = env_obs_names.get("pngtuber_source_name")
     png_img_dirs = [os.path.join(resolved_data, "pngtuber_images")]
     if resolved_base is not None:
         legacy_img_dir = os.path.join(resolved_base, "PngTuber", "images")

@@ -1141,6 +1141,113 @@ class TestWizardConfigStateDetection(_AdminServerTestBase):
             for wid, val in res.items():
                 self.assertIsInstance(val, bool, f"{wid} must be bool")
 
+    def test_env_local_path_isolation_and_non_utf8_fallback(self):
+        # 1. ENV_LOCAL_JS_FILE が存在しても、分離された data_dir (resolved_base=None) では参照しない
+        polluted_env = os.path.join(self._tmpdir.name, "polluted-env.local.js")
+        with open(polluted_env, "w", encoding="utf-8") as f:
+            f.write("window.OBS_WIDGET_ENV = { PNGTUBER_SOURCE_NAME: 'PollutedPng' };\n")
+        with mock.patch.object(server_config, "ENV_LOCAL_JS_FILE", polluted_env):
+            detected_isolated = server_config.detect_configured_widgets(
+                {},
+                explicit_enabled_widgets={},
+                data_dir=self._tmpdir.name,
+            )
+            self.assertFalse(detected_isolated["png_avatar"])
+
+        # 2. base_dir 配下の shared/env-config.local.js は正常に検出される
+        base_dir = os.path.join(self._tmpdir.name, "base_ok")
+        shared_dir = os.path.join(base_dir, "shared")
+        os.makedirs(shared_dir, exist_ok=True)
+        env_ok = os.path.join(shared_dir, "env-config.local.js")
+        with open(env_ok, "w", encoding="utf-8") as f:
+            f.write("window.OBS_WIDGET_ENV = { PNGTUBER_SOURCE_NAME: 'RealPngSource' };\n")
+        detected_base = server_config.detect_configured_widgets(
+            {},
+            explicit_enabled_widgets={},
+            data_dir=self._tmpdir.name,
+            base_dir=base_dir,
+        )
+        self.assertTrue(detected_base["png_avatar"])
+
+        # 3. 非 UTF-8 破損の shared/env-config.local.js でも例外を落とさず安全にフォールバック (T4)
+        base_corrupt = os.path.join(self._tmpdir.name, "base_corrupt")
+        shared_corrupt = os.path.join(base_corrupt, "shared")
+        os.makedirs(shared_corrupt, exist_ok=True)
+        env_corrupt = os.path.join(shared_corrupt, "env-config.local.js")
+        with open(env_corrupt, "wb") as f:
+            f.write(b"\xff\xfe\xfd\x80\x81")
+        obs_names = server_config.read_env_local_obs_names(env_file=env_corrupt)
+        self.assertEqual(obs_names.get("pngtuber_source_name"), "")
+        detected_corrupt = server_config.detect_configured_widgets(
+            {},
+            explicit_enabled_widgets={},
+            data_dir=self._tmpdir.name,
+            base_dir=base_corrupt,
+        )
+        self.assertFalse(detected_corrupt["png_avatar"])
+
+        # GET /api/config 経路でも非 UTF-8 env-config.local.js で 500 にならないこと
+        corrupt_cfg_path = os.path.join(base_corrupt, "twitch_config.json")
+        with mock.patch.object(server_config, "BASE_DIR", base_corrupt), \
+             mock.patch.object(server_config, "DATA_DIR", base_corrupt), \
+             mock.patch.object(server_config, "_DEFAULT_CONFIG_FILE", corrupt_cfg_path), \
+             mock.patch.object(server_config, "CONFIG_FILE", corrupt_cfg_path):
+            server_config._CONFIG_CACHE["key"] = None
+            st, _, raw = _http_request(self.port, "GET", "/api/config")
+            self.assertEqual(st, 200)
+            cfg = json.loads(raw.decode("utf-8"))
+            self.assertFalse(cfg["configured_widgets"]["png_avatar"])
+
+    def test_viewer_settings_and_widget_styles_invalid_types_not_marked_configured(self):
+        # T3: 不正型混入で設定済みと誤判定しないこと
+        bad_cfg = {
+            "viewer_settings": {
+                "tts_enabled": "true",
+                "voicevox_url": 12345,
+                "speaker_id": None,
+                "tts_speed": "invalid",
+                "tts_volume": True,
+                "read_username": 1,
+                "max_comments": float("nan"),
+            },
+            "widget_styles": {
+                "clock": {
+                    "preset": 999,
+                    "bg_opacity": None,
+                    "time_font_size": "large",
+                },
+                "stamp_alert": {
+                    "duration_sec": True,
+                    "position": None,
+                },
+            },
+        }
+        detected_bad = server_config.detect_configured_widgets(
+            bad_cfg,
+            explicit_enabled_widgets={},
+            data_dir=self._tmpdir.name,
+        )
+        self.assertFalse(detected_bad["comment_viewer"])
+        self.assertFalse(detected_bad["clock"])
+        self.assertFalse(detected_bad["stamp_alert"])
+
+        # 正常型の変更は引き続き設定済みとして検出されること
+        good_cfg = {
+            "viewer_settings": {"speaker_id": 13},
+            "widget_styles": {
+                "clock": {"preset": "neon"},
+                "stamp_alert": {"position": "right"},
+            },
+        }
+        detected_good = server_config.detect_configured_widgets(
+            good_cfg,
+            explicit_enabled_widgets={},
+            data_dir=self._tmpdir.name,
+        )
+        self.assertTrue(detected_good["comment_viewer"])
+        self.assertTrue(detected_good["clock"])
+        self.assertTrue(detected_good["stamp_alert"])
+
 
 class TestAdminWizardJsBehavior(unittest.TestCase):
     """Admin/js/admin.js のウィザード状態反映・世代ガード・非破壊保存の Node VM テスト (Issue #181)。"""
@@ -1554,6 +1661,184 @@ function bootAdmin(fetchImpl) {
     byId['btn-wiz-finish'].click();
     await new Promise((r) => setTimeout(r, 20));
     assert.strictEqual(saveCalls.length, 0, 'must not save when config is corrupt');
+  }
+""")
+
+    def test_open_wizard_inflight_guards_checkbox_and_saves(self):
+        self._run_admin_script(r"""
+  let cfgCalls = 0;
+  let resolveRefetch = null;
+  const saveCalls = [];
+  const initialCfg = {
+    wizard_completed: true,
+    config_status: { status: 'ok' },
+    enabled_widgets: { comment_viewer: true, clock: false },
+    configured_widgets: { comment_viewer: true, clock: false },
+    wizard_initial_enabled: { comment_viewer: true, clock: false },
+    obs_ws_port: 4455,
+    obs_password_configured: false,
+    streamer_name: 'OldName',
+    channel_name: '',
+    youtube_handle: '',
+    widget_styles: {},
+    ticker_presets: [],
+  };
+  const { byId } = bootAdmin((url, opts) => {
+    if (String(url).startsWith('/api/config')) {
+      cfgCalls += 1;
+      if (cfgCalls === 1) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(initialCfg)) });
+      }
+      return new Promise((r) => { resolveRefetch = r; });
+    }
+    saveCalls.push(JSON.parse((opts && opts.body) || '{}'));
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok' }) });
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 再取得インフライト中: チェックボックス無効化・保存系ボタン全ガード (T1/T2)
+  byId['btn-open-wizard'].click();
+  const clockLabel = [...byId['wizard-widgets-free'].children].find((l) => {
+    const chk = findNodes(l, (n) => n.tagName === 'INPUT')[0];
+    return chk && chk.dataset.widgetId === 'clock';
+  });
+  const clockChk = findNodes(clockLabel, (n) => n.tagName === 'INPUT')[0];
+  assert.strictEqual(clockChk.disabled, true);
+  assert.strictEqual(byId['btn-wiz-obs-save'].disabled, true);
+  assert.strictEqual(byId['btn-wiz-finish'].disabled, true);
+
+  // インフライト中にチェック変更を試みても元に戻される
+  clockChk.checked = true;
+  clockChk.dispatchChange();
+  assert.strictEqual(clockChk.checked, false);
+
+  // インフライト中の保存操作はすべて拒否される
+  byId['btn-wiz-obs-save'].click();
+  byId['wiz-streamer-name'].value = 'InflightEdit';
+  byId['btn-wiz-next-3'].click();
+  byId['btn-wiz-finish'].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(saveCalls.length, 0, 'must not save while wizard config refetch is in-flight');
+  assert.ok(byId['toast-banner'].textContent.includes('読み込み中'));
+
+  // 再取得完了後はガード解除され、最新構成が反映・保存可能になる
+  resolveRefetch({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ...initialCfg,
+      streamer_name: 'FreshName',
+      configured_widgets: { comment_viewer: true, clock: true },
+      wizard_initial_enabled: { comment_viewer: true, clock: true },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(byId['btn-wiz-obs-save'].disabled, false);
+  assert.strictEqual(byId['btn-wiz-finish'].disabled, false);
+  const refreshedClockLabel = [...byId['wizard-widgets-free'].children].find((l) => {
+    const chk = findNodes(l, (n) => n.tagName === 'INPUT')[0];
+    return chk && chk.dataset.widgetId === 'clock';
+  });
+  const refreshedClockChk = findNodes(refreshedClockLabel, (n) => n.tagName === 'INPUT')[0];
+  assert.strictEqual(refreshedClockChk.disabled, false);
+  assert.strictEqual(refreshedClockChk.checked, true);
+
+  byId['btn-wiz-finish'].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(saveCalls.length, 1);
+  assert.strictEqual(saveCalls[0].enabled_widgets.clock, true);
+""")
+
+    def test_wizard_finish_syncs_t9_configured_widgets_and_step3_blocked_warning(self):
+        self._run_admin_script(r"""
+  // 1. btn-wiz-finish 成功時に T9 の 3 機能の configuredWidgets が即時同期される
+  {
+    let cfgCalls = 0;
+    let resolvePending = null;
+    const baseCfg = {
+      wizard_completed: true,
+      config_status: { status: 'ok' },
+      enabled_widgets: {},
+      configured_widgets: { screen_share_annotate: false, midi_keyboard: false, end_roll: false },
+      wizard_initial_enabled: { screen_share_annotate: false, midi_keyboard: false, end_roll: false },
+      obs_ws_port: 4455,
+      obs_password_configured: false,
+      streamer_name: '',
+      channel_name: '',
+      youtube_handle: '',
+      widget_styles: {},
+      ticker_presets: [],
+    };
+    const { byId } = bootAdmin((url) => {
+      if (String(url).startsWith('/api/config')) {
+        cfgCalls += 1;
+        if (cfgCalls <= 2) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(baseCfg)) });
+        }
+        return new Promise((r) => { resolvePending = r; });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok' }) });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // ウィザードを開いて end_roll を有効化し、完了保存する
+    byId['btn-open-wizard'].click();
+    await new Promise((r) => setTimeout(r, 20));
+    const allLabels1 = [...byId['wizard-widgets-free'].children, ...byId['wizard-widgets-ext'].children];
+    const endRollLabel = allLabels1.find((l) => {
+      const chk = findNodes(l, (n) => n.tagName === 'INPUT')[0];
+      return chk && chk.dataset.widgetId === 'end_roll';
+    });
+    const endRollChk = findNodes(endRollLabel, (n) => n.tagName === 'INPUT')[0];
+    endRollChk.checked = true;
+    endRollChk.dispatchChange();
+    byId['btn-wiz-finish'].click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 再オープン直後（/api/config 応答前）の初期描画で end_roll に「設定済み」バッジが表示される
+    byId['btn-open-wizard'].click();
+    const allLabels2 = [...byId['wizard-widgets-free'].children, ...byId['wizard-widgets-ext'].children];
+    const reopenedEndRoll = allLabels2.find((l) => {
+      const chk = findNodes(l, (n) => n.tagName === 'INPUT')[0];
+      return chk && chk.dataset.widgetId === 'end_roll';
+    });
+    const badges = findNodes(reopenedEndRoll, (n) => String(n.className || '').includes('badge-configured'));
+    assert.strictEqual(badges.length, 1, 'end_roll badge should be synced immediately after finish');
+    if (resolvePending) resolvePending({ ok: true, status: 200, json: async () => baseCfg });
+  }
+
+  // 2. config_status === 'corrupt' 時に Step 3 未変更で次へ押下してもブロック警告トーストが出る
+  {
+    const { byId } = bootAdmin(async (url) => {
+      if (String(url).startsWith('/api/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            wizard_completed: false,
+            config_status: { status: 'corrupt', error: 'invalid_json' },
+            enabled_widgets: {},
+            configured_widgets: {},
+            wizard_initial_enabled: {},
+            obs_ws_port: 4455,
+            obs_password_configured: false,
+            streamer_name: '',
+            channel_name: '',
+            youtube_handle: '',
+            widget_styles: {},
+            ticker_presets: [],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    byId['btn-open-wizard'].click();
+    await new Promise((r) => setTimeout(r, 20));
+    byId['toast-banner'].textContent = '';
+    byId['btn-wiz-next-3'].click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(byId['toast-banner'].textContent.includes('破損'), 'should warn on Step 3 next when blocked');
   }
 """)
 
