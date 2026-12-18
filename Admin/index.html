@@ -45,7 +45,7 @@
       <div class="wizard-head">
         <div>
           <h2 id="wizard-title">初回セットアップウィザード</h2>
-          <p class="hint">使う機能を選んで OBS 接続と基本設定をまとめて準備できます。使わない機能も後からいつでも有効化できます。</p>
+          <p class="hint">使う機能を選んで OBS 接続と基本設定をまとめて準備できます。選ばなかった機能も管理画面トップからいつでも URL コピーや設定を行えます。</p>
         </div>
         <button id="btn-close-wizard" type="button" class="btn btn-ghost">閉じる</button>
       </div>
@@ -60,6 +60,7 @@
       <!-- Step 1: 機能選択 -->
       <div class="wizard-pane" data-wizard-pane="1">
         <h3 class="pane-title">1. 使いたい機能を選んでください</h3>
+        <p id="wizard-step1-note" class="hint">※ ここでのチェックは Step 4（OBS 登録）で URL を表示する機能の選択です。チェックを外しても OBS 側で稼働中のソースは停止しません。</p>
         <div class="wizard-group">
           <div class="group-heading">
             <span class="badge badge-free">登録不要</span>
@@ -75,7 +76,7 @@
           <div id="wizard-widgets-ext" class="wizard-widget-grid"></div>
         </div>
         <div class="wizard-footer">
-          <span class="hint">ここで選ばなかった機能も、管理画面トップから後から有効化できます。</span>
+          <span class="hint">ここで選ばなかった機能も、管理画面トップからいつでも URL コピーや設定を行えます。</span>
           <div class="inline-controls">
             <button id="btn-wiz-next-1" type="button" class="btn btn-primary">次へ（OBS 接続テスト）</button>
           </div>
@@ -166,10 +167,10 @@
         <div class="summary-main">
           <div>
             <h2>機能一覧</h2>
-            <p class="hint">各機能のオン／オフ切替、詳細設定ページへの移動、OBS ブラウザソース URL のコピーができます。初回ウィザードで使わなかった機能もここからいつでも有効化できます。</p>
+            <p class="hint">各機能の設定状況の確認、詳細設定ページへの移動、OBS ブラウザソース URL のコピーができます。</p>
           </div>
           <div class="summary-actions">
-            <span id="enabled-count-badge" class="pill pill-accent">有効: 0 / 9</span>
+            <span id="configured-count-badge" class="pill pill-accent">設定済み: 0 / 9</span>
             <button id="btn-rerun-wizard" type="button" class="btn btn-secondary">ウィザードを再実行</button>
           </div>
         </div>

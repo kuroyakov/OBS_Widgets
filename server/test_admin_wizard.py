@@ -414,6 +414,17 @@ class TestAdminUiAndJsSyntax(unittest.TestCase):
         self.assertIn('id="common-obs-password" type="password"', html)
         # EndRoll の HTTP URL コピー導線が除去されていること (Issue #159)
         self.assertNotIn("obsUrl: '/EndRoll/index.html'", js)
+        # ダッシュボードは「設定済み」表記とし、トグルスイッチ・有効/無効表現を持たないこと (Issue #181 案B)
+        self.assertIn('id="configured-count-badge"', html)
+        self.assertIn("設定済み: 0 / 9", html)
+        self.assertNotIn("有効: 0 / 9", html)
+        self.assertNotIn("オン／オフ切替", html)
+        self.assertNotIn("toggle-switch", js)
+        self.assertNotIn("有効: ${", js)
+        # ウィザード Step 1 に OBS 登録 URL 選択である旨の注記があること
+        self.assertIn('id="wizard-step1-note"', html)
+        self.assertIn("OBS 登録", html)
+        self.assertIn("停止しません", html)
 
     def test_admin_endroll_card_and_wizard_show_local_file_guide_without_http_copy(self):
         node_bin = shutil.which("node")
@@ -1613,7 +1624,9 @@ function bootAdmin(fetchImpl) {
         }
         return { ok: false, status: 500, json: async () => ({}) };
       }
-      saveCalls.push(opts && opts.body);
+      if (String(url).startsWith('/api/twitch/save-config')) {
+        saveCalls.push(opts && opts.body);
+      }
       return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
     });
     await new Promise((r) => setTimeout(r, 20));
@@ -1653,7 +1666,9 @@ function bootAdmin(fetchImpl) {
           }),
         };
       }
-      saveCalls.push(opts && opts.body);
+      if (String(url).startsWith('/api/twitch/save-config')) {
+        saveCalls.push(opts && opts.body);
+      }
       return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
     });
     await new Promise((r) => setTimeout(r, 20));
@@ -1691,7 +1706,9 @@ function bootAdmin(fetchImpl) {
       }
       return new Promise((r) => { resolveRefetch = r; });
     }
-    saveCalls.push(JSON.parse((opts && opts.body) || '{}'));
+    if (String(url).startsWith('/api/twitch/save-config')) {
+      saveCalls.push(JSON.parse((opts && opts.body) || '{}'));
+    }
     return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok' }) });
   });
   await new Promise((r) => setTimeout(r, 20));
@@ -1840,6 +1857,115 @@ function bootAdmin(fetchImpl) {
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(byId['toast-banner'].textContent.includes('破損'), 'should warn on Step 3 next when blocked');
   }
+""")
+
+    def test_dashboard_shows_configured_badges_and_count_without_toggle_switches(self):
+        self._run_admin_script(r"""
+  // enabled_widgets と configured_widgets が異なる構成で、ダッシュボードが
+  // configured_widgets のみを参照し、トグルスイッチや「有効/無効」表現を持たないことを検証 (Issue #181 案B)
+  const serverCfg = {
+    wizard_completed: true,
+    config_status: { status: 'ok' },
+    enabled_widgets: {
+      clock: true,
+      ticker: true,
+      comment_viewer: false,
+      png_avatar: false,
+      voice_command: true,
+      screen_share_annotate: false,
+      midi_keyboard: false,
+      stamp_alert: false,
+      end_roll: false,
+    },
+    configured_widgets: {
+      clock: false,
+      ticker: true,
+      comment_viewer: true,
+      png_avatar: true,
+      voice_command: false,
+      screen_share_annotate: false,
+      midi_keyboard: false,
+      stamp_alert: false,
+      end_roll: false,
+    },
+    wizard_initial_enabled: {
+      clock: true,
+      ticker: true,
+      comment_viewer: false,
+      png_avatar: false,
+      voice_command: true,
+      screen_share_annotate: false,
+      midi_keyboard: false,
+      stamp_alert: false,
+      end_roll: false,
+    },
+    obs_ws_port: 4455,
+    obs_password_configured: false,
+    streamer_name: '',
+    channel_name: '',
+    youtube_handle: '',
+    widget_styles: {},
+    ticker_presets: [],
+  };
+  const { byId } = bootAdmin(async (url) => {
+    if (String(url).startsWith('/api/config')) {
+      return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(serverCfg)) };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 上部バッジは configured_widgets の件数 (3 / 9) を表示する
+  assert.strictEqual(byId['configured-count-badge'].textContent, '設定済み: 3 / 9');
+
+  const cards = byId['widget-cards-grid'].children;
+  assert.strictEqual(cards.length, 9);
+
+  const configuredIds = new Set(['ticker', 'comment_viewer', 'png_avatar']);
+  for (const card of cards) {
+    const wid = card.dataset.widgetId;
+    // トグルスイッチ（input 要素）が存在しないこと
+    const inputs = findNodes(card, (n) => n.tagName === 'INPUT');
+    assert.strictEqual(inputs.length, 0, `${wid} card must not contain toggle input`);
+    const txt = collectText(card);
+    assert.ok(!txt.includes('無効'), `${wid} card must not show 無効`);
+    assert.ok(!txt.includes('有効'), `${wid} card must not show 有効`);
+
+    const cfgBadges = findNodes(card, (n) => String(n.className || '').includes('badge-configured'));
+    if (configuredIds.has(wid)) {
+      assert.strictEqual(cfgBadges.length, 1, `${wid} card should show 設定済み badge`);
+      assert.strictEqual(cfgBadges[0].textContent, '設定済み');
+      assert.ok(String(card.className).includes('is-configured'), `${wid} card should have is-configured class`);
+    } else {
+      assert.strictEqual(cfgBadges.length, 0, `${wid} card must not show 設定済み badge`);
+      assert.ok(!String(card.className).includes('is-configured'), `${wid} card must not have is-configured class`);
+    }
+  }
+
+  // OBS URL コピーと詳細設定リンクが残っていること
+  const clockCard = cards.find((c) => c.dataset.widgetId === 'clock');
+  assert.ok(collectText(clockCard).includes('http://localhost:8080/Clock/Date.html'));
+  const pngCard = cards.find((c) => c.dataset.widgetId === 'png_avatar');
+  assert.ok(collectText(pngCard).includes('詳細設定'));
+
+  // ウィザード完了で T9 機能 (end_roll) を選択保存すると、ダッシュボードの件数とバッジも即時同期される
+  byId['btn-open-wizard'].click();
+  await new Promise((r) => setTimeout(r, 20));
+  const allLabels = [...byId['wizard-widgets-free'].children, ...byId['wizard-widgets-ext'].children];
+  const endRollLabel = allLabels.find((l) => {
+    const chk = findNodes(l, (n) => n.tagName === 'INPUT')[0];
+    return chk && chk.dataset.widgetId === 'end_roll';
+  });
+  const endRollChk = findNodes(endRollLabel, (n) => n.tagName === 'INPUT')[0];
+  endRollChk.checked = true;
+  endRollChk.dispatchChange();
+  byId['btn-wiz-finish'].click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(byId['configured-count-badge'].textContent, '設定済み: 4 / 9');
+  const updatedEndRollCard = byId['widget-cards-grid'].children.find((c) => c.dataset.widgetId === 'end_roll');
+  const updatedBadges = findNodes(updatedEndRollCard, (n) => String(n.className || '').includes('badge-configured'));
+  assert.strictEqual(updatedBadges.length, 1, 'end_roll dashboard card should show 設定済み badge after wizard finish');
 """)
 
 

@@ -282,12 +282,8 @@ code {
   transition: border-color 0.15s ease, opacity 0.15s ease;
 }
 
-.widget-card.is-enabled {
-  border-color: rgba(168, 85, 247, 0.55);
-}
-
-.widget-card.is-disabled {
-  opacity: 0.78;
+.widget-card.is-configured {
+  border-color: rgba(56, 189, 248, 0.45);
 }
 
 .widget-card-head {
@@ -313,24 +309,6 @@ code {
   margin: 0;
   font-size: 12px;
   color: var(--muted);
-}
-
-.toggle-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-  user-select: none;
-  flex-shrink: 0;
-}
-
-.toggle-switch input {
-  width: 18px;
-  height: 18px;
-  accent-color: var(--accent);
-  cursor: pointer;
 }
 
 .obs-url-box {

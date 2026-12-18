@@ -232,8 +232,6 @@
     enabledWidgets: {},
     configuredWidgets: {},
     wizardInitialEnabled: {},
-    savingWidgets: {},
-    widgetToggleEpoch: {},
     widgetStyles: {},
     tickerPresets: DEFAULT_TICKER_PRESETS.map((p) => ({ ...p })),
     activeTab: 'dashboard',
@@ -807,13 +805,13 @@
     if (!grid) return;
     grid.innerHTML = '';
 
-    let enabledCount = 0;
+    let configuredCount = 0;
     for (const w of WIDGET_CATALOG) {
-      const isEnabled = Boolean(state.enabledWidgets[w.id]);
-      if (isEnabled) enabledCount += 1;
+      const isConfigured = Boolean(state.configuredWidgets && state.configuredWidgets[w.id]);
+      if (isConfigured) configuredCount += 1;
 
       const card = document.createElement('article');
-      card.className = `widget-card ${isEnabled ? 'is-enabled' : 'is-disabled'}`;
+      card.className = isConfigured ? 'widget-card is-configured' : 'widget-card';
       card.dataset.widgetId = w.id;
 
       const head = document.createElement('div');
@@ -832,48 +830,13 @@
       badge.textContent = w.requiresExternal ? '外部連携が必要' : '登録不要';
       titleWrap.appendChild(badge);
 
-      const isSaving = Boolean(state.savingWidgets[w.id]);
-      const toggleLabel = document.createElement('label');
-      toggleLabel.className = 'toggle-switch';
-      const chk = document.createElement('input');
-      chk.type = 'checkbox';
-      chk.checked = isEnabled;
-      chk.disabled = isSaving;
-      chk.setAttribute('aria-label', `${w.name}を有効化`);
-      const chkSpan = document.createElement('span');
-      chkSpan.textContent = isSaving ? '保存中...' : (isEnabled ? '有効' : '無効');
-      chk.addEventListener('change', async () => {
-        if (state.savingWidgets[w.id]) {
-          chk.checked = Boolean(state.enabledWidgets[w.id]);
-          return;
-        }
-        const prevVal = Boolean(state.enabledWidgets[w.id]);
-        const nextVal = chk.checked;
-        const myEpoch = (state.widgetToggleEpoch[w.id] || 0) + 1;
-        state.widgetToggleEpoch[w.id] = myEpoch;
-        state.savingWidgets[w.id] = true;
-        state.enabledWidgets[w.id] = nextVal;
-        renderDashboard();
-        try {
-          await apiSaveConfig({ enabled_widgets: { [w.id]: nextVal } });
-          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
-          showToast(`${w.name}を${nextVal ? '有効' : '無効'}にしました`);
-        } catch (err) {
-          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
-          state.enabledWidgets[w.id] = prevVal;
-          showToast(err.message, true);
-        } finally {
-          if (state.widgetToggleEpoch[w.id] === myEpoch) {
-            state.savingWidgets[w.id] = false;
-            renderDashboard();
-          }
-        }
-      });
-      toggleLabel.appendChild(chk);
-      toggleLabel.appendChild(chkSpan);
-
       head.appendChild(titleWrap);
-      head.appendChild(toggleLabel);
+      if (isConfigured) {
+        const configuredBadge = document.createElement('span');
+        configuredBadge.className = 'badge badge-configured';
+        configuredBadge.textContent = '設定済み';
+        head.appendChild(configuredBadge);
+      }
       card.appendChild(head);
 
       const desc = document.createElement('p');
@@ -972,9 +935,9 @@
       grid.appendChild(card);
     }
 
-    const badgeEl = document.getElementById('enabled-count-badge');
+    const badgeEl = document.getElementById('configured-count-badge');
     if (badgeEl) {
-      badgeEl.textContent = `有効: ${enabledCount} / ${WIDGET_CATALOG.length}`;
+      badgeEl.textContent = `設定済み: ${configuredCount} / ${WIDGET_CATALOG.length}`;
     }
   }
 
@@ -1109,6 +1072,7 @@
       applyWizardConfigSnapshot(cfg);
       state.wizardDraftEnabled = { ...state.wizardInitialEnabled };
       syncCommonInputsFromConfig(cfg);
+      renderDashboard();
       renderWizardWidgets();
       syncWizardLoadingState();
       if (state.wizardStep === 4) {
@@ -1829,10 +1793,6 @@
           enabled_widgets: { ...state.wizardDraftEnabled },
           wizard_completed: true,
         });
-        for (const w of WIDGET_CATALOG) {
-          state.widgetToggleEpoch[w.id] = (state.widgetToggleEpoch[w.id] || 0) + 1;
-          state.savingWidgets[w.id] = false;
-        }
         state.enabledWidgets = { ...state.wizardDraftEnabled };
         state.wizardInitialEnabled = { ...state.wizardDraftEnabled };
         for (const wid of ['screen_share_annotate', 'midi_keyboard', 'end_roll']) {
