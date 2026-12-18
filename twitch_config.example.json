@@ -16,10 +16,10 @@
   "viewer_settings": {
     "tts_enabled": true,
     "voicevox_url": "http://127.0.0.1:50021",
-    "speaker_id": 13,
+    "speaker_id": 3,
     "tts_speed": 1.05,
     "tts_volume": 1,
-    "read_username": true,
+    "read_username": false,
     "read_alerts": true,
     "translate_enabled": true,
     "max_comments": 8,
