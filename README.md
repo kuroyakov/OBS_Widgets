@@ -97,7 +97,7 @@ python3 server.py
 
 ### 設定
 
-- **統合管理画面・初回セットアップウィザード（推奨）**: `http://localhost:8080/admin/`から、機能の有効/無効切替、OBS 接続テスト、共通設定（OBS ポート/パスワード・配信者名・チャンネル名）、外部連携（Twitch / ツイキャス / YouTube 枠作成の認証情報入力・OAuth 認可・接続テスト）、時計・お知らせバー・スタンプ演出・コメント＆リスナー管理の見た目設定（プリセット＋カスタム CSS）、お知らせバーの文面編集を行えます。
+- **統合管理画面・初回セットアップウィザード（推奨）**: `http://localhost:8080/admin/`から、各機能の設定状況確認・OBS 登録用 URL コピー、OBS 接続テスト、共通設定（OBS ポート/パスワード・配信者名・チャンネル名）、外部連携（Twitch / ツイキャス / YouTube 枠作成の認証情報入力・OAuth 認可・接続テスト）、時計・お知らせバー・スタンプ演出・コメント＆リスナー管理の見た目設定（プリセット＋カスタム CSS）、お知らせバーの文面編集を行えます。
 
 - Twitch / YouTube / ツイキャス連携: 統合管理画面（`http://localhost:8080/admin/#integrations`）の「外部連携」タブに表示される手順ガイドに沿って、各プラットフォームの開発者コンソールで取得した Client ID / Client Secret を画面から入力・保存し、そのまま OAuth 認可と接続テストを実行できます（設定ファイルの手編集やサーバー再起動は不要で、保存先は `data/` に集約されます。なお、YouTube コメント読み取りのみの場合は開発者登録不要で、共通設定に YouTube ハンドルを入力するだけで利用できます）。配信中のタイトル・カテゴリ変更や枠作成などの日常操作は `CommentViewer/settings.html` から行えます。
 - YouTube 枠作成（API 連携・任意）: 統合管理画面の「外部連携」タブから Google Cloud のクライアント JSON ファイルを選択／ドロップ（または Client ID / Secret を手入力）して保存すると `data/youtube_api_client_secret.json` へ自動保存され、サーバー再起動なしで Google 認可・接続テストへ進めます（詳細手順は [docs/youtube_live_setup.md](docs/youtube_live_setup.md)、データ取り扱い方針は [PRIVACY.md](PRIVACY.md) を参照）。

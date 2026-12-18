@@ -230,14 +230,18 @@
   const state = {
     config: null,
     enabledWidgets: {},
-    savingWidgets: {},
-    widgetToggleEpoch: {},
+    configuredWidgets: {},
+    wizardInitialEnabled: {},
     widgetStyles: {},
     tickerPresets: DEFAULT_TICKER_PRESETS.map((p) => ({ ...p })),
     activeTab: 'dashboard',
     activeStyleWidget: 'clock',
     wizardStep: 1,
     wizardDraftEnabled: {},
+    wizardOpenEpoch: 0,
+    wizardLoading: false,
+    wizardBlockedReason: '',
+    wizardStep3Snapshot: { streamer_name: '', channel_name: '', youtube_handle: '' },
     ytPendingJsonText: '',
     ytPendingFileName: '',
     ytLiveStatus: null,
@@ -801,13 +805,13 @@
     if (!grid) return;
     grid.innerHTML = '';
 
-    let enabledCount = 0;
+    let configuredCount = 0;
     for (const w of WIDGET_CATALOG) {
-      const isEnabled = Boolean(state.enabledWidgets[w.id]);
-      if (isEnabled) enabledCount += 1;
+      const isConfigured = Boolean(state.configuredWidgets && state.configuredWidgets[w.id]);
+      if (isConfigured) configuredCount += 1;
 
       const card = document.createElement('article');
-      card.className = `widget-card ${isEnabled ? 'is-enabled' : 'is-disabled'}`;
+      card.className = isConfigured ? 'widget-card is-configured' : 'widget-card';
       card.dataset.widgetId = w.id;
 
       const head = document.createElement('div');
@@ -826,48 +830,13 @@
       badge.textContent = w.requiresExternal ? '外部連携が必要' : '登録不要';
       titleWrap.appendChild(badge);
 
-      const isSaving = Boolean(state.savingWidgets[w.id]);
-      const toggleLabel = document.createElement('label');
-      toggleLabel.className = 'toggle-switch';
-      const chk = document.createElement('input');
-      chk.type = 'checkbox';
-      chk.checked = isEnabled;
-      chk.disabled = isSaving;
-      chk.setAttribute('aria-label', `${w.name}を有効化`);
-      const chkSpan = document.createElement('span');
-      chkSpan.textContent = isSaving ? '保存中...' : (isEnabled ? '有効' : '無効');
-      chk.addEventListener('change', async () => {
-        if (state.savingWidgets[w.id]) {
-          chk.checked = Boolean(state.enabledWidgets[w.id]);
-          return;
-        }
-        const prevVal = Boolean(state.enabledWidgets[w.id]);
-        const nextVal = chk.checked;
-        const myEpoch = (state.widgetToggleEpoch[w.id] || 0) + 1;
-        state.widgetToggleEpoch[w.id] = myEpoch;
-        state.savingWidgets[w.id] = true;
-        state.enabledWidgets[w.id] = nextVal;
-        renderDashboard();
-        try {
-          await apiSaveConfig({ enabled_widgets: { [w.id]: nextVal } });
-          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
-          showToast(`${w.name}を${nextVal ? '有効' : '無効'}にしました`);
-        } catch (err) {
-          if (state.widgetToggleEpoch[w.id] !== myEpoch) return;
-          state.enabledWidgets[w.id] = prevVal;
-          showToast(err.message, true);
-        } finally {
-          if (state.widgetToggleEpoch[w.id] === myEpoch) {
-            state.savingWidgets[w.id] = false;
-            renderDashboard();
-          }
-        }
-      });
-      toggleLabel.appendChild(chk);
-      toggleLabel.appendChild(chkSpan);
-
       head.appendChild(titleWrap);
-      head.appendChild(toggleLabel);
+      if (isConfigured) {
+        const configuredBadge = document.createElement('span');
+        configuredBadge.className = 'badge badge-configured';
+        configuredBadge.textContent = '設定済み';
+        head.appendChild(configuredBadge);
+      }
       card.appendChild(head);
 
       const desc = document.createElement('p');
@@ -966,27 +935,166 @@
       grid.appendChild(card);
     }
 
-    const badgeEl = document.getElementById('enabled-count-badge');
+    const badgeEl = document.getElementById('configured-count-badge');
     if (badgeEl) {
-      badgeEl.textContent = `有効: ${enabledCount} / ${WIDGET_CATALOG.length}`;
+      badgeEl.textContent = `設定済み: ${configuredCount} / ${WIDGET_CATALOG.length}`;
     }
   }
 
   // --- First-Run Setup Wizard ---
-  function openWizard() {
+  function syncCommonInputsFromConfig(cfg) {
+    const port = (cfg && cfg.obs_ws_port) || 4455;
+    const pwConfigured = Boolean(cfg && cfg.obs_password_configured);
+    const pwNote = pwConfigured
+      ? '設定済みです（変更する場合のみ新しいパスワードを入力してください）'
+      : '未設定です（OBS 側でパスワード認証が有効な場合は入力してください）';
+
+    const elPort = document.getElementById('common-obs-port');
+    const elPw = document.getElementById('common-obs-password');
+    const elPwStatus = document.getElementById('common-obs-pw-status');
+    const elStreamer = document.getElementById('common-streamer-name');
+    const elChannel = document.getElementById('common-channel-name');
+    const elYt = document.getElementById('common-youtube-handle');
+
+    if (elPort) elPort.value = String(port);
+    if (elPw) elPw.value = '';
+    if (elPwStatus) elPwStatus.textContent = pwNote;
+    if (elStreamer) elStreamer.value = (cfg && cfg.streamer_name) || '';
+    if (elChannel) elChannel.value = (cfg && cfg.channel_name) || '';
+    if (elYt) elYt.value = (cfg && cfg.youtube_handle) || '';
+  }
+
+  function syncWizardInputsFromConfig(cfg) {
+    const port = (cfg && cfg.obs_ws_port) || 4455;
+    const pwConfigured = Boolean(cfg && cfg.obs_password_configured);
+    const pwNote = pwConfigured
+      ? '設定済みです（変更する場合のみ新しいパスワードを入力してください）'
+      : '未設定です（OBS 側でパスワード認証が有効な場合は入力してください）';
+    const streamerName = (cfg && cfg.streamer_name) || '';
+    const channelName = (cfg && cfg.channel_name) || '';
+    const youtubeHandle = (cfg && cfg.youtube_handle) || '';
+
+    const elPort = document.getElementById('wiz-obs-port');
+    const elPw = document.getElementById('wiz-obs-password');
+    const elPwHint = document.getElementById('wiz-obs-pw-hint');
+    const elStreamer = document.getElementById('wiz-streamer-name');
+    const elChannel = document.getElementById('wiz-channel-name');
+    const elYt = document.getElementById('wiz-youtube-handle');
+
+    if (elPort) elPort.value = String(port);
+    if (elPw) elPw.value = '';
+    if (elPwHint) elPwHint.textContent = pwNote;
+    if (elStreamer) elStreamer.value = streamerName;
+    if (elChannel) elChannel.value = channelName;
+    if (elYt) elYt.value = youtubeHandle;
+
+    state.wizardStep3Snapshot = {
+      streamer_name: streamerName.trim(),
+      channel_name: channelName.trim(),
+      youtube_handle: youtubeHandle.trim(),
+    };
+  }
+
+  function applyWizardConfigSnapshot(cfg) {
+    state.config = cfg;
+    state.enabledWidgets = Object.assign({}, (cfg && cfg.enabled_widgets) || {});
+    state.configuredWidgets = Object.assign({}, (cfg && cfg.configured_widgets) || {});
+    if (cfg && cfg.wizard_initial_enabled && typeof cfg.wizard_initial_enabled === 'object') {
+      state.wizardInitialEnabled = Object.assign({}, cfg.wizard_initial_enabled);
+    } else {
+      state.wizardInitialEnabled = Object.assign({}, state.enabledWidgets);
+    }
+
+    const banner = document.getElementById('config-error-banner');
+    const detail = document.getElementById('config-error-detail');
+    if (cfg && cfg.config_status && cfg.config_status.status === 'corrupt') {
+      if (banner) banner.hidden = false;
+      if (detail) detail.textContent = cfg.config_status.error || 'JSON 構文を確認してください。';
+      state.wizardBlockedReason = '設定ファイルが破損しているため保存できません。先に設定ファイルを修復してください。';
+    } else {
+      if (banner) banner.hidden = true;
+      state.wizardBlockedReason = '';
+    }
+
+    syncWizardInputsFromConfig(cfg);
+  }
+
+  const WIZARD_LOADING_REASON = '最新設定を読み込み中です。完了してから操作してください。';
+
+  function getWizardGuardReason() {
+    if (state.wizardLoading) return WIZARD_LOADING_REASON;
+    return state.wizardBlockedReason || '';
+  }
+
+  function syncWizardLoadingState() {
+    const disabled = Boolean(state.wizardLoading);
+    for (const id of ['btn-wiz-obs-save', 'btn-wiz-finish']) {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = disabled;
+    }
+  }
+
+  async function openWizard(options = {}) {
     const sec = document.getElementById('wizard-section');
     if (!sec) return;
-    state.wizardDraftEnabled = { ...state.enabledWidgets };
+    const epoch = ++state.wizardOpenEpoch;
+    const skipFetch = Boolean(options && options.skipFetch);
+    const initialMap = Object.keys(state.wizardInitialEnabled).length > 0
+      ? state.wizardInitialEnabled
+      : state.enabledWidgets;
+    state.wizardDraftEnabled = { ...initialMap };
     state.wizardStep = 1;
+    state.wizardLoading = !skipFetch;
     sec.hidden = false;
     renderWizardWidgets();
+    syncWizardLoadingState();
     setWizardStep(1);
     if (typeof sec.scrollIntoView === 'function') {
       sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
+
+    if (skipFetch) {
+      if (state.wizardBlockedReason) {
+        showToast(state.wizardBlockedReason, true);
+      }
+      return;
+    }
+
+    try {
+      const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+      const res = await doFetch('/api/config', { cache: 'no-store' });
+      if (epoch !== state.wizardOpenEpoch || sec.hidden) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const cfg = await res.json();
+      if (epoch !== state.wizardOpenEpoch || sec.hidden) return;
+
+      state.wizardLoading = false;
+      applyWizardConfigSnapshot(cfg);
+      state.wizardDraftEnabled = { ...state.wizardInitialEnabled };
+      syncCommonInputsFromConfig(cfg);
+      renderDashboard();
+      renderWizardWidgets();
+      syncWizardLoadingState();
+      if (state.wizardStep === 4) {
+        renderWizardObsGuide();
+      }
+      if (state.wizardBlockedReason) {
+        showToast(state.wizardBlockedReason, true);
+      }
+    } catch (err) {
+      if (epoch !== state.wizardOpenEpoch || sec.hidden) return;
+      state.wizardLoading = false;
+      state.wizardBlockedReason = '最新設定の読み込みに失敗したため、既存設定保護のため保存を停止しています。';
+      renderWizardWidgets();
+      syncWizardLoadingState();
+      showToast(state.wizardBlockedReason, true);
+    }
   }
 
   function closeWizard() {
+    state.wizardOpenEpoch += 1;
+    state.wizardLoading = false;
+    syncWizardLoadingState();
     const sec = document.getElementById('wizard-section');
     if (sec) sec.hidden = true;
   }
@@ -1014,23 +1122,37 @@
     extWrap.innerHTML = '';
 
     for (const w of WIDGET_CATALOG) {
+      const isConfigured = Boolean(state.configuredWidgets && state.configuredWidgets[w.id]);
       const label = document.createElement('label');
-      label.className = 'wizard-widget-opt';
+      label.className = isConfigured ? 'wizard-widget-opt is-configured' : 'wizard-widget-opt';
       const chk = document.createElement('input');
       chk.type = 'checkbox';
+      chk.dataset.widgetId = w.id;
       chk.checked = Boolean(state.wizardDraftEnabled[w.id]);
+      chk.disabled = Boolean(state.wizardLoading);
       chk.addEventListener('change', () => {
+        if (state.wizardLoading) {
+          chk.checked = Boolean(state.wizardDraftEnabled[w.id]);
+          return;
+        }
         state.wizardDraftEnabled[w.id] = chk.checked;
       });
       const textDiv = document.createElement('div');
+      const titleRow = document.createElement('div');
+      titleRow.className = 'wizard-widget-title';
       const strong = document.createElement('strong');
-      strong.style.display = 'block';
-      strong.style.fontSize = '13px';
       strong.textContent = w.name;
+      titleRow.appendChild(strong);
+      if (isConfigured) {
+        const badge = document.createElement('span');
+        badge.className = 'badge badge-configured';
+        badge.textContent = '設定済み';
+        titleRow.appendChild(badge);
+      }
       const small = document.createElement('span');
       small.className = 'hint';
       small.textContent = w.description;
-      textDiv.appendChild(strong);
+      textDiv.appendChild(titleRow);
       textDiv.appendChild(small);
 
       label.appendChild(chk);
@@ -1490,13 +1612,6 @@
         statusBadge.className = 'pill pill-ok';
       }
 
-      if (cfg.config_status && cfg.config_status.status === 'corrupt') {
-        const banner = document.getElementById('config-error-banner');
-        const detail = document.getElementById('config-error-detail');
-        if (banner) banner.hidden = false;
-        if (detail) detail.textContent = cfg.config_status.error || 'JSON 構文を確認してください。';
-      }
-
       const linkController = document.getElementById('link-controller');
       if (linkController) {
         linkController.hidden = !cfg.controller_enabled;
@@ -1508,7 +1623,7 @@
         tokenToggle.hidden = isLocal;
       }
 
-      state.enabledWidgets = Object.assign({}, cfg.enabled_widgets || {});
+      applyWizardConfigSnapshot(cfg);
       state.widgetStyles = JSON.parse(JSON.stringify(cfg.widget_styles || {}));
 
       if (Array.isArray(cfg.ticker_presets) && cfg.ticker_presets.length > 0) {
@@ -1518,26 +1633,8 @@
         }));
       }
 
-      // Common & Wizard fields (NEVER populate obs_password in plain text!)
-      const port = cfg.obs_ws_port || 4455;
-      const pwConfigured = Boolean(cfg.obs_password_configured);
-      const pwNote = pwConfigured
-        ? '設定済みです（変更する場合のみ新しいパスワードを入力してください）'
-        : '未設定です（OBS 側でパスワード認証が有効な場合は入力してください）';
-
-      document.getElementById('common-obs-port').value = String(port);
-      document.getElementById('common-obs-password').value = '';
-      document.getElementById('common-obs-pw-status').textContent = pwNote;
-      document.getElementById('common-streamer-name').value = cfg.streamer_name || '';
-      document.getElementById('common-channel-name').value = cfg.channel_name || '';
-      document.getElementById('common-youtube-handle').value = cfg.youtube_handle || '';
-
-      document.getElementById('wiz-obs-port').value = String(port);
-      document.getElementById('wiz-obs-password').value = '';
-      document.getElementById('wiz-obs-pw-hint').textContent = pwNote;
-      document.getElementById('wiz-streamer-name').value = cfg.streamer_name || '';
-      document.getElementById('wiz-channel-name').value = cfg.channel_name || '';
-      document.getElementById('wiz-youtube-handle').value = cfg.youtube_handle || '';
+      // Common fields (NEVER populate obs_password in plain text!)
+      syncCommonInputsFromConfig(cfg);
 
       // Ticker editor
       document.getElementById('ticker-text-input').value = cfg.current_ticker || DEFAULT_TICKER_PRESETS[1].msg;
@@ -1553,9 +1650,10 @@
       applyHashTab();
 
       if (!cfg.wizard_completed && (window.location.hash || '') !== '#integrations') {
-        openWizard();
+        openWizard({ skipFetch: true });
       }
     } catch (err) {
+      state.wizardBlockedReason = 'サーバー設定の読み込みに失敗したため、既存設定保護のため保存を停止しています。';
       if (statusBadge) {
         statusBadge.textContent = '未接続';
         statusBadge.className = 'pill pill-err';
@@ -1574,8 +1672,8 @@
       btn.addEventListener('click', () => selectStyleWidget(btn.dataset.styleWidget));
     });
 
-    document.getElementById('btn-open-wizard').addEventListener('click', openWizard);
-    document.getElementById('btn-rerun-wizard').addEventListener('click', openWizard);
+    document.getElementById('btn-open-wizard').addEventListener('click', () => { openWizard(); });
+    document.getElementById('btn-rerun-wizard').addEventListener('click', () => { openWizard(); });
     document.getElementById('btn-close-wizard').addEventListener('click', closeWizard);
 
     document.getElementById('btn-toggle-token').addEventListener('click', () => {
@@ -1614,6 +1712,11 @@
     });
 
     document.getElementById('btn-wiz-obs-save').addEventListener('click', async () => {
+      const guardReason = getWizardGuardReason();
+      if (guardReason) {
+        showToast(guardReason, true);
+        return;
+      }
       const port = parseObsPortInput(document.getElementById('wiz-obs-port').value);
       const pw = document.getElementById('wiz-obs-password').value;
       const payload = { obs_ws_port: port };
@@ -1634,16 +1737,45 @@
     });
 
     document.getElementById('btn-wiz-next-3').addEventListener('click', async () => {
-      const payload = {
+      const current = {
         streamer_name: document.getElementById('wiz-streamer-name').value.trim(),
         channel_name: document.getElementById('wiz-channel-name').value.trim(),
         youtube_handle: document.getElementById('wiz-youtube-handle').value.trim(),
       };
+      const snap = state.wizardStep3Snapshot || { streamer_name: '', channel_name: '', youtube_handle: '' };
+      const payload = {};
+      for (const key of ['streamer_name', 'channel_name', 'youtube_handle']) {
+        if (current[key] !== snap[key]) {
+          payload[key] = current[key];
+        }
+      }
+      if (Object.keys(payload).length === 0) {
+        // 未変更時は保存を行わないため Step 4 閲覧自体は許可するが、ブロック中は警告を通知する
+        if (state.wizardBlockedReason) {
+          showToast(state.wizardBlockedReason, true);
+        }
+        setWizardStep(4);
+        return;
+      }
+      const guardReason = getWizardGuardReason();
+      if (guardReason) {
+        showToast(guardReason, true);
+        return;
+      }
       try {
         await apiSaveConfig(payload);
-        document.getElementById('common-streamer-name').value = payload.streamer_name;
-        document.getElementById('common-channel-name').value = payload.channel_name;
-        document.getElementById('common-youtube-handle').value = payload.youtube_handle;
+        if ('streamer_name' in payload) {
+          document.getElementById('common-streamer-name').value = payload.streamer_name;
+          state.wizardStep3Snapshot.streamer_name = payload.streamer_name;
+        }
+        if ('channel_name' in payload) {
+          document.getElementById('common-channel-name').value = payload.channel_name;
+          state.wizardStep3Snapshot.channel_name = payload.channel_name;
+        }
+        if ('youtube_handle' in payload) {
+          document.getElementById('common-youtube-handle').value = payload.youtube_handle;
+          state.wizardStep3Snapshot.youtube_handle = payload.youtube_handle;
+        }
         setWizardStep(4);
       } catch (err) {
         showToast(err.message, true);
@@ -1651,16 +1783,21 @@
     });
 
     document.getElementById('btn-wiz-finish').addEventListener('click', async () => {
+      const guardReason = getWizardGuardReason();
+      if (guardReason) {
+        showToast(guardReason, true);
+        return;
+      }
       try {
         await apiSaveConfig({
           enabled_widgets: { ...state.wizardDraftEnabled },
           wizard_completed: true,
         });
-        for (const w of WIDGET_CATALOG) {
-          state.widgetToggleEpoch[w.id] = (state.widgetToggleEpoch[w.id] || 0) + 1;
-          state.savingWidgets[w.id] = false;
-        }
         state.enabledWidgets = { ...state.wizardDraftEnabled };
+        state.wizardInitialEnabled = { ...state.wizardDraftEnabled };
+        for (const wid of ['screen_share_annotate', 'midi_keyboard', 'end_roll']) {
+          state.configuredWidgets[wid] = Boolean(state.wizardDraftEnabled[wid]);
+        }
         closeWizard();
         renderDashboard();
         showToast('初回セットアップを完了しました！');
@@ -1751,10 +1888,24 @@
       try {
         await apiSaveConfig(payload);
         document.getElementById('common-obs-password').value = '';
+        if (state.config) {
+          state.config.obs_ws_port = port;
+          state.config.streamer_name = payload.streamer_name;
+          state.config.channel_name = payload.channel_name;
+          state.config.youtube_handle = payload.youtube_handle;
+          if (pw !== '') state.config.obs_password_configured = true;
+        }
+        syncWizardInputsFromConfig({
+          obs_ws_port: port,
+          obs_password_configured: Boolean(pw !== '' || (state.config && state.config.obs_password_configured)),
+          streamer_name: payload.streamer_name,
+          channel_name: payload.channel_name,
+          youtube_handle: payload.youtube_handle,
+        });
         if (pw !== '') {
           const note = '設定済みです（変更する場合のみ新しいパスワードを入力してください）';
-          document.getElementById('common-obs-pw-status').textContent = note;
-          document.getElementById('wiz-obs-pw-hint').textContent = note;
+          const elCommonPwStatus = document.getElementById('common-obs-pw-status');
+          if (elCommonPwStatus) elCommonPwStatus.textContent = note;
         }
         showToast('共通設定を保存しました');
       } catch (err) {
