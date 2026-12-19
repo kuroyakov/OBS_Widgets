@@ -952,6 +952,17 @@
       if (!res.ok) return false;
       const cfg = await res.json();
       if (myEpoch !== state.dashboardRefreshEpoch) return false;
+      const wasCorrupt = Boolean(
+        state.config && state.config.config_status && state.config.config_status.status === 'corrupt'
+      );
+      const isCorrupt = Boolean(
+        cfg && cfg.config_status && cfg.config_status.status === 'corrupt'
+      );
+      if (wasCorrupt && !isCorrupt) {
+        state.dashboardRefreshEpoch += 1;
+        await loadInitialConfig();
+        return false;
+      }
       state.config.configured_widgets = cfg.configured_widgets;
       state.config.config_status = cfg.config_status;
       state.config.wizard_completed = Boolean(cfg.wizard_completed);

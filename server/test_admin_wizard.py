@@ -2191,6 +2191,66 @@ assert.strictEqual(sbRecover.byId['common-obs-port'].value, '4466', 'recovery mu
 assert.strictEqual(sbRecover.byId['common-streamer-name'].value, 'RecoveredUser', 'recovery must populate streamer name');
 assert.ok(sbRecover.byId['obs-status-badge'].textContent.includes('OBS 接続済み'), 'recovery must restore OBS status badge');
 assert.strictEqual(sbRecover.byId['configured-count-badge'].textContent, '設定変更済み: 1 件');
+
+// Part 4: Initial corrupt load -> repair on disk -> focus recovery performs FULL re-init (Medium fix)
+let stillCorrupt = true;
+const corruptRecoverSaves = [];
+const sbCorruptRecover = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    corruptRecoverSaves.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (url.startsWith('/api/obs/status')) {
+    return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4477 }) };
+  }
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  if (stillCorrupt) {
+    return { ok: true, status: 200, json: async () => defaultCfg({
+      config_status: { status: 'corrupt', error: 'broken json' },
+      obs_ws_port: 4455,
+      streamer_name: '',
+      channel_name: '',
+      widget_styles: {},
+      ticker_presets: [],
+    }) };
+  }
+  return { ok: true, status: 200, json: async () => defaultCfg({
+    config_status: { status: 'ok' },
+    obs_ws_port: 4477,
+    streamer_name: 'RepairedStreamer',
+    channel_name: 'repaired_ch',
+    current_ticker: 'Repaired Ticker',
+    ticker_speed: 95,
+    widget_styles: { clock: { accent: '#123456' } },
+    ticker_presets: [{ label: '復旧', msg: '復旧メッセージ' }],
+    configured_widgets: { clock: true, ticker: true },
+  }) };
+});
+vm.runInNewContext(code, sbCorruptRecover, { filename: jsPath });
+await flush();
+assert.strictEqual(sbCorruptRecover.byId['config-error-banner'].hidden, false);
+assert.ok(sbCorruptRecover.byId['obs-status-badge'].textContent.includes('設定破損'));
+assert.strictEqual(sbCorruptRecover.byId['common-obs-port'].value, '4455');
+sbCorruptRecover.byId['btn-common-obs-save'].click();
+await flush();
+assert.strictEqual(corruptRecoverSaves.length, 0, 'corrupt initial state must block saves');
+
+// Repair file -> focus triggers full loadInitialConfig()
+stillCorrupt = false;
+sbCorruptRecover.emitWin('focus');
+await flush();
+assert.strictEqual(sbCorruptRecover.byId['config-error-banner'].hidden, true, 'banner must hide after repair');
+assert.strictEqual(sbCorruptRecover.byId['common-obs-port'].value, '4477', 'repaired obs port must be restored');
+assert.strictEqual(sbCorruptRecover.byId['common-streamer-name'].value, 'RepairedStreamer', 'repaired streamer name must be restored');
+assert.strictEqual(sbCorruptRecover.byId['common-channel-name'].value, 'repaired_ch', 'repaired channel name must be restored');
+assert.strictEqual(sbCorruptRecover.byId['ticker-text-input'].value, 'Repaired Ticker', 'repaired ticker text must be restored');
+assert.strictEqual(sbCorruptRecover.byId['ticker-speed-range'].value, '95', 'repaired ticker speed must be restored');
+assert.strictEqual(sbCorruptRecover.byId['configured-count-badge'].textContent, '設定変更済み: 2 件');
+assert.ok(sbCorruptRecover.byId['obs-status-badge'].textContent.includes('OBS 接続済み'), 'OBS status must recover after repair');
+// Unchanged common save after repair must NOT overwrite repaired settings
+sbCorruptRecover.byId['btn-common-save'].click();
+await flush();
+assert.strictEqual(corruptRecoverSaves.length, 0, 'unchanged common form after repair must not send save request');
 """)
 
     def test_external_links_open_in_new_tab_and_hash_tabs_work(self):
