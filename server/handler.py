@@ -1863,6 +1863,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                         payload[field] = dict(raw_env) if isinstance(raw_env, dict) else raw_env
                     else:
                         payload[field] = {}
+                payload["ticker_scene_map"] = config.get("ticker_scene_map")
                 if not str(payload["pngtuber_source_name"] or "").strip() and isinstance(env_obs_names, dict) and env_obs_names.get("pngtuber_source_name"):
                     payload["pngtuber_source_name"] = env_obs_names["pngtuber_source_name"]
             self.send_json(payload)
@@ -3939,6 +3940,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 )
             except ConfigCorruptError:
                 self._send_config_corrupt_error()
+                return
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
                 return
             except Exception:
                 self.send_json(

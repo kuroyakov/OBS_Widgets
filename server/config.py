@@ -710,6 +710,21 @@ MAX_TICKER_TEXT_LEN = 500
 MAX_TICKER_PRESETS = 20
 MAX_TICKER_PRESET_LABEL_LEN = 40
 MAX_TICKER_BADGE_LEN = 24
+DEFAULT_TICKER_PRESET_COUNT = 4
+MIN_TICKER_LIVE_SLOTS = 1
+MAX_TICKER_LIVE_SLOTS = 5
+TICKER_LIVE_SCENE_KEYS = ("liveMain", "liveChat", "live3", "live4", "live5")
+PUBLIC_TICKER_SCENE_KEYS = (
+    "starting",
+    "liveMain",
+    "liveChat",
+    "live3",
+    "live4",
+    "live5",
+    "intermission",
+    "ending",
+)
+TICKER_SCENE_MAP_KEYS = ("starting", "live", "intermission", "ending")
 
 KNOWN_WIDGET_IDS = (
     "comment_viewer",
@@ -1088,6 +1103,146 @@ def validate_ticker_presets(value):
     return normalized
 
 
+def validate_public_obs_scene_names_unique(scene_names):
+    """公開 8 スロット (starting / liveMain / liveChat / live3..5 / intermission / ending) の
+    非空シーン名重複を検証する。空文字と非公開キー (verticalMain 等) は重複対象外。"""
+    if not isinstance(scene_names, dict):
+        return
+    seen = {}
+    for key in PUBLIC_TICKER_SCENE_KEYS:
+        raw_val = scene_names.get(key)
+        if not isinstance(raw_val, str):
+            continue
+        val = raw_val.strip()
+        if not val:
+            continue
+        if val in seen:
+            raise ValueError(
+                f"obs_scene_names に同じシーン名「{val}」が複数スロットへ設定されています "
+                f"({seen[val]}, {key})"
+            )
+        seen[val] = key
+
+
+def _validate_ticker_scene_index(raw_val, field_name, limit):
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+        raise ValueError(f"{field_name} は 0 以上の整数または null で指定してください")
+    if raw_val < 0 or raw_val >= limit:
+        raise ValueError(f"{field_name} のプリセット番号が範囲外です ({raw_val})")
+    return raw_val
+
+
+def validate_ticker_scene_map(value, *, preset_count=None):
+    """お知らせバーのシーン連動プリセット割り当て (ticker_scene_map) を厳密に検証する。"""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("ticker_scene_map は JSON オブジェクトまたは null で指定してください")
+    allowed = frozenset(TICKER_SCENE_MAP_KEYS)
+    for k in value.keys():
+        if not isinstance(k, str) or k not in allowed:
+            raise ValueError(f"ticker_scene_map に未対応のキーが含まれています: {k}")
+    limit = MAX_TICKER_PRESETS if preset_count is None else min(int(preset_count), MAX_TICKER_PRESETS)
+    if "live" not in value or not isinstance(value["live"], list):
+        raise ValueError(
+            f"ticker_scene_map.live は {MIN_TICKER_LIVE_SLOTS}〜{MAX_TICKER_LIVE_SLOTS} 件の配列で指定してください"
+        )
+    raw_live = value["live"]
+    if len(raw_live) < MIN_TICKER_LIVE_SLOTS or len(raw_live) > MAX_TICKER_LIVE_SLOTS:
+        raise ValueError(
+            f"ticker_scene_map.live は {MIN_TICKER_LIVE_SLOTS}〜{MAX_TICKER_LIVE_SLOTS} 件で指定してください"
+        )
+    return {
+        "starting": _validate_ticker_scene_index(value.get("starting"), "ticker_scene_map.starting", limit),
+        "live": [
+            _validate_ticker_scene_index(item, f"ticker_scene_map.live[{i}]", limit)
+            for i, item in enumerate(raw_live)
+        ],
+        "intermission": _validate_ticker_scene_index(
+            value.get("intermission"), "ticker_scene_map.intermission", limit
+        ),
+        "ending": _validate_ticker_scene_index(value.get("ending"), "ticker_scene_map.ending", limit),
+    }
+
+
+def _sanitize_loaded_ticker_scene_map(raw_map, preset_count):
+    """読込時の壊れた ticker_scene_map を要素単位で安全に正規化する (T4)。"""
+    if raw_map is None:
+        return None
+    if not isinstance(raw_map, dict):
+        print(
+            "[config] Invalid ticker_scene_map (expected JSON object); ignoring",
+            file=sys.stderr,
+        )
+        return None
+    limit = min(max(int(preset_count), 0), MAX_TICKER_PRESETS)
+    issues = []
+    allowed = frozenset(TICKER_SCENE_MAP_KEYS)
+    for k in raw_map.keys():
+        if not isinstance(k, str) or k not in allowed:
+            issues.append(f"unknown_key={k!r}")
+
+    def _clean_idx(val, label):
+        if val is None:
+            return None
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val >= limit:
+            issues.append(f"{label}={val!r}")
+            return None
+        return val
+
+    starting = _clean_idx(raw_map.get("starting"), "starting")
+    intermission = _clean_idx(raw_map.get("intermission"), "intermission")
+    ending = _clean_idx(raw_map.get("ending"), "ending")
+
+    raw_live = raw_map.get("live")
+    if not isinstance(raw_live, list) or len(raw_live) == 0:
+        issues.append(f"live={raw_live!r}")
+        fallback_idx = 1 if 1 < limit else None
+        live = [fallback_idx, fallback_idx]
+    else:
+        trimmed_live = raw_live
+        if len(trimmed_live) > MAX_TICKER_LIVE_SLOTS:
+            issues.append(f"live_len={len(trimmed_live)}")
+            trimmed_live = trimmed_live[:MAX_TICKER_LIVE_SLOTS]
+        live = [_clean_idx(v, f"live[{i}]") for i, v in enumerate(trimmed_live)]
+
+    if issues:
+        print(
+            f"[config] Sanitized invalid ticker_scene_map fields: {', '.join(issues)}",
+            file=sys.stderr,
+        )
+    return {
+        "starting": starting,
+        "live": live,
+        "intermission": intermission,
+        "ending": ending,
+    }
+
+
+def _clamp_ticker_scene_map_to_preset_count(raw_map, preset_count):
+    """ticker_presets 単独更新時に範囲外となった既存 ticker_scene_map インデックスを None へクランプする。"""
+    if not isinstance(raw_map, dict):
+        return raw_map
+    limit = min(max(int(preset_count), 0), MAX_TICKER_PRESETS)
+
+    def _clamp_idx(val):
+        if val is None:
+            return None
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val >= limit:
+            return None
+        return val
+
+    clamped = copy.deepcopy(raw_map)
+    for k in ("starting", "intermission", "ending"):
+        if k in clamped:
+            clamped[k] = _clamp_idx(clamped[k])
+    if isinstance(clamped.get("live"), list):
+        clamped["live"] = [_clamp_idx(v) for v in clamped["live"]]
+    return clamped
+
+
 def validate_client_obs_config_updates(data):
     """クライアントからの OBS 共通設定・管理画面設定更新を検証・正規化した新しい辞書を返す。"""
     if not isinstance(data, dict):
@@ -1098,6 +1253,8 @@ def validate_client_obs_config_updates(data):
     for field in _OBS_NAME_CONFIG_FIELDS:
         if field in validated:
             validated[field] = validate_obs_name_map(validated[field], field)
+    if "obs_scene_names" in validated:
+        validate_public_obs_scene_names_unique(validated["obs_scene_names"])
     if "streamer_name" in validated:
         validated["streamer_name"] = validate_streamer_name(validated["streamer_name"])
     if "obs_password" in validated:
@@ -1114,6 +1271,16 @@ def validate_client_obs_config_updates(data):
         validated["current_ticker"] = validate_current_ticker(validated["current_ticker"])
     if "ticker_presets" in validated:
         validated["ticker_presets"] = validate_ticker_presets(validated["ticker_presets"])
+    if "ticker_scene_map" in validated:
+        req_preset_count = (
+            len(validated["ticker_presets"])
+            if "ticker_presets" in validated and isinstance(validated["ticker_presets"], list)
+            else None
+        )
+        validated["ticker_scene_map"] = validate_ticker_scene_map(
+            validated["ticker_scene_map"],
+            preset_count=req_preset_count,
+        )
     return validated
 
 
@@ -1175,6 +1342,20 @@ def _normalize_loaded_obs_fields(cfg):
                     except ValueError:
                         pass
     cfg["widget_styles"] = merged_styles
+
+    if "ticker_scene_map" in cfg:
+        raw_presets = cfg.get("ticker_presets")
+        loaded_preset_count = (
+            len(raw_presets) if isinstance(raw_presets, list) else DEFAULT_TICKER_PRESET_COUNT
+        )
+        sanitized_scene_map = _sanitize_loaded_ticker_scene_map(
+            cfg.get("ticker_scene_map"),
+            loaded_preset_count,
+        )
+        if sanitized_scene_map is None:
+            cfg.pop("ticker_scene_map", None)
+        else:
+            cfg["ticker_scene_map"] = sanitized_scene_map
 
 
 def _extract_explicit_enabled_widgets(raw_cfg):
@@ -1296,6 +1477,7 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "current_ticker",
     "ticker_speed",
     "ticker_presets",
+    "ticker_scene_map",
     "title_templates",
     "category_presets",
     "x_share_prefix",
@@ -1370,6 +1552,44 @@ def save_twitch_config(
                 if wkey in ws and isinstance(wval, dict):
                     ws[wkey].update(wval)
             sanitized["widget_styles"] = ws
+
+        # obs_scene_names は _CONFIG_LOCK 下でキー単位マージし、他キー (verticalMain / verticalChat 等) を保全 (Issue #187, T2)。
+        # 他 OBS 名マップ (obs_media_sources 等) は本 Issue の対象外。
+        if "obs_scene_names" in sanitized and isinstance(sanitized["obs_scene_names"], dict):
+            merged_scenes = (
+                dict(current.get("obs_scene_names"))
+                if isinstance(current.get("obs_scene_names"), dict)
+                else {}
+            )
+            merged_scenes.update(sanitized["obs_scene_names"])
+            if len(merged_scenes) > MAX_OBS_NAME_MAP_ENTRIES:
+                raise ValueError(f"obs_scene_names は最大 {MAX_OBS_NAME_MAP_ENTRIES} 件までです")
+            validate_public_obs_scene_names_unique(merged_scenes)
+            sanitized["obs_scene_names"] = merged_scenes
+
+        if "ticker_presets" in sanitized and isinstance(sanitized["ticker_presets"], list):
+            effective_preset_count = len(sanitized["ticker_presets"])
+        elif isinstance(current.get("ticker_presets"), list):
+            effective_preset_count = len(current["ticker_presets"])
+        else:
+            effective_preset_count = DEFAULT_TICKER_PRESET_COUNT
+
+        if "ticker_scene_map" in sanitized:
+            if sanitized["ticker_scene_map"] is None:
+                sanitized.pop("ticker_scene_map", None)
+                current.pop("ticker_scene_map", None)
+            else:
+                sanitized["ticker_scene_map"] = validate_ticker_scene_map(
+                    sanitized["ticker_scene_map"],
+                    preset_count=effective_preset_count,
+                )
+        elif "ticker_presets" in sanitized and isinstance(current.get("ticker_scene_map"), dict):
+            # Private Controller 等の ticker_presets 単独保存 (4件切り詰め等) で
+            # 範囲外となった既存 ticker_scene_map インデックスを 400 にせず None クランプする (Issue #187)。
+            sanitized["ticker_scene_map"] = _clamp_ticker_scene_map_to_preset_count(
+                current["ticker_scene_map"],
+                effective_preset_count,
+            )
 
         current.update(sanitized)
 
@@ -2103,10 +2323,12 @@ def detect_configured_widgets(
         and raw_speed != 80
     )
     raw_presets = cfg.get("ticker_presets")
+    has_ticker_scene_map = isinstance(cfg.get("ticker_scene_map"), dict)
     ticker_configured = (
         _is_non_empty_setting(cfg.get("current_ticker"))
         or (isinstance(raw_presets, list) and len(raw_presets) > 0)
         or ticker_speed_modified
+        or has_ticker_scene_map
         or _widget_style_modified(cfg.get("widget_styles"), "ticker")
     )
 
