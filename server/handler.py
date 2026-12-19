@@ -5,6 +5,7 @@ HTTP リクエストハンドラモジュール (server/handler.py)
 """
 
 import copy
+import hashlib
 import html
 import hmac
 import ipaddress
@@ -85,6 +86,30 @@ except ImportError as e:
     _ObsWebSocketClient = None
     _ObsWsError = Exception
     _OBS_WS_CLIENT_ENABLED = False
+
+# OBS 接続状態プローブ API (GET /api/obs/status, Issue #184) のキャッシュ・singleflight
+_OBS_STATUS_CACHE_TTL_SEC = 20.0
+_OBS_STATUS_PROBE_TIMEOUT_SEC = 1.5
+_obs_status_lock = threading.Lock()
+_obs_status_cache_gen = 0
+_obs_status_cache = {"key": None, "result": None, "expires_at": 0.0}
+_obs_status_inflight = None
+
+
+def _obs_status_cache_key(port, password):
+    """キャッシュキーを生成する（平文パスワードをメモリ上のキーに保持しない）。"""
+    pw_bytes = str(password or "").encode("utf-8")
+    return (int(port), hashlib.sha256(pw_bytes).digest())
+
+
+def _invalidate_obs_status_cache():
+    """保存済み OBS 接続設定が変更されたときにプローブキャッシュを即時無効化する。"""
+    global _obs_status_cache_gen
+    with _obs_status_lock:
+        _obs_status_cache_gen += 1
+        _obs_status_cache["key"] = None
+        _obs_status_cache["result"] = None
+        _obs_status_cache["expires_at"] = 0.0
 from .twitch_api import (
     validate_twitch_token,
     test_twitch_connection,
@@ -2868,6 +2893,17 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json(_get_tts_status())
             return
 
+        # 13. OBS WebSocket 接続状態プローブ (GET /api/obs/status, Issue #184)
+        #   localhost または有効な API トークンのみ許可。LAN 未認証や不正 Origin は OBS へ接続せず 403。
+        if parsed.path == "/api/obs/status":
+            if self._is_null_origin() or self._is_cross_origin_without_token() or not self._can_write():
+                self.send_json({"error": "Forbidden"}, 403)
+                return
+            force_vals = query.get("force", [])
+            force = any(str(v).strip() in ("1", "true", "yes") for v in force_vals)
+            self._handle_obs_status(force=force)
+            return
+
         static_unquoted_path = urllib.parse.unquote(parsed.path)
         if not self._is_static_request_allowed(static_unquoted_path):
             self.send_json({"error": "Forbidden"}, 403)
@@ -2876,6 +2912,138 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
 
         super().do_GET()
+
+    def _handle_obs_status(self, force=False):
+        """GET /api/obs/status: 保存済み設定で OBS WebSocket の Hello/Identify 認証疎通を軽量確認する。"""
+        cfg_status = self._visible_config_status()
+        if isinstance(cfg_status, dict) and cfg_status.get("status") == "corrupt":
+            self.send_json({
+                "ok": False,
+                "reason": "config_corrupt",
+                "message": "設定ファイルが破損しているため OBS 接続確認を停止しています。",
+                "port": None,
+                "checked_at": time.time(),
+                "cached": False,
+            })
+            return
+
+        if not _OBS_WS_CLIENT_ENABLED or _ObsWebSocketClient is None:
+            self.send_json({
+                "ok": False,
+                "reason": "unavailable",
+                "message": "OBS 接続確認モジュールが利用できません。",
+                "port": None,
+                "checked_at": time.time(),
+                "cached": False,
+            }, 503)
+            return
+
+        config = load_twitch_config()
+        raw_port = config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT)
+        try:
+            port = validate_obs_ws_port(raw_port)
+        except Exception:
+            port = OBS_WS_UPSTREAM_PORT
+        password = config.get("obs_password", "") or read_env_local_obs_password()
+        key = _obs_status_cache_key(port, password)
+
+        global _obs_status_inflight
+        wait_inflight = None
+        my_inflight = None
+        with _obs_status_lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and _obs_status_cache["key"] == key
+                and _obs_status_cache["result"] is not None
+                and now_mono < _obs_status_cache["expires_at"]
+            ):
+                cached_res = dict(_obs_status_cache["result"])
+                cached_res["cached"] = True
+                self.send_json(cached_res)
+                return
+
+            if (
+                _obs_status_inflight is not None
+                and _obs_status_inflight["key"] == key
+                and _obs_status_inflight["gen"] == _obs_status_cache_gen
+            ):
+                wait_inflight = _obs_status_inflight
+            else:
+                my_inflight = {
+                    "key": key,
+                    "gen": _obs_status_cache_gen,
+                    "event": threading.Event(),
+                    "result": None,
+                }
+                _obs_status_inflight = my_inflight
+
+        if wait_inflight is not None:
+            wait_inflight["event"].wait(timeout=_OBS_STATUS_PROBE_TIMEOUT_SEC + 1.5)
+            shared_res = wait_inflight.get("result")
+            if isinstance(shared_res, dict):
+                out = dict(shared_res)
+                out["cached"] = True
+                self.send_json(out)
+                return
+            self.send_json({
+                "ok": False,
+                "reason": "timeout",
+                "message": "OBS 接続状態の確認がタイムアウトしました。再度お試しください。",
+                "port": port,
+                "checked_at": time.time(),
+                "cached": False,
+            })
+            return
+
+        result = None
+        try:
+            with _ObsWebSocketClient(
+                host=OBS_WS_UPSTREAM_HOST,
+                port=port,
+                password=password,
+                timeout=_OBS_STATUS_PROBE_TIMEOUT_SEC,
+            ) as _client:
+                pass
+            result = {
+                "ok": True,
+                "reason": "ok",
+                "message": "OBS WebSocket に接続できています。",
+                "port": port,
+                "checked_at": time.time(),
+                "cached": False,
+            }
+        except Exception as exc:
+            reason, message = self._classify_obs_test_error(exc)
+            result = {
+                "ok": False,
+                "reason": reason,
+                "message": message,
+                "port": port,
+                "checked_at": time.time(),
+                "cached": False,
+            }
+        finally:
+            with _obs_status_lock:
+                if result is None:
+                    result = {
+                        "ok": False,
+                        "reason": "connection_error",
+                        "message": "OBS への接続に失敗しました。OBS の状態と接続設定を確認してください。",
+                        "port": port,
+                        "checked_at": time.time(),
+                        "cached": False,
+                    }
+                my_inflight["result"] = dict(result)
+                if _obs_status_cache_gen == my_inflight["gen"]:
+                    _obs_status_cache["key"] = key
+                    _obs_status_cache["result"] = dict(result)
+                    _obs_status_cache["expires_at"] = time.monotonic() + _OBS_STATUS_CACHE_TTL_SEC
+                if _obs_status_inflight is my_inflight:
+                    _obs_status_inflight = None
+                my_inflight["event"].set()
+
+        self.send_json(result)
 
     def _handle_obs_test(self, req_data):
         """POST /api/obs/test: OBS WebSocket v5 への接続テストを実行し、シーン/ソース候補または失敗理由を返す。"""
@@ -2913,6 +3081,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             password = "" if use_empty_password else (config.get("obs_password", "") or read_env_local_obs_password())
 
         try:
+            saved_port = validate_obs_ws_port(config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT))
+        except Exception:
+            saved_port = OBS_WS_UPSTREAM_PORT
+        saved_password = config.get("obs_password", "") or read_env_local_obs_password()
+        same_as_saved = (port == saved_port and password == saved_password)
+
+        try:
             with _ObsWebSocketClient(
                 host=OBS_WS_UPSTREAM_HOST,
                 port=port,
@@ -2922,6 +3097,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 raw_scenes = client.get_scene_list()
                 raw_inputs = client.get_input_list()
         except Exception as exc:
+            if same_as_saved:
+                _invalidate_obs_status_cache()
             reason, message = self._classify_obs_test_error(exc)
             self.send_json({
                 "ok": False,
@@ -2930,6 +3107,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "port": port,
             })
             return
+
+        if same_as_saved:
+            _invalidate_obs_status_cache()
 
         scenes = []
         if isinstance(raw_scenes, list):
@@ -3770,6 +3950,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 global _viewer_settings_seq
                 with _comment_viewer_status_lock:
                     _viewer_settings_seq += 1
+            if "obs_ws_port" in req_data or "obs_password" in req_data:
+                _invalidate_obs_status_cache()
             b_id = config.get("broadcaster_id")
             token_info = validate_twitch_token(config)
             if token_info.get("valid") and token_info.get("user_id"):

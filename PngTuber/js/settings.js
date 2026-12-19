@@ -701,11 +701,20 @@
         }
       }
       showBanner('設定を data/pngtuber_config.json に保存しました（サーバーへ自動反映されます）。', 'ok', 4500);
+      notifyConfigSync();
     } catch (e) {
       showBanner(`保存エラー: ${e.message}`, 'error');
     } finally {
       if (btnSave) btnSave.disabled = false;
     }
+  }
+
+  function notifyConfigSync() {
+    try {
+      const ch = new BroadcastChannel('obs_widgets_config_sync_v1');
+      ch.postMessage({ type: 'config_updated' });
+      ch.close();
+    } catch (e) {}
   }
 
   async function uploadSlotImage(slot, file) {
@@ -750,6 +759,7 @@
         recomputeDirty();
       }
       showBanner(`${slot} の画像を ${data.path} に更新しました。`, 'ok', 4000);
+      notifyConfigSync();
     } catch (e) {
       showBanner(`アップロードエラー: ${e.message}`, 'error');
     } finally {
@@ -903,6 +913,7 @@
         state.avatarNames.sort();
       }
       showBanner(`アバター「${name}」を追加しました。`, 'ok', 3000);
+      notifyConfigSync();
       await switchAvatar(name);
     } catch (e) {
       showBanner(`追加エラー: ${e.message}`, 'error');

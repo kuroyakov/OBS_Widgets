@@ -340,6 +340,11 @@ async function saveSettingsFromForm() {
     });
     if (res.ok) {
       setLog('💾 設定を保存し、CommentViewer 本体に反映しました');
+      try {
+        const syncCh = new BroadcastChannel('obs_widgets_config_sync_v1');
+        syncCh.postMessage({ type: 'config_updated' });
+        syncCh.close();
+      } catch (e) {}
     } else {
       const errData = await res.json().catch(() => ({}));
       if (errData.config_status) {
@@ -956,6 +961,11 @@ if (btnYtSave) {
         body: JSON.stringify(body)
       });
       setLog(`▶️ YouTube 接続先を保存・再接続しました: ${val}`);
+      try {
+        const syncCh = new BroadcastChannel('obs_widgets_config_sync_v1');
+        syncCh.postMessage({ type: 'config_updated' });
+        syncCh.close();
+      } catch (e) {}
       pollYouTubeStatus();
     } catch (e) {
       setLog(`⚠️ YouTube 接続先保存エラー: ${e.message}`);
@@ -1010,6 +1020,11 @@ if (btnTcSave) {
       }
       if (inpTcUserId) delete inpTcUserId.dataset.edited;
       setLog(`🔵 ツイキャス対象ユーザーIDを保存・再接続しました: ${val || '(空)'}`);
+      try {
+        const syncCh = new BroadcastChannel('obs_widgets_config_sync_v1');
+        syncCh.postMessage({ type: 'config_updated' });
+        syncCh.close();
+      } catch (e) {}
       pollTwitCastingStatus();
     } catch (e) {
       setLog(`⚠️ ツイキャス設定保存エラー: ${e.message}`);

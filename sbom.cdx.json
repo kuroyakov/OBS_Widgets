@@ -263,7 +263,7 @@
       "properties": [
         {
           "name": "obs_widgets:stdlib:hashlib",
-          "value": "server/obs_ws.py, tools/build_package.py, tools/e2e_smoke.py"
+          "value": "server/handler.py, server/obs_ws.py, tools/build_package.py, tools/e2e_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:hmac",

@@ -578,6 +578,11 @@
     }).then(function (data) {
       if (data && data.config) renderConfig(data.config);
       showStatus('設定を保存しました。', false);
+      try {
+        var syncCh = new BroadcastChannel('obs_widgets_config_sync_v1');
+        syncCh.postMessage({ type: 'config_updated' });
+        syncCh.close();
+      } catch (e) {}
     }).catch(function (err) {
       showStatus('保存に失敗しました: ' + err.message, true);
     });
