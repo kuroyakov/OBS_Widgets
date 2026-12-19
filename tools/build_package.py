@@ -82,6 +82,8 @@ PACKAGES = {
         "exclude": [
             "ChatCanvas/test/",
             "CommentViewer/test/",
+            "Ticker/test/",
+            "shared/test/",
         ],
         "extra": [
             "README.md",
@@ -101,6 +103,7 @@ PACKAGES = {
             "server/extensions.py",
             "server/feed_log.py",
             "server/handler.py",
+            "server/obs_hub.py",
             "server/obs_ws.py",
             "server/pngtuber_audio.py",
             "server/subtitle_lang.py",

@@ -935,6 +935,13 @@ def validate_obs_password(value, *, max_len=MAX_OBS_PASSWORD_LEN):
     return value
 
 
+def validate_obs_hub_enabled(value):
+    """obs_hub_enabled を厳密な真偽値として検証する (文字列 'false' 等を拒否)。"""
+    if not isinstance(value, bool):
+        raise ValueError("obs_hub_enabled は真偽値 (true/false) で指定してください")
+    return value
+
+
 def _has_css_control_chars(text):
     return any((ord(ch) < 0x20 and ch not in ("\n", "\r", "\t")) or ord(ch) == 0x7F for ch in text)
 
@@ -1259,6 +1266,8 @@ def validate_client_obs_config_updates(data):
         validated["streamer_name"] = validate_streamer_name(validated["streamer_name"])
     if "obs_password" in validated:
         validated["obs_password"] = validate_obs_password(validated["obs_password"])
+    if "obs_hub_enabled" in validated:
+        validated["obs_hub_enabled"] = validate_obs_hub_enabled(validated["obs_hub_enabled"])
     if "wizard_completed" in validated:
         validated["wizard_completed"] = validate_wizard_completed(validated["wizard_completed"])
     if "enabled_widgets" in validated:
@@ -1289,6 +1298,8 @@ def _normalize_loaded_obs_fields(cfg):
     port = cfg.get("obs_ws_port")
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         cfg["obs_ws_port"] = OBS_WS_UPSTREAM_PORT
+    if "obs_hub_enabled" in cfg and not isinstance(cfg.get("obs_hub_enabled"), bool):
+        cfg["obs_hub_enabled"] = False
     for field in _OBS_NAME_CONFIG_FIELDS:
         raw_map = cfg.get(field)
         if not isinstance(raw_map, dict):
@@ -1469,6 +1480,7 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "channel_name",
     "obs_password",
     "obs_ws_port",
+    "obs_hub_enabled",
     "obs_scene_names",
     "obs_media_sources",
     "obs_filter_names",
