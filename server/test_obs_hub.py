@@ -48,6 +48,7 @@ from server import handler as server_handler  # noqa: E402
 from server import obs_hub  # noqa: E402
 from server.obs_ws import (  # noqa: E402
     EVENT_SUBSCRIPTION_INPUT_VOLUME_METERS,
+    ObsWebSocketClient,
     ObsWsError,
     _obs_auth_response,
 )
@@ -783,6 +784,214 @@ class TestObsHubFakeServerIntegration(unittest.TestCase):
         self.assertTrue(result_box["error"].retryable)
         self.assertLess(result_box["elapsed"], 2.5)
 
+    def test_stale_after_sync_with_concurrent_op5_does_not_deadlock(self):
+        # Audit Round 1 【必須】#1 回帰テスト:
+        # 初期同期完了直前の再接続割り込み＋op=5 受信競合で _state_lock デッドロックせず、
+        # failure_count リセットで新セッションへ即座に切り替わること
+        self.fake_obs = FakeObsWsServer(password="", current_scene="SceneBefore")
+        port = self.fake_obs.start()
+        cfg = {"obs_ws_host": "127.0.0.1", "obs_ws_port": port, "obs_password": ""}
+        self.hub = obs_hub.ObsHub(
+            config_loader=lambda: dict(cfg),
+            config_status_getter=lambda: {"status": "ok"},
+            password_fallback_loader=lambda: "",
+            connect_timeout=1.5,
+            request_timeout=2.0,
+            poll_interval=0.05,
+            backoff_base=5.0,
+            backoff_max=10.0,
+            backoff_jitter=0.0,
+            log_stream=self.log_buf,
+        )
+
+        orig_perform_sync = self.hub._perform_initial_sync
+        orig_handle_event = self.hub._handle_obs_event
+        orig_abort = self.hub._abort_active_session
+        event_entered = threading.Event()
+        sync_triggered = {"done": False}
+        abort_reasons = []
+        race_start = {}
+
+        def wrapped_abort(*, reason="abort"):
+            abort_reasons.append(reason)
+            return orig_abort(reason=reason)
+
+        def wrapped_handle_event(session_epoch, event_type, event_data):
+            if not event_entered.is_set() and event_type == "CurrentProgramSceneChanged":
+                event_entered.set()
+                # _worker_loop が stale_after_sync 分岐へ入るタイミングと重ねる
+                time.sleep(0.05)
+            return orig_handle_event(session_epoch, event_type, event_data)
+
+        def wrapped_perform_sync(client, session_epoch):
+            ok, status = orig_perform_sync(client, session_epoch)
+            if ok and not sync_triggered["done"]:
+                sync_triggered["done"] = True
+                # 初期同期完了直後に op=5 イベント到着 + 再接続要求を同時発生させる
+                self.fake_obs.emit_event("CurrentProgramSceneChanged", {"sceneName": "RaceScene"})
+                if event_entered.wait(timeout=2.0):
+                    race_start["t0"] = time.monotonic()
+                    self.hub.request_reconnect(reason="stale_after_sync_race")
+            return ok, status
+
+        self.hub._perform_initial_sync = wrapped_perform_sync
+        self.hub._handle_obs_event = wrapped_handle_event
+        self.hub._abort_active_session = wrapped_abort
+
+        self.hub.start()
+        self.assertTrue(
+            _wait_until(
+                lambda: self.fake_obs.connect_count >= 2
+                and self.hub.get_snapshot()["state"] == "connected",
+                timeout=3.0,
+            ),
+            "hub did not switch cleanly to the new session without deadlock",
+        )
+        self.assertIn("t0", race_start, "op=5 race event was not observed during initial sync")
+        self.assertIn("stale_after_sync", abort_reasons)
+        elapsed = time.monotonic() - race_start["t0"]
+        # デッドロックしていれば reader_thread.join(timeout=2.0) で 2 秒以上停止する
+        self.assertLess(elapsed, 1.5, f"stale_after_sync took {elapsed:.2f}s (possible deadlock)")
+
+    def test_send_request_timeout_clears_pending_and_keeps_connection(self):
+        # Audit Round 1 【小】#4: send_request タイムアウトで category="timeout", retryable=True を返し、
+        # _pending_requests が空へ戻り、接続は維持されること
+        self.fake_obs = FakeObsWsServer(password="", current_scene="Starting")
+        port = self.fake_obs.start()
+        release_slow = threading.Event()
+
+        def slow_handler(req_type, req_data, conn, srv):
+            if req_type == "SlowCustomRequest":
+                release_slow.wait(timeout=2.0)
+                return True, 100, {"late": True}
+            return None
+
+        self.fake_obs.request_handler = slow_handler
+        self.hub = self._make_hub({"obs_ws_host": "127.0.0.1", "obs_ws_port": port, "obs_password": ""})
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected"))
+
+        try:
+            with self.assertRaises(obs_hub.ObsHubCommandError) as ctx:
+                self.hub.send_request("SlowCustomRequest", timeout=0.15)
+            self.assertEqual(ctx.exception.category, "timeout")
+            self.assertTrue(ctx.exception.retryable)
+            with self.hub._pending_lock:
+                self.assertEqual(len(self.hub._pending_requests), 0)
+            # 接続は維持され、後続リクエストは正常に応答する
+            self.assertEqual(self.hub.get_snapshot()["state"], "connected")
+            ver = self.hub.send_request("GetVersion", timeout=2.0)
+            self.assertEqual(ver.get("obsVersion"), "30.2.0")
+        finally:
+            release_slow.set()
+
+    def test_config_corrupt_recovery_clears_transient_last_error_before_connected(self):
+        # Audit Round 1 【軽微メモ】#3: 接続実績あり -> config_corrupt -> 修復直後の reconnecting で
+        # 旧 config_corrupt が last_error へ残留しないこと
+        self.fake_obs = FakeObsWsServer(password="", current_scene="Starting")
+        port = self.fake_obs.start()
+        corrupt_flag = {"corrupt": False}
+        block_reconnect = threading.Event()
+        reconnect_entered = threading.Event()
+        connect_calls = {"count": 0}
+
+        def gated_client_factory(*args, **kwargs):
+            client = ObsWebSocketClient(*args, **kwargs)
+            orig_connect = client.connect
+
+            def wrapped_connect():
+                connect_calls["count"] += 1
+                if connect_calls["count"] >= 2:
+                    reconnect_entered.set()
+                    block_reconnect.wait(timeout=3.0)
+                return orig_connect()
+
+            client.connect = wrapped_connect
+            return client
+
+        self.hub = obs_hub.ObsHub(
+            config_loader=lambda: {"obs_ws_host": "127.0.0.1", "obs_ws_port": port, "obs_password": ""},
+            config_status_getter=lambda: {
+                "status": server_config.CONFIG_STATUS_CORRUPT if corrupt_flag["corrupt"] else "ok",
+                "error": "broken" if corrupt_flag["corrupt"] else None,
+            },
+            password_fallback_loader=lambda: "",
+            client_factory=gated_client_factory,
+            connect_timeout=1.5,
+            request_timeout=2.0,
+            poll_interval=0.05,
+            backoff_base=0.04,
+            backoff_max=0.12,
+            corrupt_recheck_sec=0.05,
+            backoff_jitter=0.0,
+            log_stream=self.log_buf,
+        )
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected"))
+
+        # 破損へ遷移
+        corrupt_flag["corrupt"] = True
+        self.hub._wake_event.set()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "config_corrupt"))
+        self.assertEqual(self.hub.get_snapshot()["last_error"]["category"], "config_corrupt")
+
+        # 修復直後: 次回 connect() 完了前の reconnecting 時点で last_error がクリアされていること
+        corrupt_flag["corrupt"] = False
+        self.hub._wake_event.set()
+        self.assertTrue(reconnect_entered.wait(timeout=3.0))
+        mid_snap = self.hub.get_snapshot()
+        self.assertEqual(mid_snap["state"], "reconnecting")
+        self.assertIsNone(mid_snap["last_error"])
+
+        block_reconnect.set()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected"))
+        self.assertIsNone(self.hub.get_snapshot()["last_error"])
+
+    def test_poll_message_does_not_overwrite_socket_timeout(self):
+        # Audit Round 1 【軽微メモ】#2: poll_message() がソケットの timeout を書き換えないこと
+        self.fake_obs = FakeObsWsServer(password="")
+        port = self.fake_obs.start()
+        client = ObsWebSocketClient(host="127.0.0.1", port=port, password="", timeout=4.5)
+        try:
+            client.connect()
+            self.assertAlmostEqual(client._sock.gettimeout(), 4.5, places=3)
+            msg = client.poll_message(timeout=0.08)
+            self.assertIsNone(msg)
+            self.assertAlmostEqual(client._sock.gettimeout(), 4.5, places=3)
+        finally:
+            client.close()
+
+    def test_sse_resync_releases_cond_before_get_snapshot(self):
+        # Audit Round 1 【軽微メモ】#1: pop_event() の resync 時に _cond を解放してから get_snapshot() を呼ぶこと
+        self.fake_obs = FakeObsWsServer(password="")
+        port = self.fake_obs.start()
+        self.hub = self._make_hub(
+            {"obs_ws_host": "127.0.0.1", "obs_ws_port": port, "obs_password": ""},
+            sse_queue_max=4,
+        )
+        sub = self.hub.open_sse_stream()
+        self.assertIsNotNone(sub)
+        try:
+            # 溢れを発生させて _needs_resync = True にする
+            for i in range(10):
+                sub.enqueue("scene_changed", {"epoch": 1, "seq": i + 1, "scene_name": f"S{i}"})
+            cond_owned_during_snapshot = []
+            orig_get_snapshot = self.hub.get_snapshot
+
+            def spy_get_snapshot():
+                cond_owned_during_snapshot.append(sub._cond._is_owned())
+                return orig_get_snapshot()
+
+            self.hub.get_snapshot = spy_get_snapshot
+            ev_name, payload = sub.pop_event(timeout=1.0)
+            self.assertEqual(ev_name, "resync_required")
+            self.assertEqual(payload["reason"], "queue_overflow")
+            self.assertEqual(cond_owned_during_snapshot, [False])
+            next_name, _ = sub.pop_event(timeout=1.0)
+            self.assertEqual(next_name, "snapshot")
+        finally:
+            self.hub.close_sse_stream(sub)
+
 
 class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
     """server/handler.py の Hub HTTP/SSE API・認可境界・設定保存通知の結合テスト。"""
@@ -1119,6 +1328,32 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
             )
         finally:
             fake_obs2.stop()
+
+    def test_sse_stream_emits_real_heartbeat_comment(self):
+        # Audit Round 1 【小】#4: アイドル SSE ストリームから ": heartbeat\n\n" が実送出されること
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
+
+        with mock.patch.object(server_handler, "_OBS_HUB_HEARTBEAT_SEC", 0.15):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                conn.request("GET", "/api/obs/hub/stream")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                sock = conn.sock
+                if sock is not None:
+                    sock.settimeout(2.0)
+                buf = b""
+                deadline = time.monotonic() + 2.0
+                while b": heartbeat\n\n" not in buf and time.monotonic() < deadline:
+                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1)
+                    if not chunk:
+                        break
+                    buf += chunk
+                self.assertIn(b"event: snapshot\n", buf)
+                self.assertIn(b": heartbeat\n\n", buf)
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

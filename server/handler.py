@@ -2962,6 +2962,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         # 14. OBS WebSocket Hub API (Issue #192 Phase 1)
         #   既存認可境界（localhost または有効 API トークン、不正/多値/null Origin は 403）を踏襲する。
+        #   ※ Phase 1 のブラウザ SSE (EventSource) はカスタムヘッダを付与できないため localhost / OBS CEF 限定とし、
+        #     LAN / iPad Safari からの SSE 認証は Phase 2a/2c へ移管する。
         if parsed.path == "/api/obs/hub/state":
             if not self._require_obs_hub_access():
                 return

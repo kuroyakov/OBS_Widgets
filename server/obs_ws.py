@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import select
 import socket
 import struct
 import threading
@@ -255,39 +256,42 @@ class ObsWebSocketClient:
             # pong (0xA) 等は読み飛ばす
 
     def poll_message(self, timeout=0.5):
-        """最大 timeout 秒待ち、1件の JSON メッセージを受信して返す。タイムアウト時は None。"""
+        """最大 timeout 秒待ち、1件の JSON メッセージを受信して返す。タイムアウト時は None。
+
+        ソケットの timeout を書き換えず select.select() で待機するため、
+        別スレッドの send_request_async() (sendall) とタイムアウト設定が競合しない。
+        """
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
-        sock = self._sock
-        try:
-            while True:
-                msg = self._drain_buffered_json_message()
-                if msg is not None:
-                    return msg
-                sock = self._sock
-                if sock is None:
-                    raise ObsWsError("WebSocket が切断されました")
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return None
-                    sock.settimeout(remaining)
-                else:
-                    sock.settimeout(self.timeout)
-                try:
-                    chunk = sock.recv(65536)
-                except (socket.timeout, TimeoutError):
+        while True:
+            msg = self._drain_buffered_json_message()
+            if msg is not None:
+                return msg
+            sock = self._sock
+            if sock is None:
+                raise ObsWsError("WebSocket が切断されました")
+            wait_sec = self.timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return None
-                except OSError as e:
-                    raise ObsWsError(f"WebSocket 受信エラー: {e}") from e
-                if not chunk:
-                    raise ObsWsError("WebSocket が切断されました")
-                self._buf.extend(chunk)
-        finally:
-            if sock is not None and self._sock is sock:
-                try:
-                    sock.settimeout(self.timeout)
-                except OSError:
-                    pass
+                wait_sec = remaining
+            try:
+                readable, _, _ = select.select([sock], [], [], wait_sec)
+            except (OSError, ValueError) as e:
+                if self._sock is None:
+                    raise ObsWsError("WebSocket が切断されました") from e
+                raise ObsWsError(f"WebSocket 受信エラー: {e}") from e
+            if not readable:
+                return None
+            try:
+                chunk = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                return None
+            except OSError as e:
+                raise ObsWsError(f"WebSocket 受信エラー: {e}") from e
+            if not chunk:
+                raise ObsWsError("WebSocket が切断されました")
+            self._buf.extend(chunk)
 
     def _recv_message(self):
         """self.timeout 以内に 1 件の JSON メッセージを受信する（未着時は例外）"""

@@ -44,12 +44,19 @@ MockEventSource.instances = [];
 function createTickerEnv({
   search = '',
   protocol = 'http:',
+  host = 'localhost:8080',
+  hostname = null,
   localEnv = null,
   serverConfig = null,
   configReadyPromise = null,
   loadHubClientScript = true,
 } = {}) {
   MockEventSource.instances = [];
+  const warns = [];
+  const resolvedHostname =
+    hostname !== null
+      ? hostname
+      : (host ? host.replace(/:\d+$/, '') : '');
   const storage = new Map();
   const localStorage = {
     getItem: (k) => (storage.has(k) ? storage.get(k) : null),
@@ -106,17 +113,18 @@ function createTickerEnv({
     });
 
   const sandbox = {
-    console: { log() {}, warn() {}, error() {} },
+    console: { log() {}, warn(...args) { warns.push(args.join(' ')); }, error() {} },
     Promise,
+    URL,
     URLSearchParams,
     encodeURIComponent,
     localStorage,
     document: doc,
     location: {
       protocol,
-      host: 'localhost:8080',
-      hostname: 'localhost',
-      origin: protocol === 'file:' ? 'null' : `${protocol}//localhost:8080`,
+      host,
+      hostname: resolvedHostname,
+      origin: protocol === 'file:' ? 'null' : `${protocol}//${host}`,
       search,
     },
     setInterval: () => 1,
@@ -176,6 +184,7 @@ function createTickerEnv({
   return {
     item,
     savedPosts,
+    warns,
     resolveConfigReady,
     getDirectClientCount: () => directClientCount,
     getDirectConnectedCount: () => directConnectedCount,
@@ -301,4 +310,20 @@ test('non-recoverable Hub fallback on file:// falls back cleanly to createManage
   assert.equal(MockEventSource.instances.length, 0);
   assert.equal(h.getDirectClientCount(), 1);
   assert.equal(h.getDirectConnectedCount(), 1);
+});
+
+test('Phase 1 Plan B: LAN / iPad Safari (?obs_hub=1) logs explicit reason and falls back cleanly without EventSource', () => {
+  const h = createTickerEnv({
+    search: '?obs_hub=1',
+    protocol: 'https:',
+    host: '198.51.100.10:8443',
+    hostname: '198.51.100.10',
+  });
+  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(h.getDirectClientCount(), 1);
+  assert.equal(h.getDirectConnectedCount(), 1);
+  assert.ok(
+    h.warns.some((w) => w.includes('non_localhost_unsupported') && w.includes('Phase 2a/2c')),
+    `expected explicit Phase 1 localhost-only reason in warn log, got: ${JSON.stringify(h.warns)}`
+  );
 });

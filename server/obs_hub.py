@@ -12,6 +12,8 @@
 
 重要:
 - モジュールの import 時にはスレッド起動・ソケット接続を行わない (T7)。
+- Phase 1 のブラウザ SSE (EventSource) 利用対象は localhost / OBS CEF 環境に限定する
+  （LAN / iPad Safari からの SSE 認証・利用は Phase 2a/2c へ移管）。
 """
 
 from collections import deque
@@ -359,6 +361,7 @@ class HubSseSubscription:
     def pop_event(self, timeout=OBS_HUB_HEARTBEAT_SEC):
         """次の (event_name, payload) を返す。タイムアウト時は None、終了時は False を返す。"""
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        needs_resync = False
         with self._cond:
             while not self._closed and not self._needs_resync and not self._queue:
                 if self._hub.is_stopped():
@@ -374,18 +377,26 @@ class HubSseSubscription:
                 return False
             if self._needs_resync:
                 self._needs_resync = False
-                snap = self._hub.get_snapshot()
+                needs_resync = True
+            else:
+                return self._queue.popleft()
+
+        # ロック順序統一: _cond を解放してから get_snapshot() (_state_lock) を取得する
+        if needs_resync:
+            snap = self._hub.get_snapshot()
+            with self._cond:
+                if self._closed or self._hub.is_stopped():
+                    return False
                 self._queue.appendleft(("snapshot", snap))
-                return (
-                    "resync_required",
-                    {
-                        "epoch": snap["epoch"],
-                        "seq": snap["seq"],
-                        "reason": "queue_overflow",
-                        "ts": time.time(),
-                    },
-                )
-            return self._queue.popleft()
+            return (
+                "resync_required",
+                {
+                    "epoch": snap["epoch"],
+                    "seq": snap["seq"],
+                    "reason": "queue_overflow",
+                    "ts": time.time(),
+                },
+            )
 
 
 class ObsHub:
@@ -805,13 +816,16 @@ class ObsHub:
 
     def _fail_all_pending_requests(self, error_info):
         """切断・再接続時にすべての保留中リクエスト待機者を即時起床させる (T5 / ST-3)。"""
+        to_notify = []
         with self._pending_lock:
             waiters = list(self._pending_requests.values())
             self._pending_requests.clear()
-        for waiter in waiters:
-            if waiter["error"] is None and waiter["response"] is None:
-                waiter["error"] = dict(error_info)
-                waiter["event"].set()
+            for waiter in waiters:
+                if waiter["error"] is None and waiter["response"] is None:
+                    waiter["error"] = dict(error_info)
+                    to_notify.append(waiter)
+        for waiter in to_notify:
+            waiter["event"].set()
 
     def _abort_active_session(self, *, reason="abort"):
         """現在の OBS セッションソケットを閉じてリーダースレッドを即時終了させる。"""
@@ -974,9 +988,12 @@ class ObsHub:
                     req_id = data.get("requestId")
                     if req_id:
                         with self._pending_lock:
-                            waiter = self._pending_requests.get(req_id)
+                            waiter = self._pending_requests.pop(req_id, None)
+                            if waiter is not None and waiter["error"] is None and waiter["response"] is None:
+                                waiter["response"] = data
+                            else:
+                                waiter = None
                         if waiter is not None:
-                            waiter["response"] = data
                             waiter["event"].set()
                 elif op == 5:
                     # Event -> 除外対象を落とし、状態更新＋配信
@@ -1157,11 +1174,16 @@ class ObsHub:
                     session_epoch = self._epoch
                     self._obs_host = host
                     self._obs_port = port
+                    recovering_from_corrupt = self._state == HUB_STATE_CONFIG_CORRUPT
                     next_state = HUB_STATE_RECONNECTING if self._has_attempted else HUB_STATE_CONNECTING
                     self._has_attempted = True
                     events = self._publish_connection_state_locked(
                         state=next_state,
-                        error_info=self._last_error if next_state == HUB_STATE_RECONNECTING else None,
+                        error_info=(
+                            None
+                            if (next_state == HUB_STATE_CONNECTING or recovering_from_corrupt)
+                            else self._last_error
+                        ),
                     )
                 for ev_name, payload in events:
                     self._dispatch_event(ev_name, payload)
@@ -1284,17 +1306,23 @@ class ObsHub:
                     continue
 
                 # 接続・初期同期完了: ST-1 / ST-2 に従いエラー状態を完全クリアして connected へ遷移
+                stale_after_sync = False
+                events = []
                 with self._state_lock:
                     if self._reconnect_gen != my_reconnect_gen or self._epoch != session_epoch:
-                        self._abort_active_session(reason="stale_after_sync")
-                        reader_thread.join(timeout=2.0)
-                        continue
-                    self._sync_status = sync_status
-                    events = self._publish_connection_state_locked(
-                        state=HUB_STATE_CONNECTED,
-                        error_info=None,
-                        include_snapshot=True,
-                    )
+                        stale_after_sync = True
+                    else:
+                        self._sync_status = sync_status
+                        events = self._publish_connection_state_locked(
+                            state=HUB_STATE_CONNECTED,
+                            error_info=None,
+                            include_snapshot=True,
+                        )
+                if stale_after_sync:
+                    self._abort_active_session(reason="stale_after_sync")
+                    reader_thread.join(timeout=2.0)
+                    failure_count = 0
+                    continue
                 failure_count = 0
                 self._record_diag(
                     "connected",

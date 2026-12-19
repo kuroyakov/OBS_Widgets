@@ -1,6 +1,9 @@
 /**
  * OBS WebSocket Hub フロントエンド共通クライアント (/shared/obs-hub-client.js, Issue #192 Phase 1)
  * - GET /api/obs/hub/stream (SSE) 購読・snapshot 初期同期・差分イベント配信
+ * - Phase 1 のブラウザ SSE (EventSource) は localhost / OBS CEF 環境限定
+ *   （EventSource は X-Widget-Token ヘッダを付与できないため、LAN / iPad Safari からの SSE は Phase 2a/2c へ移管。
+ *   対象外環境では無限再接続を行わず理由を明示して非回復フォールバックを通知する）
  * - 接続世代 epoch / 連番 seq 検証およびサーバー再起動後の再アンカー同期 (T1 / ST-3)
  * - await 前 epoch 採番と UI 無効化カウンタ分離 (hubConnected vs inFlightCount, ST-3)
  * - 初期ロード失敗→復帰 (ST-1) / corrupt→修復→復帰 (ST-2) でのエラー・ローディング非残留
@@ -47,6 +50,49 @@
     }
   }
 
+  function isLocalhostHostname(hostname) {
+    if (typeof hostname !== 'string') return false;
+    const h = hostname.trim().toLowerCase();
+    return (
+      h === 'localhost' ||
+      h === '::1' ||
+      h === '[::1]' ||
+      /^127(?:\.\d{1,3}){3}$/.test(h)
+    );
+  }
+
+  function extractHostnameFromBase(baseUrl) {
+    if (typeof baseUrl !== 'string' || !baseUrl.trim()) return '';
+    const trimmed = baseUrl.trim();
+    if (typeof URL === 'function') {
+      try {
+        return new URL(trimmed).hostname || '';
+      } catch (_) {}
+    }
+    const m = trimmed.match(/^https?:\/\/(\[[^\]]+\]|[^/:?#]+)/i);
+    return m ? m[1] : '';
+  }
+
+  function isLocalhostEnvironment(apiBase) {
+    const baseHost = extractHostnameFromBase(apiBase);
+    if (baseHost) {
+      return isLocalhostHostname(baseHost);
+    }
+    if (
+      typeof location !== 'undefined' &&
+      location &&
+      (location.protocol === 'http:' || location.protocol === 'https:')
+    ) {
+      const locHost =
+        (typeof location.hostname === 'string' && location.hostname.trim()) ||
+        (typeof location.host === 'string' ? location.host.replace(/:\d+$/, '').trim() : '');
+      if (locHost) {
+        return isLocalhostHostname(locHost);
+      }
+    }
+    return true;
+  }
+
   function createObsHubClient({
     apiBase = resolveDefaultApiBase(),
     events = null,
@@ -54,6 +100,7 @@
     reconnectMaxMs = 10000,
     fallbackThreshold = 3,
     allowFileOrigin = false,
+    allowNonLocalhost = false,
     EventSourceImpl = null,
     fetchImpl = null,
     onSnapshot = null,
@@ -241,7 +288,11 @@
         lastError = null;
       } else if (isPlainObject(snap.last_error)) {
         lastError = Object.assign({}, snap.last_error);
-      } else if (hubState === 'stopped' || hubState === 'connecting') {
+      } else if (
+        hubState === 'stopped' ||
+        hubState === 'connecting' ||
+        (snap.last_error === null && lastError && lastError.category === 'config_corrupt')
+      ) {
         lastError = null;
       }
 
@@ -281,7 +332,11 @@
         fallbackNotified = false;
       } else if (isPlainObject(data.error)) {
         lastError = Object.assign({}, data.error);
-      } else if (hubState === 'stopped' || hubState === 'connecting') {
+      } else if (
+        hubState === 'stopped' ||
+        hubState === 'connecting' ||
+        (data.error === null && lastError && lastError.category === 'config_corrupt')
+      ) {
         lastError = null;
       }
 
@@ -330,7 +385,28 @@
         lastError = errInfo;
         emitError(errInfo);
         emitUiState();
-        emitFallback({ reason: 'file_origin', recoverable: false, failures: 1 });
+        emitFallback({ reason: 'file_origin', recoverable: false, failures: 1, message: errInfo.message });
+        return;
+      }
+
+      if (!allowNonLocalhost && !isLocalhostEnvironment(apiBase)) {
+        sseConnected = false;
+        loading = false;
+        const errInfo = {
+          category: 'non_localhost_unsupported',
+          retryable: false,
+          message:
+            'Phase 1 の OBS Hub SSE は localhost / OBS CEF 環境限定です（LAN / iPad Safari からの SSE は Phase 2a/2c で対応予定）。',
+        };
+        lastError = errInfo;
+        emitError(errInfo);
+        emitUiState();
+        emitFallback({
+          reason: 'non_localhost_unsupported',
+          recoverable: false,
+          failures: 1,
+          message: errInfo.message,
+        });
         return;
       }
 

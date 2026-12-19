@@ -329,6 +329,8 @@
    * - 既定 OFF: 現行 shared/obs-client.js (createManagedObsClient) を無変更維持
    * - opt-in 有効時 (?obs_hub=1 / OBS_LOCAL_ENV.OBS_HUB_ENABLED / /api/config obs_hub_enabled):
    *   shared/obs-hub-client.js 経由で Hub SSE を購読する (Issue #192 Phase 1)
+   *   ※ Phase 1 の SSE は localhost / OBS CEF 環境限定（LAN / iPad Safari SSE は Phase 2a/2c へ移管）。
+   *   対象外環境では理由を明示して直接接続へフォールバックする。
    * ======================================================== */
   let directClientStarted = false;
   let hubClientStarted = false;
@@ -460,8 +462,9 @@
       },
       onFallback: (info) => {
         const reason = (info && info.reason) || 'unknown';
+        const detail = info && info.message ? `: ${info.message}` : '';
         try {
-          console.warn(`[Ticker] OBS Hub fallback (${reason})`);
+          console.warn(`[Ticker] OBS Hub fallback (${reason})${detail}`);
         } catch (_) {}
         if (info && info.recoverable === false) {
           hubClient.disconnect();

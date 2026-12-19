@@ -41,16 +41,21 @@ class MockEventSource {
 }
 MockEventSource.instances = [];
 
-function loadHubClient({ protocol = 'http:', host = 'localhost:8080', env = {} } = {}) {
+function loadHubClient({ protocol = 'http:', host = 'localhost:8080', hostname = null, env = {} } = {}) {
   MockEventSource.instances = [];
   const timers = [];
   let nextTimerId = 1;
+  const resolvedHostname =
+    hostname !== null
+      ? hostname
+      : (host ? host.replace(/:\d+$/, '') : '');
   const sandbox = {
     console,
     Promise,
+    URL,
     URLSearchParams,
     encodeURIComponent,
-    location: { protocol, host, hostname: 'localhost', origin: `${protocol}//${host}`, search: '' },
+    location: { protocol, host, hostname: resolvedHostname, origin: `${protocol}//${host}`, search: '' },
     OBSWidgetsEnv: env,
     OBS_LOCAL_ENV: {},
     EventSource: MockEventSource,
@@ -300,5 +305,59 @@ test('file:// origin emits non-recoverable fallback without opening EventSource'
   assert.equal(MockEventSource.instances.length, 0);
   assert.equal(fallbacks.length, 1);
   assert.equal(fallbacks[0].reason, 'file_origin');
+  assert.equal(fallbacks[0].recoverable, false);
+});
+
+test('Phase 1 Plan B: non-localhost (LAN / iPad Safari) emits non-recoverable fallback with explicit reason and no reconnect loop', () => {
+  const { createObsHubClient, timers } = loadHubClient({
+    protocol: 'https:',
+    host: '198.51.100.10:8443',
+    hostname: '198.51.100.10',
+  });
+  const errors = [];
+  const fallbacks = [];
+  const client = createObsHubClient({
+    onError: (err) => errors.push(err),
+    onFallback: (info) => fallbacks.push(info),
+  });
+  client.connect();
+
+  // EventSource を開かず、無限再接続タイマーも積まない
+  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(timers.length, 0);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].category, 'non_localhost_unsupported');
+  assert.equal(errors[0].retryable, false);
+  assert.match(errors[0].message, /localhost/);
+  assert.match(errors[0].message, /Phase 2a\/2c/);
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0].reason, 'non_localhost_unsupported');
+  assert.equal(fallbacks[0].recoverable, false);
+  assert.equal(fallbacks[0].message, errors[0].message);
+  assert.equal(client.getUiState().lastError.category, 'non_localhost_unsupported');
+});
+
+test('Phase 1 Plan B: loopback hosts (127.0.0.1 / [::1]) are allowed while non-localhost apiBase is rejected', () => {
+  const h127 = loadHubClient({ protocol: 'http:', host: '127.0.0.1:8080', hostname: '127.0.0.1' });
+  const c127 = h127.createObsHubClient();
+  c127.connect();
+  assert.equal(MockEventSource.instances.length, 1);
+
+  const hv6 = loadHubClient({ protocol: 'http:', host: '[::1]:8080', hostname: '::1' });
+  const cv6 = hv6.createObsHubClient();
+  cv6.connect();
+  assert.equal(MockEventSource.instances.length, 1);
+
+  // localhost ページから非 localhost の apiBase へ SSE を張ろうとした場合も対象外として明示拒否
+  const hRemoteBase = loadHubClient({ protocol: 'http:', host: 'localhost:8080', hostname: 'localhost' });
+  const fallbacks = [];
+  const cRemoteBase = hRemoteBase.createObsHubClient({
+    apiBase: 'https://203.0.113.25:8443',
+    onFallback: (info) => fallbacks.push(info),
+  });
+  cRemoteBase.connect();
+  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0].reason, 'non_localhost_unsupported');
   assert.equal(fallbacks[0].recoverable, false);
 });
