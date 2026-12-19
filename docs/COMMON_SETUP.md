@@ -89,7 +89,9 @@ OBS と連携するウィジェット（シーン連動・BGM 自動ダッキン
 
 ### シーン名・ソース名・フィルタ名の上書き
 
-OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`、`BGM`、`Fade In` / `Fade Out`、`Desktop Audio` 等）と異なる場合は、サーバー設定 API（`POST /api/twitch/save-config`）または管理画面から `obs_scene_names` / `obs_media_sources` / `obs_filter_names` / `obs_audio_sources` を保存して上書きできます（`shared/env-config.local.js` の手動編集は不要です）。
+OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`、`BGM`、`Fade In` / `Fade Out`、`Desktop Audio` 等）と異なる場合は、サーバー設定 API（`POST /api/twitch/save-config`）または統合管理画面から `obs_scene_names` / `obs_media_sources` / `obs_filter_names` / `obs_audio_sources` を保存して上書きできます（`shared/env-config.local.js` の手動編集は不要です。なお `shared/env-config.local.js` に明示定義されたキーがある場合は引き続きローカル設定が優先されます）。
+
+- **お知らせバーのシーン連動設定**: 統合管理画面の「お知らせバー」タブから、横配信側 OBS のシーン一覧を取得し、**Starting（1件）・Live（1〜5件可変・初期2件: `liveMain`/`liveChat`/`live3`〜`live5`）・Intermission（1件: `intermission`）・Ending（1件: `ending`）** ごとのシーン名と割り当てプリセット（`ticker_scene_map`）を設定・保存できます（Aitum Vertical 側のシーンは対象外。Private 版 Controller は当面 Live 1・2 のみ参照します）。
 
 ---
 

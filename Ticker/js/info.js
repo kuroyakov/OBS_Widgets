@@ -10,6 +10,28 @@
   const env = window.OBSWidgetsEnv || {};
   const DEFAULT_ADDRS = env.OBS_FALLBACK_ADDRESSES || ['ws://127.0.0.1:4455', 'ws://localhost:4455'];
 
+  const LIVE_SCENE_KEYS = ['liveMain', 'liveChat', 'live3', 'live4', 'live5'];
+  const PUBLIC_SCENE_KEYS = [
+    'starting',
+    'liveMain',
+    'liveChat',
+    'live3',
+    'live4',
+    'live5',
+    'intermission',
+    'ending',
+  ];
+  const DEFAULT_SCENE_NAMES = {
+    starting: 'Starting',
+    liveMain: 'Live Main',
+    liveChat: 'Live Chat',
+    live3: '',
+    live4: '',
+    live5: '',
+    intermission: '',
+    ending: 'Ending',
+  };
+
   const CONFIG = {
     speedPxPerSec: 80,
     storageKey: 'stream_ticker_message_v1',
@@ -18,12 +40,6 @@
     channelName: 'stream_ticker_broadcast_v1',
     wsAddresses: DEFAULT_ADDRS,
     wsPassword: env.OBS_DEFAULT_PASSWORD || '',
-
-    // シーン名定義
-    sceneStarting: (env.OBS_SCENE_NAMES && env.OBS_SCENE_NAMES.starting) || 'Starting',
-    sceneLiveMain: (env.OBS_SCENE_NAMES && env.OBS_SCENE_NAMES.liveMain) || 'Live Main',
-    sceneLiveChat: (env.OBS_SCENE_NAMES && env.OBS_SCENE_NAMES.liveChat) || 'Live Chat',
-    sceneEnding:   (env.OBS_SCENE_NAMES && env.OBS_SCENE_NAMES.ending)   || 'Ending',
 
     // シーン別デフォルト定型文
     defaultPresets: [
@@ -35,6 +51,48 @@
     defaultText: '配信へのご参加ありがとうございます！コメントやフォローはお気軽にどうぞ✨'
   };
 
+  function isPlainObject(val) {
+    return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+  }
+
+  // env-config.local.js で明示定義されたシーン名キーは /api/config より常に優先維持する (Issue #187)
+  const explicitLocalSceneNames = {};
+  if (
+    typeof window !== 'undefined' &&
+    isPlainObject(window.OBS_LOCAL_ENV) &&
+    isPlainObject(window.OBS_LOCAL_ENV.OBS_SCENE_NAMES)
+  ) {
+    for (const key of PUBLIC_SCENE_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(window.OBS_LOCAL_ENV.OBS_SCENE_NAMES, key) &&
+        typeof window.OBS_LOCAL_ENV.OBS_SCENE_NAMES[key] === 'string'
+      ) {
+        explicitLocalSceneNames[key] = window.OBS_LOCAL_ENV.OBS_SCENE_NAMES[key].trim();
+      }
+    }
+  }
+
+  const sceneNames = Object.assign({}, DEFAULT_SCENE_NAMES);
+  if (isPlainObject(env.OBS_SCENE_NAMES)) {
+    for (const key of PUBLIC_SCENE_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(env.OBS_SCENE_NAMES, key) &&
+        typeof env.OBS_SCENE_NAMES[key] === 'string'
+      ) {
+        sceneNames[key] = env.OBS_SCENE_NAMES[key].trim();
+      }
+    }
+  }
+  for (const key of Object.keys(explicitLocalSceneNames)) {
+    sceneNames[key] = explicitLocalSceneNames[key];
+  }
+
+  let serverSceneMap = null;
+  let cachedPresets = null;
+  let tickerTextEpoch = 0;
+  let pendingSceneSaves = 0;
+  let hasSyncedConfigFromPoll = false;
+
   const track = document.getElementById('ticker-track');
   const originalItem = document.getElementById('ticker-item');
   let currentClone = null;
@@ -43,13 +101,59 @@
   let currentText = localStorage.getItem(CONFIG.storageKey) || CONFIG.defaultText;
   let currentSpeed = parseInt(localStorage.getItem(CONFIG.speedKey), 10) || CONFIG.speedPxPerSec;
 
-  // 保存されている定型文プリセットを取得（編集済みの場合はそれを反映）
+  function applySceneNamesFromServer(incomingMap) {
+    if (!isPlainObject(incomingMap)) return;
+    for (const key of PUBLIC_SCENE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(explicitLocalSceneNames, key)) {
+        sceneNames[key] = explicitLocalSceneNames[key];
+      } else if (
+        Object.prototype.hasOwnProperty.call(incomingMap, key) &&
+        typeof incomingMap[key] === 'string'
+      ) {
+        sceneNames[key] = incomingMap[key].trim();
+      } else {
+        sceneNames[key] = DEFAULT_SCENE_NAMES[key];
+      }
+    }
+  }
+
+  function applySceneConfigFromServer(data) {
+    if (!isPlainObject(data)) return false;
+    let applied = false;
+    if (isPlainObject(data.obs_scene_names)) {
+      applySceneNamesFromServer(data.obs_scene_names);
+      applied = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(data, 'ticker_scene_map')) {
+      if (data.ticker_scene_map === null) {
+        serverSceneMap = null;
+        applied = true;
+      } else if (isPlainObject(data.ticker_scene_map)) {
+        serverSceneMap = data.ticker_scene_map;
+        applied = true;
+      }
+    }
+    if (Array.isArray(data.ticker_presets) && data.ticker_presets.length > 0) {
+      cachedPresets = data.ticker_presets;
+      applied = true;
+      try {
+        localStorage.setItem(CONFIG.presetsKey, JSON.stringify(data.ticker_presets));
+      } catch (_) {}
+    }
+    return applied;
+  }
+
+  // 保存されている定型文プリセットを取得（1〜20件対応。編集済みの場合はそれを反映）
   function getPresets() {
+    if (Array.isArray(cachedPresets) && cachedPresets.length > 0) {
+      return cachedPresets;
+    }
     try {
       const raw = localStorage.getItem(CONFIG.presetsKey);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length >= 4) {
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          cachedPresets = parsed;
           return parsed;
         }
       }
@@ -57,17 +161,65 @@
     return CONFIG.defaultPresets;
   }
 
-  // シーン名に対応するティッカー定型文を返す
+  function resolveEffectiveSceneMap(presets) {
+    const count = Array.isArray(presets) ? presets.length : 0;
+    const validIdx = (v) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < count ? v : null);
+
+    if (isPlainObject(serverSceneMap)) {
+      const rawLive = (Array.isArray(serverSceneMap.live) && serverSceneMap.live.length >= 1)
+        ? serverSceneMap.live.slice(0, 5)
+        : [1, 1];
+      return {
+        starting: validIdx(serverSceneMap.starting),
+        live: rawLive.map(validIdx),
+        intermission: validIdx(serverSceneMap.intermission),
+        ending: validIdx(serverSceneMap.ending),
+      };
+    }
+
+    // ticker_scene_map 未設定時の互換解決: Starting=0, Live 1/2=1, Intermission=null, Ending=3
+    let liveCount = 2;
+    for (let i = 2; i < LIVE_SCENE_KEYS.length; i += 1) {
+      if (typeof sceneNames[LIVE_SCENE_KEYS[i]] === 'string' && sceneNames[LIVE_SCENE_KEYS[i]].trim() !== '') {
+        liveCount = i + 1;
+      }
+    }
+    const live = [];
+    for (let i = 0; i < liveCount; i += 1) {
+      live.push(i < 2 ? validIdx(1) : null);
+    }
+    return {
+      starting: validIdx(0),
+      live,
+      intermission: null,
+      ending: validIdx(3),
+    };
+  }
+
+  // シーン名に対応するティッカー定型文を返す（決定的な先勝ち照合: starting -> live[0..N-1] -> intermission -> ending）
   function getTextForScene(sceneName) {
+    if (typeof sceneName !== 'string') return null;
+    const target = sceneName.trim();
+    if (!target) return null;
+
     const presets = getPresets();
-    if (sceneName === CONFIG.sceneStarting) {
-      return (presets[0] && presets[0].msg) || CONFIG.defaultPresets[0].msg;
+    const map = resolveEffectiveSceneMap(presets);
+    const slots = [{ key: 'starting', idx: map.starting }];
+    for (let i = 0; i < map.live.length && i < LIVE_SCENE_KEYS.length; i += 1) {
+      slots.push({ key: LIVE_SCENE_KEYS[i], idx: map.live[i] });
     }
-    if (sceneName === CONFIG.sceneLiveMain || sceneName === CONFIG.sceneLiveChat) {
-      return (presets[1] && presets[1].msg) || CONFIG.defaultPresets[1].msg;
-    }
-    if (sceneName === CONFIG.sceneEnding) {
-      return (presets[3] && presets[3].msg) || CONFIG.defaultPresets[3].msg;
+    slots.push({ key: 'intermission', idx: map.intermission });
+    slots.push({ key: 'ending', idx: map.ending });
+
+    for (const slot of slots) {
+      const slotScene = typeof sceneNames[slot.key] === 'string' ? sceneNames[slot.key].trim() : '';
+      if (!slotScene) continue;
+      if (slotScene === target) {
+        if (slot.idx === null || slot.idx === undefined) return null;
+        const preset = presets[slot.idx];
+        const msg = preset && typeof preset.msg === 'string' ? preset.msg.trim() : '';
+        return msg || null;
+      }
     }
     return null;
   }
@@ -115,19 +267,52 @@
   function saveTickerToServer(text) {
     try {
       const doFetch = (typeof window.authFetch === 'function') ? window.authFetch : fetch;
-      doFetch('/api/twitch/save-config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ current_ticker: text, ticker_speed: currentSpeed })
-      }).catch(() => {});
-    } catch (e) {}
+      pendingSceneSaves += 1;
+      Promise.resolve(
+        doFetch('/api/twitch/save-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_ticker: text, ticker_speed: currentSpeed })
+        })
+      )
+        .catch(() => {})
+        .finally(() => {
+          pendingSceneSaves = Math.max(0, pendingSceneSaves - 1);
+        });
+    } catch (e) {
+      pendingSceneSaves = Math.max(0, pendingSceneSaves - 1);
+    }
   }
 
   function applySceneTicker(sceneName) {
     const sceneMsg = getTextForScene(sceneName);
     if (!sceneMsg) return;
+    tickerTextEpoch += 1;
     updateTicker(sceneMsg);
     saveTickerToServer(sceneMsg);
+  }
+
+  // 初回 env-config.js 非同期読込完了時にシーン名・プリセット割り当てを取り込む
+  if (env.configReady && typeof env.configReady.then === 'function') {
+    env.configReady
+      .then((sData) => {
+        if (hasSyncedConfigFromPoll) return;
+        if (isPlainObject(sData)) {
+          applySceneConfigFromServer(sData);
+        } else if (isPlainObject(env.OBS_SCENE_NAMES)) {
+          for (const key of PUBLIC_SCENE_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(explicitLocalSceneNames, key)) {
+              sceneNames[key] = explicitLocalSceneNames[key];
+            } else if (
+              Object.prototype.hasOwnProperty.call(env.OBS_SCENE_NAMES, key) &&
+              typeof env.OBS_SCENE_NAMES[key] === 'string'
+            ) {
+              sceneNames[key] = env.OBS_SCENE_NAMES[key].trim();
+            }
+          }
+        }
+      })
+      .catch(() => {});
   }
 
   // 初回表示
@@ -161,6 +346,7 @@
           const data = (raw && raw.eventData) || raw;
           if (data && (data.type === 'UPDATE_TICKER' || data.realm === 'obs-stream-ticker-v1')) {
             if (typeof data.text === 'string' && data.text.trim() !== '') {
+              tickerTextEpoch += 1;
               updateTicker(data.text.trim());
             }
             if (typeof data.speed === 'number' && data.speed > 0) {
@@ -174,8 +360,13 @@
         // 接続時は表示だけ合わせ、サーバーへは保存しない (Issue #180)。
         // リロード時にサーバー側の離席文面・カスタム文面をシーン定型文で
         // 潰さないためで、保存はシーン切替イベント (applySceneTicker) 側で行う。
+        const connEpoch = tickerTextEpoch;
         try {
+          if (env.configReady && typeof env.configReady.then === 'function') {
+            await env.configReady.catch(() => {});
+          }
           const cur = await obs.call('GetCurrentProgramScene');
+          if (connEpoch !== tickerTextEpoch) return;
           if (cur && cur.currentProgramSceneName) {
             const sceneMsg = getTextForScene(cur.currentProgramSceneName);
             if (sceneMsg) {
@@ -198,6 +389,7 @@
       if (!event.data) return;
       const d = event.data;
       if ((d.type === 'UPDATE_TICKER' || d.type === 'UPDATE_TEXT') && typeof d.text === 'string') {
+        tickerTextEpoch += 1;
         updateTicker(d.text);
       }
       if ((d.type === 'UPDATE_TICKER' || d.type === 'UPDATE_SPEED') && typeof d.speed === 'number') {
@@ -212,34 +404,48 @@
    * ======================================================== */
   window.addEventListener('storage', (e) => {
     if (e.key === CONFIG.storageKey && e.newValue) {
+      tickerTextEpoch += 1;
       updateTicker(e.newValue);
     } else if (e.key === CONFIG.speedKey && e.newValue) {
       currentSpeed = parseInt(e.newValue, 10) || 80;
       applyConstantSpeed();
+    } else if (e.key === CONFIG.presetsKey && e.newValue) {
+      try {
+        const parsed = JSON.parse(e.newValue);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          cachedPresets = parsed;
+        }
+      } catch (_) {}
     }
   });
 
   /* ========================================================
    * 4. サーバーAPI (/api/config) 同期
-   * - iPad等の別端末からHTTP保存された最新ティッカー＆定型文プリセットを拾う
+   * - iPad等の別端末・Admin画面からHTTP保存された最新ティッカー・プリセット・シーン連動設定を拾う
    * ======================================================== */
   async function syncServerTicker() {
+    const reqEpoch = tickerTextEpoch;
     try {
-      const res = await fetch('/api/config', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.ticker_presets) && data.ticker_presets.length >= 4) {
-          try {
-            localStorage.setItem(CONFIG.presetsKey, JSON.stringify(data.ticker_presets));
-          } catch (_) {}
-        }
-        if (data.current_ticker && data.current_ticker.trim() !== '' && data.current_ticker !== currentText) {
-          updateTicker(data.current_ticker.trim());
-        }
-        if (typeof data.ticker_speed === 'number' && data.ticker_speed > 0 && data.ticker_speed !== currentSpeed) {
-          currentSpeed = data.ticker_speed;
-          applyConstantSpeed();
-        }
+      const doFetch = (typeof window.authFetch === 'function') ? window.authFetch : fetch;
+      const res = await doFetch('/api/config', { cache: 'no-store' });
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      if (!isPlainObject(data)) return;
+
+      if (applySceneConfigFromServer(data)) {
+        hasSyncedConfigFromPoll = true;
+      }
+
+      // シーン切替や手動反映が進行中／発生後の古い応答では表示を巻き戻さない (T1)
+      if (reqEpoch !== tickerTextEpoch || pendingSceneSaves > 0) return;
+
+      if (typeof data.current_ticker === 'string' && data.current_ticker.trim() !== '' && data.current_ticker.trim() !== currentText) {
+        tickerTextEpoch += 1;
+        updateTicker(data.current_ticker.trim());
+      }
+      if (typeof data.ticker_speed === 'number' && data.ticker_speed > 0 && data.ticker_speed !== currentSpeed) {
+        currentSpeed = data.ticker_speed;
+        applyConstantSpeed();
       }
     } catch (e) {}
   }

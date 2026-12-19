@@ -463,6 +463,44 @@
 
         <div id="ticker-presets-list" class="preset-editor-list"></div>
       </div>
+
+      <div class="card" id="ticker-scene-card">
+        <div class="card-head">
+          <div>
+            <h3>シーン連動設定（任意・OBS 接続時）</h3>
+            <p class="hint">OBS のシーン切替に合わせてお知らせバーの定型文を自動で切り替えます。OBS 未接続でも上の手動編集・定型文プリセットはそのまま利用できます。</p>
+          </div>
+          <div class="inline-controls">
+            <button id="btn-ticker-fetch-scenes" type="button" class="btn btn-secondary">OBS からシーン一覧を取得</button>
+            <button id="btn-ticker-save-scene-map" type="button" class="btn btn-primary">シーン連動設定を保存</button>
+          </div>
+        </div>
+
+        <div class="ticker-scene-status-row">
+          <span id="ticker-obs-scenes-badge" class="pill pill-muted">OBS シーン未取得</span>
+          <span id="ticker-obs-scenes-detail" class="hint">「OBS からシーン一覧を取得」を押すと横配信側の OBS シーン候補から選択できます（未接続時は手入力で編集・保存できます）。</span>
+        </div>
+
+        <div id="ticker-scene-dup-warning" class="alert alert-err" hidden></div>
+
+        <div id="ticker-scene-slots" class="scene-slots-list">
+          <div id="ticker-scene-slot-starting" class="scene-slot-group"></div>
+          <div class="scene-slot-group scene-live-group">
+            <div class="scene-group-head">
+              <div>
+                <strong>Live シーン（1〜5 件）</strong>
+                <p class="hint">配信中に使うシーンを 1〜5 件まで登録・並び替えできます（Live 1 = <code>liveMain</code>、Live 2 = <code>liveChat</code>）。</p>
+              </div>
+              <button id="btn-ticker-add-live" type="button" class="btn btn-sm btn-secondary">＋ Live を追加</button>
+            </div>
+            <div id="ticker-scene-slots-live" class="scene-slots-sublist"></div>
+          </div>
+          <div id="ticker-scene-slot-intermission" class="scene-slot-group"></div>
+          <div id="ticker-scene-slot-ending" class="scene-slot-group"></div>
+        </div>
+
+        <p class="hint ticker-compat-note">※ Private 版 Controller 併用時の制約: Controller は当面 Starting / Live 1（<code>liveMain</code>）/ Live 2（<code>liveChat</code>）/ Ending および先頭 4 件の定型文（開始・通常・離席・終了）のみを参照します。Live 3〜5・Intermission やカスタム割り当てを使う場合は公開側お知らせバーのみ追従し、Private 側 Controller でプリセットを保存すると 5 件目以降が切り詰められます（Aitum Vertical 側のシーンは取得・設定対象外です）。</p>
+      </div>
     </section>
 
     <!-- タブ 4: 共通設定 -->

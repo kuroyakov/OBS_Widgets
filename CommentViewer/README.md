@@ -130,7 +130,7 @@ flowchart LR
   - 配信画面には映さない配信者本人向けのダークテーマ監視・緊急操作画面です。
   - PC からは `http://localhost:8080/CommentViewer/index.html?mode=streamer`、iPad 等の LAN 端末からは `https://<PCのLAN IP または ホスト名.local>:8443/CommentViewer/index.html?mode=streamer` を開きます（HTTPS 設定は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) を参照）。
   - OBS 側の通常オーバーレイと同時に開いても、配信者モード側からは読み上げ・FeedLog 送信・字幕連動・設定保存は一切発生しません。
-  - 中断用シーン切替ボタンは `data/twitch_config.json` の `obs_scene_names.intermission`（`/api/config` 経由で自動反映）にシーン名を設定した場合のみ表示されます（既定は空文字で非表示）。未導入の拡張機能 UI も自動で非表示になります。
+  - 中断用シーン切替ボタンは `data/twitch_config.json` の `obs_scene_names.intermission`（`/api/config` 経由で自動反映。統合管理画面の「お知らせバー」タブの Intermission シーン連動と共通設定です）にシーン名を設定した場合のみ表示されます（既定は空文字で非表示）。未導入の拡張機能 UI も自動で非表示になります。
 
 ## トラブル切り分け
 

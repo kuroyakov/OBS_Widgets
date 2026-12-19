@@ -139,6 +139,20 @@
     { label: '配信終了', msg: '本日の配信は終了しました。ご視聴ありがとうございました！次回もお楽しみに👋' },
   ];
 
+  const TICKER_LIVE_SCENE_KEYS = ['liveMain', 'liveChat', 'live3', 'live4', 'live5'];
+  const DEFAULT_OBS_SCENE_NAMES = {
+    starting: 'Starting',
+    liveMain: 'Live Main',
+    liveChat: 'Live Chat',
+    live3: '',
+    live4: '',
+    live5: '',
+    intermission: '',
+    ending: 'Ending',
+  };
+  const MIN_TICKER_LIVE_SLOTS = 1;
+  const MAX_TICKER_LIVE_SLOTS = 5;
+
   const STYLE_PRESETS = {
     clock: {
       default: { label: '標準', values: { preset: 'default', text_color: '#ffffff', accent_color: '#ffffff', bg_color: '#12121a', bg_opacity: 0.82, date_font_size: 28, time_font_size: 46, border_radius: 14, position: 'center' } },
@@ -252,6 +266,22 @@
     configuredWidgets: {},
     widgetStyles: {},
     tickerPresets: DEFAULT_TICKER_PRESETS.map((p) => ({ ...p })),
+    tickerSceneConfig: {
+      starting: { scene: 'Starting', presetIdx: 0 },
+      live: [
+        { scene: 'Live Main', presetIdx: 1 },
+        { scene: 'Live Chat', presetIdx: 1 },
+      ],
+      intermission: { scene: '', presetIdx: null },
+      ending: { scene: 'Ending', presetIdx: 3 },
+    },
+    tickerObsScenes: [],
+    tickerObsScenesFetched: false,
+    tickerObsSceneFetchEpoch: 0,
+    tickerObsSceneFetchingCount: 0,
+    tickerPresetSelectEls: [],
+    tickerSceneSlotControls: [],
+    tickerSaving: false,
     activeTab: 'dashboard',
     activeStyleWidget: 'clock',
     configBlockedReason: '',
@@ -1523,6 +1553,585 @@
     } catch (e) {}
   }
 
+  function isPlainObject(val) {
+    return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+  }
+
+  function initTickerSceneConfigFromConfig(cfg) {
+    const rawNames = (cfg && isPlainObject(cfg.obs_scene_names)) ? cfg.obs_scene_names : {};
+    const getScene = (key) => {
+      if (Object.prototype.hasOwnProperty.call(rawNames, key) && typeof rawNames[key] === 'string') {
+        return rawNames[key].trim();
+      }
+      return DEFAULT_OBS_SCENE_NAMES[key] || '';
+    };
+    const presetCount = state.tickerPresets.length;
+    const validIdx = (v) => (
+      typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < presetCount ? v : null
+    );
+    const rawMap = (cfg && isPlainObject(cfg.ticker_scene_map)) ? cfg.ticker_scene_map : null;
+
+    if (rawMap) {
+      const rawLive = (Array.isArray(rawMap.live) && rawMap.live.length >= MIN_TICKER_LIVE_SLOTS)
+        ? rawMap.live.slice(0, MAX_TICKER_LIVE_SLOTS)
+        : [1, 1];
+      state.tickerSceneConfig = {
+        starting: { scene: getScene('starting'), presetIdx: validIdx(rawMap.starting) },
+        live: rawLive.map((idx, i) => ({
+          scene: getScene(TICKER_LIVE_SCENE_KEYS[i]),
+          presetIdx: validIdx(idx),
+        })),
+        intermission: { scene: getScene('intermission'), presetIdx: validIdx(rawMap.intermission) },
+        ending: { scene: getScene('ending'), presetIdx: validIdx(rawMap.ending) },
+      };
+      return;
+    }
+
+    // ticker_scene_map 未設定時の互換解決: Starting=0, Live 1/2=1, Intermission=null, Ending=3
+    let liveCount = 2;
+    for (let i = 2; i < TICKER_LIVE_SCENE_KEYS.length; i += 1) {
+      if (getScene(TICKER_LIVE_SCENE_KEYS[i]) !== '') {
+        liveCount = i + 1;
+      }
+    }
+    const live = [];
+    for (let i = 0; i < liveCount; i += 1) {
+      live.push({
+        scene: getScene(TICKER_LIVE_SCENE_KEYS[i]),
+        presetIdx: i < 2 ? validIdx(1) : null,
+      });
+    }
+    state.tickerSceneConfig = {
+      starting: { scene: getScene('starting'), presetIdx: validIdx(0) },
+      live,
+      intermission: { scene: getScene('intermission'), presetIdx: null },
+      ending: { scene: getScene('ending'), presetIdx: validIdx(3) },
+    };
+  }
+
+  function getTickerPresetSlotBadges(presetIdx) {
+    const badges = [];
+    const cfg = state.tickerSceneConfig;
+    if (!cfg) return badges;
+    if (cfg.starting && cfg.starting.presetIdx === presetIdx) {
+      badges.push('開始');
+    }
+    if (Array.isArray(cfg.live)) {
+      cfg.live.forEach((slot, i) => {
+        if (slot && slot.presetIdx === presetIdx) {
+          badges.push(`Live ${i + 1}`);
+        }
+      });
+    }
+    if (cfg.intermission && cfg.intermission.presetIdx === presetIdx) {
+      badges.push('中断');
+    }
+    if (cfg.ending && cfg.ending.presetIdx === presetIdx) {
+      badges.push('終了');
+    }
+    return badges;
+  }
+
+  function formatTickerPresetOptionLabel(idx, preset) {
+    const label = (preset && typeof preset.label === 'string' ? preset.label.trim() : '') || '(無題)';
+    return `#${idx + 1}: ${label}`;
+  }
+
+  function refreshTickerScenePresetOptionLabels() {
+    for (const sel of state.tickerPresetSelectEls) {
+      const opts = sel.children || [];
+      for (const opt of opts) {
+        if (opt.value === '') continue;
+        const idx = Number(opt.value);
+        if (Number.isInteger(idx) && idx >= 0 && idx < state.tickerPresets.length) {
+          opt.textContent = formatTickerPresetOptionLabel(idx, state.tickerPresets[idx]);
+        }
+      }
+    }
+  }
+
+  function getOrderedTickerSceneSlotEntries() {
+    const cfg = state.tickerSceneConfig;
+    const entries = [
+      { key: 'starting', label: 'Starting', slot: cfg.starting },
+    ];
+    cfg.live.forEach((slot, i) => {
+      entries.push({
+        key: TICKER_LIVE_SCENE_KEYS[i],
+        label: `Live ${i + 1}`,
+        slot,
+      });
+    });
+    entries.push({ key: 'intermission', label: 'Intermission', slot: cfg.intermission });
+    entries.push({ key: 'ending', label: 'Ending', slot: cfg.ending });
+    return entries;
+  }
+
+  function findDuplicateTickerScenes() {
+    const byScene = new Map();
+    for (const entry of getOrderedTickerSceneSlotEntries()) {
+      const scene = (entry.slot && typeof entry.slot.scene === 'string' ? entry.slot.scene : '').trim();
+      if (!scene) continue;
+      if (!byScene.has(scene)) {
+        byScene.set(scene, []);
+      }
+      byScene.get(scene).push(entry.label);
+    }
+    const dups = [];
+    for (const [scene, labels] of byScene.entries()) {
+      if (labels.length > 1) {
+        dups.push({ scene, labels });
+      }
+    }
+    return dups;
+  }
+
+  function updateTickerSaveButtonsDisabled() {
+    const dups = findDuplicateTickerScenes();
+    const shouldDisable = Boolean(state.tickerSaving || dups.length > 0);
+    const btnPresets = document.getElementById('btn-ticker-save-presets');
+    const btnSceneMap = document.getElementById('btn-ticker-save-scene-map');
+    if (btnPresets) {
+      btnPresets.disabled = shouldDisable;
+    }
+    if (btnSceneMap) {
+      btnSceneMap.disabled = shouldDisable;
+    }
+  }
+
+  function updateTickerSceneDuplicateState() {
+    const dups = findDuplicateTickerScenes();
+    const dupSet = new Set(dups.map((d) => d.scene));
+    const warnEl = document.getElementById('ticker-scene-dup-warning');
+    if (warnEl) {
+      if (dups.length > 0) {
+        const desc = dups.map((d) => `「${d.scene}」（${d.labels.join(' / ')}）`).join('、');
+        warnEl.textContent = `同じ OBS シーン名が複数スロットに設定されています: ${desc}。重複を解消してから保存してください。`;
+        warnEl.hidden = false;
+      } else {
+        warnEl.textContent = '';
+        warnEl.hidden = true;
+      }
+    }
+    for (const ctrl of state.tickerSceneSlotControls) {
+      const val = (ctrl.slot && typeof ctrl.slot.scene === 'string' ? ctrl.slot.scene : '').trim();
+      const isDup = Boolean(val && dupSet.has(val));
+      if (ctrl.inputEl && ctrl.inputEl.classList) {
+        ctrl.inputEl.classList.toggle('is-invalid', isDup);
+      }
+      if (ctrl.selectEl && ctrl.selectEl.classList) {
+        ctrl.selectEl.classList.toggle('is-invalid', isDup);
+      }
+    }
+    updateTickerSaveButtonsDisabled();
+  }
+
+  function buildTickerSceneSavePayload() {
+    const cfg = state.tickerSceneConfig;
+    // 公開 8 キーのみ送信し、未使用の Live スロット (live3..live5、1件時の liveChat) は
+    // 明示的に "" で上書きして旧シーン残留を防ぐ。他キー (verticalMain 等) はサーバー側マージで保全。
+    const obsSceneNames = {
+      starting: (cfg.starting.scene || '').trim(),
+      liveMain: '',
+      liveChat: '',
+      live3: '',
+      live4: '',
+      live5: '',
+      intermission: (cfg.intermission.scene || '').trim(),
+      ending: (cfg.ending.scene || '').trim(),
+    };
+    cfg.live.forEach((slot, i) => {
+      if (i < TICKER_LIVE_SCENE_KEYS.length) {
+        obsSceneNames[TICKER_LIVE_SCENE_KEYS[i]] = (slot.scene || '').trim();
+      }
+    });
+    const tickerSceneMap = {
+      starting: cfg.starting.presetIdx,
+      live: cfg.live.map((slot) => slot.presetIdx),
+      intermission: cfg.intermission.presetIdx,
+      ending: cfg.ending.presetIdx,
+    };
+    return { obs_scene_names: obsSceneNames, ticker_scene_map: tickerSceneMap };
+  }
+
+  function adjustTickerSceneMapOnPresetDelete(deletedIdx) {
+    const cleared = [];
+    const remap = (val, label) => {
+      if (val === deletedIdx) {
+        cleared.push(label);
+        return null;
+      }
+      if (typeof val === 'number' && val > deletedIdx) {
+        return val - 1;
+      }
+      return val;
+    };
+    const cfg = state.tickerSceneConfig;
+    cfg.starting.presetIdx = remap(cfg.starting.presetIdx, 'Starting');
+    cfg.live.forEach((slot, i) => {
+      slot.presetIdx = remap(slot.presetIdx, `Live ${i + 1}`);
+    });
+    cfg.intermission.presetIdx = remap(cfg.intermission.presetIdx, 'Intermission');
+    cfg.ending.presetIdx = remap(cfg.ending.presetIdx, 'Ending');
+    if (cleared.length > 0) {
+      showToast(`${cleared.join('・')} のシーン連動を解除しました（保存で確定）`);
+    }
+  }
+
+  function renderTickerObsScenesStatus(kind, badgeText, detailText) {
+    const badgeEl = document.getElementById('ticker-obs-scenes-badge');
+    const detailEl = document.getElementById('ticker-obs-scenes-detail');
+    if (badgeEl) {
+      badgeEl.textContent = badgeText;
+      badgeEl.className = `pill pill-${kind}`;
+    }
+    if (detailEl) {
+      detailEl.textContent = detailText;
+    }
+  }
+
+  function applyFetchedObsScenes(scenes) {
+    const list = Array.isArray(scenes) ? scenes.filter((s) => typeof s === 'string') : [];
+    state.tickerObsScenes = list;
+    state.tickerObsScenesFetched = true;
+    if (list.length > 0) {
+      const defaults = ['Starting', 'Live Main', 'Live Chat', 'Ending'];
+      const hasDefaultMatch = defaults.some((name) => list.includes(name));
+      const guide = hasDefaultMatch
+        ? '各スロットで横配信側の OBS シーンと表示する定型文を選んで保存してください。'
+        : '既定のシーン名（Starting / Live Main 等）が見つかりませんでした。下のプルダウンからお使いの OBS シーンを選んでください。';
+      renderTickerObsScenesStatus('ok', `OBS シーン取得済み（${list.length} 件）`, guide);
+    } else {
+      renderTickerObsScenesStatus(
+        'warn',
+        'OBS シーン 0 件',
+        'OBS にシーンが見つかりません（既存設定は保持しています）。手入力での編集・保存は引き続き可能です。'
+      );
+    }
+    renderTickerSceneConfig();
+  }
+
+  async function fetchTickerObsScenes() {
+    const myEpoch = ++state.tickerObsSceneFetchEpoch;
+    state.tickerObsSceneFetchingCount += 1;
+    const btn = document.getElementById('btn-ticker-fetch-scenes');
+    if (btn) btn.disabled = true;
+    renderTickerObsScenesStatus('muted', 'OBS シーン取得中...', 'OBS WebSocket からシーン一覧を取得しています。');
+    try {
+      const portEl = document.getElementById('common-obs-port');
+      const port = parseObsPortInput(
+        (portEl && portEl.value) || (state.config && state.config.obs_ws_port) || 4455
+      );
+      const res = await apiTestObs(port, '');
+      if (myEpoch !== state.tickerObsSceneFetchEpoch) return;
+      if (res && res.ok) {
+        applyFetchedObsScenes(res.scenes);
+      } else {
+        const msg = (res && res.message)
+          ? res.message
+          : 'OBS に接続できませんでした。手入力でシーン名を編集・保存するか、OBS を起動してから再取得してください。';
+        renderTickerObsScenesStatus('err', 'OBS 未接続', msg);
+      }
+    } catch (err) {
+      if (myEpoch !== state.tickerObsSceneFetchEpoch) return;
+      renderTickerObsScenesStatus(
+        'err',
+        'シーン取得失敗',
+        err.message || 'シーン一覧の取得に失敗しました。手入力でシーン名を編集・保存できます。'
+      );
+      showToast(err.message, true);
+    } finally {
+      state.tickerObsSceneFetchingCount = Math.max(0, state.tickerObsSceneFetchingCount - 1);
+      const currentBtn = document.getElementById('btn-ticker-fetch-scenes');
+      if (currentBtn) {
+        currentBtn.disabled = state.tickerObsSceneFetchingCount > 0;
+      }
+    }
+  }
+
+  function createTickerSceneSlotRow(spec) {
+    const {
+      slotKey,
+      title,
+      subNote,
+      placeholder,
+      slotObj,
+      liveIndex,
+      liveTotal,
+    } = spec;
+
+    const row = document.createElement('div');
+    row.className = 'scene-slot-row';
+    row.dataset.sceneSlotKey = slotKey;
+
+    const meta = document.createElement('div');
+    meta.className = 'scene-slot-meta';
+    const titleEl = document.createElement('div');
+    titleEl.className = 'scene-slot-title';
+    titleEl.textContent = title;
+    meta.appendChild(titleEl);
+    if (subNote) {
+      const subEl = document.createElement('div');
+      subEl.className = 'scene-slot-sub';
+      subEl.textContent = subNote;
+      meta.appendChild(subEl);
+    }
+
+    const badgeMissing = document.createElement('span');
+    badgeMissing.className = 'badge badge-warn';
+    badgeMissing.textContent = '現在の OBS に未検出';
+    const currentTrimmed = (slotObj.scene || '').trim();
+    const isMissingNow = Boolean(
+      state.tickerObsScenesFetched &&
+      currentTrimmed !== '' &&
+      !state.tickerObsScenes.includes(currentTrimmed)
+    );
+    badgeMissing.hidden = !isMissingNow;
+    meta.appendChild(badgeMissing);
+
+    // OBS シーン選択 / 手入力カラム
+    const sceneCol = document.createElement('div');
+    sceneCol.className = 'scene-input-col';
+
+    let selScene = null;
+    const syncSceneSelectOptions = (valTrimmed) => {
+      if (!selScene) return;
+      selScene.innerHTML = '';
+
+      const optNone = document.createElement('option');
+      optNone.value = '';
+      optNone.textContent = '（連動しない）';
+      selScene.appendChild(optNone);
+
+      if (valTrimmed !== '' && !state.tickerObsScenes.includes(valTrimmed)) {
+        const optMissing = document.createElement('option');
+        optMissing.value = valTrimmed;
+        optMissing.textContent = `${valTrimmed}（現在の OBS に未検出）`;
+        selScene.appendChild(optMissing);
+      }
+
+      for (const name of state.tickerObsScenes) {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name;
+        selScene.appendChild(opt);
+      }
+      selScene.value = valTrimmed;
+    };
+
+    const inpScene = document.createElement('input');
+    inpScene.type = 'text';
+    inpScene.className = 'scene-name-input';
+    inpScene.maxLength = 200;
+    inpScene.placeholder = placeholder || 'OBS シーン名（空で連動しない）';
+    inpScene.value = slotObj.scene || '';
+
+    if (state.tickerObsScenesFetched && state.tickerObsScenes.length > 0) {
+      selScene = document.createElement('select');
+      selScene.className = 'scene-name-select';
+      syncSceneSelectOptions(currentTrimmed);
+      selScene.addEventListener('change', () => {
+        slotObj.scene = selScene.value;
+        inpScene.value = selScene.value;
+        const trimmed = selScene.value.trim();
+        badgeMissing.hidden = !(
+          state.tickerObsScenesFetched &&
+          trimmed !== '' &&
+          !state.tickerObsScenes.includes(trimmed)
+        );
+        updateTickerSceneDuplicateState();
+      });
+      sceneCol.appendChild(selScene);
+    }
+
+    inpScene.addEventListener('input', () => {
+      slotObj.scene = inpScene.value;
+      const trimmed = inpScene.value.trim();
+      if (selScene) {
+        syncSceneSelectOptions(trimmed);
+      }
+      badgeMissing.hidden = !(
+        state.tickerObsScenesFetched &&
+        trimmed !== '' &&
+        !state.tickerObsScenes.includes(trimmed)
+      );
+      updateTickerSceneDuplicateState();
+    });
+    sceneCol.appendChild(inpScene);
+
+    // 割り当てプリセット選択カラム
+    const presetCol = document.createElement('div');
+    presetCol.className = 'scene-input-col';
+    const selPreset = document.createElement('select');
+    selPreset.className = 'scene-preset-select';
+
+    const optNoChange = document.createElement('option');
+    optNoChange.value = '';
+    optNoChange.textContent = '（変更しない）';
+    selPreset.appendChild(optNoChange);
+
+    state.tickerPresets.forEach((preset, pIdx) => {
+      const opt = document.createElement('option');
+      opt.value = String(pIdx);
+      opt.textContent = formatTickerPresetOptionLabel(pIdx, preset);
+      selPreset.appendChild(opt);
+    });
+    selPreset.value = (
+      typeof slotObj.presetIdx === 'number' &&
+      slotObj.presetIdx >= 0 &&
+      slotObj.presetIdx < state.tickerPresets.length
+    ) ? String(slotObj.presetIdx) : '';
+
+    selPreset.addEventListener('change', () => {
+      if (selPreset.value === '') {
+        slotObj.presetIdx = null;
+      } else {
+        const parsed = Number(selPreset.value);
+        slotObj.presetIdx = (Number.isInteger(parsed) && parsed >= 0 && parsed < state.tickerPresets.length)
+          ? parsed
+          : null;
+      }
+      renderTickerPresets();
+    });
+    presetCol.appendChild(selPreset);
+    state.tickerPresetSelectEls.push(selPreset);
+
+    // 操作カラム（Live 行のみ ↑ / ↓ / 削除）
+    const actionsCol = document.createElement('div');
+    actionsCol.className = 'scene-slot-actions';
+    if (typeof liveIndex === 'number') {
+      const btnUp = document.createElement('button');
+      btnUp.type = 'button';
+      btnUp.className = 'btn btn-sm btn-ghost scene-live-up';
+      btnUp.textContent = '↑';
+      btnUp.title = '上へ移動';
+      btnUp.disabled = liveIndex <= 0;
+      btnUp.addEventListener('click', () => {
+        if (liveIndex <= 0) return;
+        const arr = state.tickerSceneConfig.live;
+        const tmp = arr[liveIndex - 1];
+        arr[liveIndex - 1] = arr[liveIndex];
+        arr[liveIndex] = tmp;
+        renderTickerSceneConfig();
+        renderTickerPresets();
+      });
+
+      const btnDown = document.createElement('button');
+      btnDown.type = 'button';
+      btnDown.className = 'btn btn-sm btn-ghost scene-live-down';
+      btnDown.textContent = '↓';
+      btnDown.title = '下へ移動';
+      btnDown.disabled = liveIndex >= liveTotal - 1;
+      btnDown.addEventListener('click', () => {
+        const arr = state.tickerSceneConfig.live;
+        if (liveIndex >= arr.length - 1) return;
+        const tmp = arr[liveIndex + 1];
+        arr[liveIndex + 1] = arr[liveIndex];
+        arr[liveIndex] = tmp;
+        renderTickerSceneConfig();
+        renderTickerPresets();
+      });
+
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn btn-sm btn-danger scene-live-del';
+      btnDel.textContent = '削除';
+      btnDel.disabled = liveTotal <= MIN_TICKER_LIVE_SLOTS;
+      btnDel.addEventListener('click', () => {
+        if (state.tickerSceneConfig.live.length <= MIN_TICKER_LIVE_SLOTS) return;
+        state.tickerSceneConfig.live.splice(liveIndex, 1);
+        renderTickerSceneConfig();
+        renderTickerPresets();
+      });
+
+      actionsCol.appendChild(btnUp);
+      actionsCol.appendChild(btnDown);
+      actionsCol.appendChild(btnDel);
+    }
+
+    state.tickerSceneSlotControls.push({
+      slot: slotObj,
+      inputEl: inpScene,
+      selectEl: selScene,
+    });
+
+    row.appendChild(meta);
+    row.appendChild(sceneCol);
+    row.appendChild(presetCol);
+    row.appendChild(actionsCol);
+    return row;
+  }
+
+  function renderTickerSceneConfig() {
+    const startingWrap = document.getElementById('ticker-scene-slot-starting');
+    const liveWrap = document.getElementById('ticker-scene-slots-live');
+    const intermissionWrap = document.getElementById('ticker-scene-slot-intermission');
+    const endingWrap = document.getElementById('ticker-scene-slot-ending');
+    if (!startingWrap || !liveWrap || !intermissionWrap || !endingWrap) return;
+
+    state.tickerPresetSelectEls = [];
+    state.tickerSceneSlotControls = [];
+
+    startingWrap.innerHTML = '';
+    startingWrap.appendChild(createTickerSceneSlotRow({
+      slotKey: 'starting',
+      title: 'Starting（配信開始）',
+      subNote: 'キー: starting',
+      placeholder: '例: Starting（空で連動しない）',
+      slotObj: state.tickerSceneConfig.starting,
+    }));
+
+    liveWrap.innerHTML = '';
+    const liveArr = state.tickerSceneConfig.live;
+    liveArr.forEach((slotObj, i) => {
+      const keyName = TICKER_LIVE_SCENE_KEYS[i];
+      const roleHint = i === 0
+        ? '例: 通常（liveMain）'
+        : i === 1
+          ? '例: 雑談（liveChat）'
+          : `キー: ${keyName}`;
+      const ph = i === 0
+        ? '例: Live Main（空で連動しない）'
+        : i === 1
+          ? '例: Live Chat（空で連動しない）'
+          : `例: Live ${i + 1}（空で連動しない）`;
+      liveWrap.appendChild(createTickerSceneSlotRow({
+        slotKey: keyName,
+        title: `Live ${i + 1}`,
+        subNote: roleHint,
+        placeholder: ph,
+        slotObj,
+        liveIndex: i,
+        liveTotal: liveArr.length,
+      }));
+    });
+
+    const btnAddLive = document.getElementById('btn-ticker-add-live');
+    if (btnAddLive) {
+      btnAddLive.disabled = liveArr.length >= MAX_TICKER_LIVE_SLOTS;
+    }
+
+    intermissionWrap.innerHTML = '';
+    intermissionWrap.appendChild(createTickerSceneSlotRow({
+      slotKey: 'intermission',
+      title: 'Intermission（中断）',
+      subNote: 'CommentViewer ストリーマーモードの中断用シーン（obs_scene_names.intermission）と共通設定です',
+      placeholder: '例: Intermission（空で連動しない）',
+      slotObj: state.tickerSceneConfig.intermission,
+    }));
+
+    endingWrap.innerHTML = '';
+    endingWrap.appendChild(createTickerSceneSlotRow({
+      slotKey: 'ending',
+      title: 'Ending（配信終了）',
+      subNote: 'キー: ending',
+      placeholder: '例: Ending（空で連動しない）',
+      slotObj: state.tickerSceneConfig.ending,
+    }));
+
+    updateTickerSceneDuplicateState();
+  }
+
   function renderTickerPresets() {
     const list = document.getElementById('ticker-presets-list');
     if (!list) return;
@@ -1532,6 +2141,9 @@
       const row = document.createElement('div');
       row.className = 'preset-row-card';
 
+      const labelCol = document.createElement('div');
+      labelCol.className = 'preset-label-col';
+
       const inpLabel = document.createElement('input');
       inpLabel.type = 'text';
       inpLabel.maxLength = 40;
@@ -1539,7 +2151,22 @@
       inpLabel.value = preset.label || '';
       inpLabel.addEventListener('input', () => {
         state.tickerPresets[idx].label = inpLabel.value;
+        refreshTickerScenePresetOptionLabels();
       });
+      labelCol.appendChild(inpLabel);
+
+      const badges = getTickerPresetSlotBadges(idx);
+      if (badges.length > 0) {
+        const badgeWrap = document.createElement('div');
+        badgeWrap.className = 'preset-scene-badges';
+        for (const labelText of badges) {
+          const b = document.createElement('span');
+          b.className = 'badge badge-obs';
+          b.textContent = labelText;
+          badgeWrap.appendChild(b);
+        }
+        labelCol.appendChild(badgeWrap);
+      }
 
       const inpMsg = document.createElement('input');
       inpMsg.type = 'text';
@@ -1580,14 +2207,17 @@
       btnDel.textContent = '削除';
       btnDel.disabled = state.tickerPresets.length <= 1;
       btnDel.addEventListener('click', () => {
+        if (state.tickerPresets.length <= 1) return;
         state.tickerPresets.splice(idx, 1);
+        adjustTickerSceneMapOnPresetDelete(idx);
         renderTickerPresets();
+        renderTickerSceneConfig();
       });
 
       btns.appendChild(btnUse);
       btns.appendChild(btnDel);
 
-      row.appendChild(inpLabel);
+      row.appendChild(labelCol);
       row.appendChild(inpMsg);
       row.appendChild(btns);
       list.appendChild(row);
@@ -1630,7 +2260,10 @@
           label: String(p.label || ''),
           msg: String(p.msg || ''),
         }));
+      } else {
+        state.tickerPresets = DEFAULT_TICKER_PRESETS.map((p) => ({ ...p }));
       }
+      initTickerSceneConfigFromConfig(cfg);
 
       // Common fields (NEVER populate obs_password in plain text!)
       syncCommonInputsFromConfig(cfg);
@@ -1655,6 +2288,7 @@
       refreshYouTubeLiveStatus({ preserveInputs: false });
       selectStyleWidget(state.activeStyleWidget);
       renderTickerPresets();
+      renderTickerSceneConfig();
       applyHashTab();
 
       if (cfg && cfg.config_status && cfg.config_status.status === 'corrupt') {
@@ -1804,29 +2438,95 @@
       }
       state.tickerPresets.push({ label: `定型文 ${state.tickerPresets.length + 1}`, msg: '' });
       renderTickerPresets();
+      renderTickerSceneConfig();
     });
 
-    document.getElementById('btn-ticker-save-presets').addEventListener('click', async () => {
+    async function saveTickerPresetsAndSceneConfig(successMessage) {
+      if (state.tickerSaving) return;
+      const dups = findDuplicateTickerScenes();
+      if (dups.length > 0) {
+        updateTickerSceneDuplicateState();
+        showToast('同じ OBS シーン名が複数スロットに設定されています。重複を解消してから保存してください。', true);
+        return;
+      }
+      state.tickerSaving = true;
+      updateTickerSaveButtonsDisabled();
       try {
-        await apiSaveConfig({ ticker_presets: state.tickerPresets });
+        const { obs_scene_names, ticker_scene_map } = buildTickerSceneSavePayload();
+        await apiSaveConfig({
+          ticker_presets: state.tickerPresets,
+          obs_scene_names,
+          ticker_scene_map,
+        });
+        if (state.config) {
+          state.config.ticker_presets = state.tickerPresets.map((p) => ({ ...p }));
+          state.config.ticker_scene_map = {
+            starting: ticker_scene_map.starting,
+            live: ticker_scene_map.live.slice(),
+            intermission: ticker_scene_map.intermission,
+            ending: ticker_scene_map.ending,
+          };
+          state.config.obs_scene_names = Object.assign(
+            {},
+            isPlainObject(state.config.obs_scene_names) ? state.config.obs_scene_names : {},
+            obs_scene_names
+          );
+        }
         try {
           localStorage.setItem('stream_ticker_presets_v2', JSON.stringify(state.tickerPresets));
         } catch (e) {}
-        showToast('定型文プリセットを保存しました');
+        showToast(successMessage);
         refreshDashboardConfig();
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        state.tickerSaving = false;
+        updateTickerSaveButtonsDisabled();
       }
+    }
+
+    document.getElementById('btn-ticker-save-presets').addEventListener('click', () => {
+      saveTickerPresetsAndSceneConfig('定型文プリセットを保存しました');
     });
+
+    const btnTickerAddLive = document.getElementById('btn-ticker-add-live');
+    if (btnTickerAddLive) {
+      btnTickerAddLive.addEventListener('click', () => {
+        if (state.tickerSceneConfig.live.length >= MAX_TICKER_LIVE_SLOTS) {
+          showToast(`Live シーンは最大 ${MAX_TICKER_LIVE_SLOTS} 件までです`, true);
+          return;
+        }
+        state.tickerSceneConfig.live.push({ scene: '', presetIdx: null });
+        renderTickerSceneConfig();
+      });
+    }
+
+    const btnTickerFetchScenes = document.getElementById('btn-ticker-fetch-scenes');
+    if (btnTickerFetchScenes) {
+      btnTickerFetchScenes.addEventListener('click', () => {
+        fetchTickerObsScenes();
+      });
+    }
+
+    const btnTickerSaveSceneMap = document.getElementById('btn-ticker-save-scene-map');
+    if (btnTickerSaveSceneMap) {
+      btnTickerSaveSceneMap.addEventListener('click', () => {
+        saveTickerPresetsAndSceneConfig('シーン連動設定を保存しました（OBS ブラウザソースの再読込なしで反映されます）');
+      });
+    }
 
     // Common Settings events
     document.getElementById('btn-common-obs-test').addEventListener('click', async () => {
       const port = parseObsPortInput(document.getElementById('common-obs-port').value);
       const pw = document.getElementById('common-obs-password').value;
       const resEl = document.getElementById('common-obs-result');
+      const myEpoch = ++state.tickerObsSceneFetchEpoch;
       try {
         const res = await apiTestObs(port, pw);
         renderObsTestResult(resEl, res);
+        if (myEpoch === state.tickerObsSceneFetchEpoch && res && res.ok && Array.isArray(res.scenes)) {
+          applyFetchedObsScenes(res.scenes);
+        }
         refreshObsStatus({ force: true });
       } catch (err) {
         showToast(err.message, true);
