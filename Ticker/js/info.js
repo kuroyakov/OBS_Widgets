@@ -91,6 +91,7 @@
   let cachedPresets = null;
   let tickerTextEpoch = 0;
   let pendingSceneSaves = 0;
+  let hasSyncedConfigFromPoll = false;
 
   const track = document.getElementById('ticker-track');
   const originalItem = document.getElementById('ticker-item');
@@ -117,23 +118,29 @@
   }
 
   function applySceneConfigFromServer(data) {
-    if (!isPlainObject(data)) return;
+    if (!isPlainObject(data)) return false;
+    let applied = false;
     if (isPlainObject(data.obs_scene_names)) {
       applySceneNamesFromServer(data.obs_scene_names);
+      applied = true;
     }
     if (Object.prototype.hasOwnProperty.call(data, 'ticker_scene_map')) {
       if (data.ticker_scene_map === null) {
         serverSceneMap = null;
+        applied = true;
       } else if (isPlainObject(data.ticker_scene_map)) {
         serverSceneMap = data.ticker_scene_map;
+        applied = true;
       }
     }
     if (Array.isArray(data.ticker_presets) && data.ticker_presets.length > 0) {
       cachedPresets = data.ticker_presets;
+      applied = true;
       try {
         localStorage.setItem(CONFIG.presetsKey, JSON.stringify(data.ticker_presets));
       } catch (_) {}
     }
+    return applied;
   }
 
   // 保存されている定型文プリセットを取得（1〜20件対応。編集済みの場合はそれを反映）
@@ -289,6 +296,7 @@
   if (env.configReady && typeof env.configReady.then === 'function') {
     env.configReady
       .then((sData) => {
+        if (hasSyncedConfigFromPoll) return;
         if (isPlainObject(sData)) {
           applySceneConfigFromServer(sData);
         } else if (isPlainObject(env.OBS_SCENE_NAMES)) {
@@ -424,12 +432,15 @@
       const data = await res.json();
       if (!isPlainObject(data)) return;
 
-      applySceneConfigFromServer(data);
+      if (applySceneConfigFromServer(data)) {
+        hasSyncedConfigFromPoll = true;
+      }
 
       // シーン切替や手動反映が進行中／発生後の古い応答では表示を巻き戻さない (T1)
       if (reqEpoch !== tickerTextEpoch || pendingSceneSaves > 0) return;
 
       if (typeof data.current_ticker === 'string' && data.current_ticker.trim() !== '' && data.current_ticker.trim() !== currentText) {
+        tickerTextEpoch += 1;
         updateTicker(data.current_ticker.trim());
       }
       if (typeof data.ticker_speed === 'number' && data.ticker_speed > 0 && data.ticker_speed !== currentSpeed) {

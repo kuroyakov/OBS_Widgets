@@ -563,6 +563,9 @@ function createTickerHarness(opts = {}) {
     on: (ev, fn) => { obsListeners[ev] = fn; },
     call: async (method) => {
       if (method === 'GetCurrentProgramScene') {
+        if (typeof opts.getCurrentSceneImpl === 'function') {
+          return opts.getCurrentSceneImpl();
+        }
         return { currentProgramSceneName: opts.initialObsScene || 'Starting' };
       }
       return {};
@@ -811,6 +814,72 @@ function createTickerHarness(opts = {}) {
     h3.item.textContent.includes('配信へのご参加ありがとうございます'),
     'stale syncServerTicker response must not roll back scene ticker'
   );
+
+  // 4. T1 (Round 1 Fix 3): onConnected が GetCurrentProgramScene 待ち中に syncServerTicker が
+  // current_ticker を反映した場合、tickerTextEpoch が進み onConnected がサーバー文面を上書きしない
+  let resolveGetScene = null;
+  const h4 = createTickerHarness({
+    getCurrentSceneImpl: () => new Promise((resolve) => {
+      resolveGetScene = () => resolve({ currentProgramSceneName: 'Starting' });
+    }),
+    authFetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        current_ticker: '離席中です（サーバー優先）',
+        ticker_speed: 80,
+        obs_scene_names: { starting: 'Starting', liveMain: 'Live Main', liveChat: 'Live Chat', ending: 'Ending' },
+      }),
+    }),
+  });
+  h4.resolveConfigReady(null);
+  const onConnPromise = h4.triggerOnConnected();
+  await new Promise((r) => setTimeout(r, 10));
+  // GetCurrentProgramScene 解決前に syncServerTicker が完了してサーバー文面を反映
+  await h4.runSync();
+  assert.ok(h4.item.textContent.includes('離席中です（サーバー優先）'));
+  // 直後に onConnected の GetCurrentProgramScene が返っても上書きされない
+  resolveGetScene();
+  await onConnPromise;
+  assert.ok(
+    h4.item.textContent.includes('離席中です（サーバー優先）'),
+    'onConnected must not overwrite current_ticker applied by syncServerTicker'
+  );
+
+  // 5. T1 (Round 1 Fix 3): syncServerTicker が設定適用後に遅れて解決した env.configReady が設定を上書きしない
+  const h5Posts = [];
+  const h5 = createTickerHarness({
+    authFetchImpl: async (url, init) => {
+      if (url === '/api/twitch/save-config') {
+        h5Posts.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          obs_scene_names: { starting: 'PolledStart', liveMain: 'PolledLive', liveChat: '', ending: 'PolledEnd' },
+          ticker_presets: [{ label: '新', msg: '最新ポーリング文面' }],
+          ticker_scene_map: { starting: 0, live: [0], intermission: null, ending: null },
+          current_ticker: '',
+          ticker_speed: 80,
+        }),
+      };
+    },
+  });
+  await h5.runSync();
+  // 遅れて古い env.configReady が解決
+  h5.resolveConfigReady({
+    obs_scene_names: { starting: 'StaleStart', liveMain: 'StaleLive', liveChat: '', ending: 'StaleEnd' },
+    ticker_presets: [{ label: '旧', msg: '古いconfigReady文面' }],
+    ticker_scene_map: { starting: 0, live: [0], intermission: null, ending: null },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  h5.triggerScene('StaleLive');
+  assert.strictEqual(h5Posts.length, 0, 'late env.configReady must not overwrite polled scene config');
+  h5.triggerScene('PolledLive');
+  assert.strictEqual(h5Posts.length, 1);
+  assert.strictEqual(h5Posts[0].current_ticker, '最新ポーリング文面');
 })().catch((e) => { console.error(e); process.exit(1); });
 """
         proc = subprocess.run(
@@ -1021,21 +1090,30 @@ const flush = () => new Promise((r) => setTimeout(r, 25));
   const startSelect = findAll(startRow, (e) => e.className.includes('scene-name-select'))[0];
   assert.strictEqual(startSelect.value, 'SavedMissingStart', 'missing saved scene must be preserved');
 
-  // 重複シーン名入力 → 警告表示・保存ボタン無効化・送信ブロック
+  // 重複シーン名入力 → 警告表示・両保存ボタン無効化・送信ブロック (Round 1 Fix 1)
   const interRow = h.byId['ticker-scene-slot-intermission'].children[0];
   const interInp = findAll(interRow, (e) => e.className.includes('scene-name-input'))[0];
   interInp.value = 'OBS_Chat';
   interInp.dispatch('input');
   assert.strictEqual(h.byId['ticker-scene-dup-warning'].hidden, false);
   assert.strictEqual(h.byId['btn-ticker-save-scene-map'].disabled, true);
+  assert.strictEqual(h.byId['btn-ticker-save-presets'].disabled, true, 'duplicate scene must also disable preset save button');
   h.byId['btn-ticker-save-scene-map'].click();
+  h.byId['btn-ticker-save-presets'].click();
+  // disabled を強制解除してクリックしてもハンドラ側重複チェックでブロックされること
+  h.byId['btn-ticker-save-presets'].disabled = false;
+  h.byId['btn-ticker-save-presets'].click();
   await flush();
-  assert.strictEqual(savedBodies.length, 0, 'duplicate scene must block save');
+  assert.strictEqual(savedBodies.length, 0, 'duplicate scene must block both save buttons');
+  assert.strictEqual(h.byId['btn-ticker-save-presets'].disabled, true, 'duplicate check must re-disable preset save button');
 
-  // 重複を解消し、Live を 1 件まで削除（1 件で削除ボタン無効化）して保存
+  // 重複を解消し、Live を 1 件まで削除（1 件で削除ボタン無効化）して
+  // 「プリセットを保存」ボタン経由でも obs_scene_names と ticker_scene_map が整合して原子保存されることを確認 (Round 1 Fix 1)
   interInp.value = 'OBS_Break';
   interInp.dispatch('input');
   assert.strictEqual(h.byId['ticker-scene-dup-warning'].hidden, true);
+  assert.strictEqual(h.byId['btn-ticker-save-presets'].disabled, false);
+  assert.strictEqual(h.byId['btn-ticker-save-scene-map'].disabled, false);
   while (h.byId['ticker-scene-slots-live'].children.length > 1) {
     const lastRow = h.byId['ticker-scene-slots-live'].children[h.byId['ticker-scene-slots-live'].children.length - 1];
     findAll(lastRow, (e) => e.className.includes('scene-live-del'))[0].click();
@@ -1044,20 +1122,83 @@ const flush = () => new Promise((r) => setTimeout(r, 25));
   const onlyLiveDelBtn = findAll(h.byId['ticker-scene-slots-live'].children[0], (e) => e.className.includes('scene-live-del'))[0];
   assert.strictEqual(onlyLiveDelBtn.disabled, true, 'last Live row delete button must be disabled');
 
-  h.byId['btn-ticker-save-scene-map'].click();
+  h.byId['btn-ticker-save-presets'].click();
   await flush();
   assert.strictEqual(savedBodies.length, 1);
-  const sent = savedBodies[0];
-  assert.strictEqual(sent.obs_scene_names.starting, 'SavedMissingStart');
-  assert.strictEqual(sent.obs_scene_names.liveMain, 'OBS_Chat');
-  assert.strictEqual(sent.obs_scene_names.liveChat, '', 'shrunk Live must explicitly clear liveChat');
-  assert.strictEqual(sent.obs_scene_names.live3, '', 'shrunk Live must explicitly clear live3');
-  assert.strictEqual(sent.obs_scene_names.live4, '');
-  assert.strictEqual(sent.obs_scene_names.live5, '');
-  assert.strictEqual(sent.obs_scene_names.intermission, 'OBS_Break');
-  assert.strictEqual(sent.obs_scene_names.ending, 'OBS_End');
-  assert.strictEqual('verticalMain' in sent.obs_scene_names, false, 'must not send verticalMain');
-  assert.deepStrictEqual(sent.ticker_scene_map.live, [3]);
+  const sentFromPresets = savedBodies[0];
+  assert.strictEqual(sentFromPresets.obs_scene_names.starting, 'SavedMissingStart');
+  assert.strictEqual(sentFromPresets.obs_scene_names.liveMain, 'OBS_Chat');
+  assert.strictEqual(sentFromPresets.obs_scene_names.liveChat, '', 'preset save after Live shrink must clear liveChat');
+  assert.strictEqual(sentFromPresets.obs_scene_names.live3, '', 'preset save after Live shrink must clear live3');
+  assert.strictEqual(sentFromPresets.obs_scene_names.live4, '');
+  assert.strictEqual(sentFromPresets.obs_scene_names.live5, '');
+  assert.strictEqual(sentFromPresets.obs_scene_names.intermission, 'OBS_Break');
+  assert.strictEqual(sentFromPresets.obs_scene_names.ending, 'OBS_End');
+  assert.strictEqual('verticalMain' in sentFromPresets.obs_scene_names, false, 'must not send verticalMain');
+  assert.deepStrictEqual(sentFromPresets.ticker_scene_map.live, [3]);
+  assert.ok(Array.isArray(sentFromPresets.ticker_presets) && sentFromPresets.ticker_presets.length === 4);
+
+  // 「シーン連動設定を保存」ボタンも同じ原子ペイロードを送信する
+  h.byId['btn-ticker-save-scene-map'].click();
+  await flush();
+  assert.strictEqual(savedBodies.length, 2);
+  assert.deepStrictEqual(savedBodies[1], sentFromPresets);
+
+  // 1b. Round 1 Fix 2: btn-common-obs-test と btn-ticker-fetch-scenes の競合
+  // (a) 共通設定 OBS 接続テスト開始後に ticker シーン取得が開始・先行完了 → 遅れた共通テスト応答は無視
+  let resolveCommonSlow = null;
+  let raceCall = 0;
+  obsTestHandler = () => {
+    raceCall += 1;
+    if (raceCall === 1) {
+      return new Promise((r) => {
+        resolveCommonSlow = () => r({ ok: true, port: 4455, scenes: ['StaleCommonOnly'] });
+      });
+    }
+    return Promise.resolve({ ok: true, port: 4455, scenes: ['FreshA', 'FreshB'] });
+  };
+  h.byId['btn-common-obs-test'].click();
+  h.byId['btn-ticker-fetch-scenes'].click();
+  await flush();
+  assert.ok(h.byId['ticker-obs-scenes-badge'].textContent.includes('2 件'));
+  assert.strictEqual(h.byId['btn-ticker-fetch-scenes'].disabled, false);
+  resolveCommonSlow();
+  await flush();
+  assert.ok(
+    h.byId['ticker-obs-scenes-badge'].textContent.includes('2 件'),
+    'late btn-common-obs-test response must not overwrite newer ticker scene fetch'
+  );
+  assert.strictEqual(h.byId['btn-ticker-fetch-scenes'].disabled, false);
+
+  // (b) ticker シーン取得が進行中に btn-common-obs-test が開始・先行完了 → その後 ticker 取得が終了しても
+  //     古い ticker 応答は無視され、かつ btn-ticker-fetch-scenes.disabled が false へ復帰すること（固着しない）
+  let resolveTickerSlow = null;
+  raceCall = 0;
+  obsTestHandler = () => {
+    raceCall += 1;
+    if (raceCall === 1) {
+      return new Promise((r) => {
+        resolveTickerSlow = () => r({ ok: true, port: 4455, scenes: ['StaleTickerOnly'] });
+      });
+    }
+    return Promise.resolve({ ok: true, port: 4455, scenes: ['Common1', 'Common2', 'Common3'] });
+  };
+  h.byId['btn-ticker-fetch-scenes'].click();
+  assert.strictEqual(h.byId['btn-ticker-fetch-scenes'].disabled, true, 'fetch button must be disabled while in flight');
+  h.byId['btn-common-obs-test'].click();
+  await flush();
+  assert.ok(h.byId['ticker-obs-scenes-badge'].textContent.includes('3 件'));
+  resolveTickerSlow();
+  await flush();
+  assert.ok(
+    h.byId['ticker-obs-scenes-badge'].textContent.includes('3 件'),
+    'stale ticker fetch finishing after common test must not overwrite scenes'
+  );
+  assert.strictEqual(
+    h.byId['btn-ticker-fetch-scenes'].disabled,
+    false,
+    'btn-ticker-fetch-scenes must not stay stuck disabled after epoch advanced by common obs test'
+  );
 
   // 2. OBS シーン一覧が空 (0 件) でも既存シーン設定を保持する (T2)
   obsTestHandler = async () => ({ ok: true, port: 4455, scenes: [], sources: [] });

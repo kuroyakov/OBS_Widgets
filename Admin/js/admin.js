@@ -278,6 +278,7 @@
     tickerObsScenes: [],
     tickerObsScenesFetched: false,
     tickerObsSceneFetchEpoch: 0,
+    tickerObsSceneFetchingCount: 0,
     tickerPresetSelectEls: [],
     tickerSceneSlotControls: [],
     tickerSaving: false,
@@ -1687,13 +1688,14 @@
 
   function updateTickerSaveButtonsDisabled() {
     const dups = findDuplicateTickerScenes();
+    const shouldDisable = Boolean(state.tickerSaving || dups.length > 0);
     const btnPresets = document.getElementById('btn-ticker-save-presets');
     const btnSceneMap = document.getElementById('btn-ticker-save-scene-map');
     if (btnPresets) {
-      btnPresets.disabled = Boolean(state.tickerSaving);
+      btnPresets.disabled = shouldDisable;
     }
     if (btnSceneMap) {
-      btnSceneMap.disabled = Boolean(state.tickerSaving || dups.length > 0);
+      btnSceneMap.disabled = shouldDisable;
     }
   }
 
@@ -1811,6 +1813,7 @@
 
   async function fetchTickerObsScenes() {
     const myEpoch = ++state.tickerObsSceneFetchEpoch;
+    state.tickerObsSceneFetchingCount += 1;
     const btn = document.getElementById('btn-ticker-fetch-scenes');
     if (btn) btn.disabled = true;
     renderTickerObsScenesStatus('muted', 'OBS シーン取得中...', 'OBS WebSocket からシーン一覧を取得しています。');
@@ -1838,8 +1841,10 @@
       );
       showToast(err.message, true);
     } finally {
-      if (myEpoch === state.tickerObsSceneFetchEpoch && btn) {
-        btn.disabled = false;
+      state.tickerObsSceneFetchingCount = Math.max(0, state.tickerObsSceneFetchingCount - 1);
+      const currentBtn = document.getElementById('btn-ticker-fetch-scenes');
+      if (currentBtn) {
+        currentBtn.disabled = state.tickerObsSceneFetchingCount > 0;
       }
     }
   }
@@ -2436,24 +2441,41 @@
       renderTickerSceneConfig();
     });
 
-    document.getElementById('btn-ticker-save-presets').addEventListener('click', async () => {
+    async function saveTickerPresetsAndSceneConfig(successMessage) {
       if (state.tickerSaving) return;
+      const dups = findDuplicateTickerScenes();
+      if (dups.length > 0) {
+        updateTickerSceneDuplicateState();
+        showToast('同じ OBS シーン名が複数スロットに設定されています。重複を解消してから保存してください。', true);
+        return;
+      }
       state.tickerSaving = true;
       updateTickerSaveButtonsDisabled();
       try {
-        const { ticker_scene_map } = buildTickerSceneSavePayload();
+        const { obs_scene_names, ticker_scene_map } = buildTickerSceneSavePayload();
         await apiSaveConfig({
           ticker_presets: state.tickerPresets,
+          obs_scene_names,
           ticker_scene_map,
         });
         if (state.config) {
           state.config.ticker_presets = state.tickerPresets.map((p) => ({ ...p }));
-          state.config.ticker_scene_map = ticker_scene_map;
+          state.config.ticker_scene_map = {
+            starting: ticker_scene_map.starting,
+            live: ticker_scene_map.live.slice(),
+            intermission: ticker_scene_map.intermission,
+            ending: ticker_scene_map.ending,
+          };
+          state.config.obs_scene_names = Object.assign(
+            {},
+            isPlainObject(state.config.obs_scene_names) ? state.config.obs_scene_names : {},
+            obs_scene_names
+          );
         }
         try {
           localStorage.setItem('stream_ticker_presets_v2', JSON.stringify(state.tickerPresets));
         } catch (e) {}
-        showToast('定型文プリセットを保存しました');
+        showToast(successMessage);
         refreshDashboardConfig();
       } catch (err) {
         showToast(err.message, true);
@@ -2461,6 +2483,10 @@
         state.tickerSaving = false;
         updateTickerSaveButtonsDisabled();
       }
+    }
+
+    document.getElementById('btn-ticker-save-presets').addEventListener('click', () => {
+      saveTickerPresetsAndSceneConfig('定型文プリセットを保存しました');
     });
 
     const btnTickerAddLive = document.getElementById('btn-ticker-add-live');
@@ -2484,43 +2510,8 @@
 
     const btnTickerSaveSceneMap = document.getElementById('btn-ticker-save-scene-map');
     if (btnTickerSaveSceneMap) {
-      btnTickerSaveSceneMap.addEventListener('click', async () => {
-        if (state.tickerSaving) return;
-        const dups = findDuplicateTickerScenes();
-        if (dups.length > 0) {
-          updateTickerSceneDuplicateState();
-          showToast('同じ OBS シーン名が複数スロットに設定されています。重複を解消してから保存してください。', true);
-          return;
-        }
-        state.tickerSaving = true;
-        updateTickerSaveButtonsDisabled();
-        try {
-          const { obs_scene_names, ticker_scene_map } = buildTickerSceneSavePayload();
-          await apiSaveConfig({
-            ticker_presets: state.tickerPresets,
-            obs_scene_names,
-            ticker_scene_map,
-          });
-          if (state.config) {
-            state.config.ticker_presets = state.tickerPresets.map((p) => ({ ...p }));
-            state.config.ticker_scene_map = ticker_scene_map;
-            state.config.obs_scene_names = Object.assign(
-              {},
-              isPlainObject(state.config.obs_scene_names) ? state.config.obs_scene_names : {},
-              obs_scene_names
-            );
-          }
-          try {
-            localStorage.setItem('stream_ticker_presets_v2', JSON.stringify(state.tickerPresets));
-          } catch (e) {}
-          showToast('シーン連動設定を保存しました（OBS ブラウザソースの再読込なしで反映されます）');
-          refreshDashboardConfig();
-        } catch (err) {
-          showToast(err.message, true);
-        } finally {
-          state.tickerSaving = false;
-          updateTickerSaveButtonsDisabled();
-        }
+      btnTickerSaveSceneMap.addEventListener('click', () => {
+        saveTickerPresetsAndSceneConfig('シーン連動設定を保存しました（OBS ブラウザソースの再読込なしで反映されます）');
       });
     }
 
@@ -2529,11 +2520,11 @@
       const port = parseObsPortInput(document.getElementById('common-obs-port').value);
       const pw = document.getElementById('common-obs-password').value;
       const resEl = document.getElementById('common-obs-result');
+      const myEpoch = ++state.tickerObsSceneFetchEpoch;
       try {
         const res = await apiTestObs(port, pw);
         renderObsTestResult(resEl, res);
-        if (res && res.ok && Array.isArray(res.scenes)) {
-          state.tickerObsSceneFetchEpoch += 1;
+        if (myEpoch === state.tickerObsSceneFetchEpoch && res && res.ok && Array.isArray(res.scenes)) {
           applyFetchedObsScenes(res.scenes);
         }
         refreshObsStatus({ force: true });
