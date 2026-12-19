@@ -940,25 +940,29 @@
   }
 
   async function refreshDashboardConfig() {
+    if (state.serverUnavailable || !state.config || typeof state.config !== 'object') {
+      state.dashboardRefreshEpoch += 1;
+      await loadInitialConfig();
+      return false;
+    }
     const myEpoch = ++state.dashboardRefreshEpoch;
     try {
       const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
       const res = await doFetch('/api/config', { cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const cfg = await res.json();
-      if (myEpoch !== state.dashboardRefreshEpoch) return;
-      if (!state.config || typeof state.config !== 'object') {
-        state.config = cfg;
-      } else {
-        state.config.configured_widgets = cfg.configured_widgets;
-        state.config.config_status = cfg.config_status;
-        state.config.wizard_completed = Boolean(cfg.wizard_completed);
-      }
+      if (myEpoch !== state.dashboardRefreshEpoch) return false;
+      state.config.configured_widgets = cfg.configured_widgets;
+      state.config.config_status = cfg.config_status;
+      state.config.wizard_completed = Boolean(cfg.wizard_completed);
       state.configuredWidgets = Object.assign({}, (cfg && cfg.configured_widgets) || {});
       applyConfigStatusBanner(cfg);
       renderDashboard();
       syncOnboardingGuideVisibility();
-    } catch (e) {}
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   function applyConfigStatusBanner(cfg) {
@@ -2190,8 +2194,9 @@
     } catch (e) {}
 
     window.addEventListener('focus', () => {
-      refreshDashboardConfig();
-      refreshObsStatus({ force: false });
+      refreshDashboardConfig().then((refreshed) => {
+        if (refreshed) refreshObsStatus({ force: false });
+      });
       if (state.activeTab === 'integrations') {
         refreshAllIntegrations({ preserveInputs: true });
       }
@@ -2199,8 +2204,9 @@
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
-        refreshDashboardConfig();
-        refreshObsStatus({ force: false });
+        refreshDashboardConfig().then((refreshed) => {
+          if (refreshed) refreshObsStatus({ force: false });
+        });
       }
     });
   }

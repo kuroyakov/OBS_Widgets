@@ -543,6 +543,58 @@ class TestObsStatusProbeApi(_AdminServerTestBase):
             self.assertEqual(data["reason"], "config_corrupt")
             mock_cls.assert_not_called()
 
+    def test_obs_status_invalidated_by_obs_test(self):
+        call_count = 0
+
+        class CountingObsClient:
+            def __init__(self, **kwargs):
+                nonlocal call_count
+                call_count += 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get_scene_list(self):
+                return {"scenes": []}
+
+            def get_scene_item_list(self, scene_name):
+                return {"sceneItems": []}
+
+        with mock.patch.object(server_handler, "_OBS_WS_CLIENT_ENABLED", True), \
+             mock.patch.object(server_handler, "_ObsWebSocketClient", CountingObsClient):
+            st1, _, raw1 = _http_request(self.port, "GET", "/api/obs/status")
+            self.assertEqual(st1, 200)
+            self.assertFalse(json.loads(raw1.decode("utf-8"))["cached"])
+            self.assertEqual(call_count, 1)
+
+            st2, _, raw2 = _http_request(self.port, "GET", "/api/obs/status")
+            self.assertEqual(st2, 200)
+            self.assertTrue(json.loads(raw2.decode("utf-8"))["cached"])
+            self.assertEqual(call_count, 1)
+
+            st_test, _, _ = _http_request(
+                self.port, "POST", "/api/obs/test", body={"obs_ws_port": 4455}
+            )
+            self.assertEqual(st_test, 200)
+            count_after_test = call_count
+
+            st3, _, raw3 = _http_request(self.port, "GET", "/api/obs/status")
+            self.assertEqual(st3, 200)
+            self.assertFalse(json.loads(raw3.decode("utf-8"))["cached"])
+            self.assertEqual(call_count, count_after_test + 1)
+
+    def test_obs_status_unavailable_returns_503(self):
+        with mock.patch.object(server_handler, "_OBS_WS_CLIENT_ENABLED", False), \
+             mock.patch.object(server_handler, "_ObsWebSocketClient", None):
+            st, _, raw = _http_request(self.port, "GET", "/api/obs/status")
+            self.assertEqual(st, 503)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["reason"], "unavailable")
+
 
 class TestAdminUiAndJsSyntax(unittest.TestCase):
     def test_admin_ui_uses_confirmed_feature_names_and_password_inputs(self):
@@ -1522,122 +1574,121 @@ function findLinks(el, acc = []) {
   return acc;
 }
 
-const byId = {};
-function ensure(id, tag = 'div') {
-  if (!byId[id]) byId[id] = new FakeEl(tag, id);
-  return byId[id];
-}
-[
-  'toast-banner', 'server-status-badge', 'config-error-banner', 'config-error-detail',
-  'link-controller', 'btn-toggle-token', 'token-panel', 'api-token-input', 'btn-save-token',
-  'onboarding-guide', 'guide-clock-url', 'guide-ticker-url',
-  'btn-guide-copy-clock', 'btn-guide-jump-clock', 'btn-guide-copy-ticker', 'btn-guide-open-ticker',
-  'btn-guide-dismiss', 'btn-toggle-guide',
-  'obs-global-status', 'obs-status-badge', 'obs-status-detail',
-  'btn-obs-status-refresh', 'btn-obs-status-settings',
-  'configured-count-badge', 'widget-cards-grid',
-  'style-preset-buttons', 'style-fields-container', 'style-custom-css', 'style-css-count',
-  'style-preview-stage', 'link-preview-open', 'btn-style-save', 'btn-style-reset',
-  'ticker-text-input', 'ticker-speed-range', 'ticker-speed-label', 'btn-ticker-apply',
-  'btn-ticker-add-preset', 'btn-ticker-save-presets', 'ticker-presets-list',
-  'common-obs-card', 'common-basic-card',
-  'common-obs-port', 'common-obs-password', 'common-obs-pw-status',
-  'common-streamer-name', 'common-channel-name', 'common-youtube-handle',
-  'btn-common-obs-test', 'btn-common-obs-save', 'btn-common-save', 'common-obs-result',
-  'ext-twitch-redirect-uri', 'ext-tc-redirect-uri', 'ext-yt-redirect-uri',
-  'ext-twitch-channel', 'ext-twitch-client-id', 'ext-twitch-client-secret', 'ext-twitch-secret-status',
-  'btn-ext-twitch-save', 'btn-ext-twitch-auth', 'btn-ext-twitch-test', 'ext-twitch-result',
-  'ext-tc-client-id', 'ext-tc-client-secret', 'ext-tc-user-id', 'ext-tc-secret-status',
-  'btn-ext-tc-save', 'btn-ext-tc-auth', 'btn-ext-tc-test', 'ext-tc-result',
-  'ext-yt-client-id', 'ext-yt-client-secret', 'ext-yt-client-type', 'ext-yt-secret-status',
-  'ext-yt-json-file', 'ext-yt-dropzone', 'ext-yt-file-name', 'btn-ext-yt-save-json',
-  'btn-ext-yt-save-manual', 'btn-ext-yt-auth', 'btn-ext-yt-test', 'ext-yt-result',
-  'ext-yt-port-note', 'ext-yt-port-warning', 'ext-yt-port-warning-detail', 'ext-yt-redirect-warning',
-  'btn-ext-refresh-all', 'btn-copy-twitch-redirect', 'btn-copy-tc-redirect', 'btn-copy-yt-redirect',
-].forEach((id) => ensure(id));
-
-const tabNames = ['dashboard', 'integrations', 'styles', 'ticker', 'common'];
-const tabBtns = tabNames.map((name) => {
-  const b = new FakeEl('button', 'tab-btn-' + name);
-  b.dataset.tab = name;
-  return b;
-});
-const tabPanes = tabNames.map((name) => {
-  const p = ensure('tab-' + name, 'section');
-  p.hidden = name !== 'dashboard';
-  return p;
-});
-
-const docListeners = {};
-const winListeners = {};
-const bcInstances = {};
-class FakeBroadcastChannel {
-  constructor(name) {
-    this.name = name;
-    this.onmessage = null;
-    if (!bcInstances[name]) bcInstances[name] = [];
-    bcInstances[name].push(this);
+function makeSandbox(fetchFn, opts = {}) {
+  const byId = {};
+  function ensure(id, tag = 'div') {
+    if (!byId[id]) byId[id] = new FakeEl(tag, id);
+    return byId[id];
   }
-  postMessage(msg) {
-    for (const inst of (bcInstances[this.name] || [])) {
-      if (inst !== this && typeof inst.onmessage === 'function') inst.onmessage({ data: msg });
+  [
+    'toast-banner', 'server-status-badge', 'config-error-banner', 'config-error-detail',
+    'link-controller', 'btn-toggle-token', 'token-panel', 'api-token-input', 'btn-save-token',
+    'onboarding-guide', 'guide-clock-url', 'guide-ticker-url',
+    'btn-guide-copy-clock', 'btn-guide-jump-clock', 'btn-guide-copy-ticker', 'btn-guide-open-ticker',
+    'btn-guide-dismiss', 'btn-toggle-guide',
+    'obs-global-status', 'obs-status-badge', 'obs-status-detail',
+    'btn-obs-status-refresh', 'btn-obs-status-settings',
+    'configured-count-badge', 'widget-cards-grid',
+    'style-preset-buttons', 'style-fields-container', 'style-custom-css', 'style-css-count',
+    'style-preview-stage', 'link-preview-open', 'btn-style-save', 'btn-style-reset',
+    'ticker-text-input', 'ticker-speed-range', 'ticker-speed-label', 'btn-ticker-apply',
+    'btn-ticker-add-preset', 'btn-ticker-save-presets', 'ticker-presets-list',
+    'common-obs-card', 'common-basic-card',
+    'common-obs-port', 'common-obs-password', 'common-obs-pw-status',
+    'common-streamer-name', 'common-channel-name', 'common-youtube-handle',
+    'btn-common-obs-test', 'btn-common-obs-save', 'btn-common-save', 'common-obs-result',
+    'ext-twitch-redirect-uri', 'ext-tc-redirect-uri', 'ext-yt-redirect-uri',
+    'ext-twitch-channel', 'ext-twitch-client-id', 'ext-twitch-client-secret', 'ext-twitch-secret-status',
+    'btn-ext-twitch-save', 'btn-ext-twitch-auth', 'btn-ext-twitch-test', 'ext-twitch-result',
+    'ext-tc-client-id', 'ext-tc-client-secret', 'ext-tc-user-id', 'ext-tc-secret-status',
+    'btn-ext-tc-save', 'btn-ext-tc-auth', 'btn-ext-tc-test', 'ext-tc-result',
+    'ext-yt-client-id', 'ext-yt-client-secret', 'ext-yt-client-type', 'ext-yt-secret-status',
+    'ext-yt-json-file', 'ext-yt-dropzone', 'ext-yt-file-name', 'btn-ext-yt-save-json',
+    'btn-ext-yt-save-manual', 'btn-ext-yt-auth', 'btn-ext-yt-test', 'ext-yt-result',
+    'ext-yt-port-note', 'ext-yt-port-warning', 'ext-yt-port-warning-detail', 'ext-yt-redirect-warning',
+    'btn-ext-refresh-all', 'btn-copy-twitch-redirect', 'btn-copy-tc-redirect', 'btn-copy-yt-redirect',
+  ].forEach((id) => ensure(id));
+
+  const tabNames = ['dashboard', 'integrations', 'styles', 'ticker', 'common'];
+  const tabBtns = tabNames.map((name) => {
+    const b = new FakeEl('button', 'tab-btn-' + name);
+    b.dataset.tab = name;
+    return b;
+  });
+  const tabPanes = tabNames.map((name) => {
+    const p = ensure('tab-' + name, 'section');
+    p.hidden = name !== 'dashboard';
+    return p;
+  });
+
+  const docListeners = {};
+  const winListeners = {};
+  const bcInstances = {};
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      if (!bcInstances[name]) bcInstances[name] = [];
+      bcInstances[name].push(this);
+    }
+    postMessage(msg) {
+      for (const inst of (bcInstances[this.name] || [])) {
+        if (inst !== this && typeof inst.onmessage === 'function') inst.onmessage({ data: msg });
+      }
+    }
+    close() {}
+  }
+
+  const document = {
+    hidden: false,
+    activeElement: null,
+    body: new FakeEl('body'),
+    createElement: (tag) => new FakeEl(tag),
+    createTextNode: (text) => ({ tagName: '#text', textContent: text, children: [] }),
+    getElementById: (id) => byId[id] || null,
+    querySelector: (sel) => {
+      const m = /^\[data-widget-id="([^"]+)"\]$/.exec(sel);
+      if (m) {
+        return (byId['widget-cards-grid'].children || []).find((c) => c.dataset && c.dataset.widgetId === m[1]) || null;
+      }
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel === '.tab-btn') return tabBtns;
+      if (sel === '.tab-pane') return tabPanes;
+      return [];
+    },
+    addEventListener: (t, fn) => {
+      if (!docListeners[t]) docListeners[t] = [];
+      docListeners[t].push(fn);
+    },
+    execCommand: () => true,
+  };
+
+  const copied = [];
+  const windowObj = {
+    location: { origin: 'http://localhost:8080', hostname: 'localhost', port: '8080', hash: opts.hash || '' },
+    document,
+    open: () => {},
+    addEventListener: (t, fn) => {
+      if (!winListeners[t]) winListeners[t] = [];
+      winListeners[t].push(fn);
+    },
+    setWidgetApiToken: (v) => { windowObj._appliedToken = v; },
+  };
+
+  function emitWin(type) {
+    for (const fn of (winListeners[type] || [])) fn();
+  }
+  function emitDoc(type) {
+    for (const fn of (docListeners[type] || [])) fn();
+  }
+  function emitBc(name, data = {}) {
+    for (const inst of (bcInstances[name] || [])) {
+      if (typeof inst.onmessage === 'function') inst.onmessage({ data });
     }
   }
-  close() {}
-}
 
-const document = {
-  hidden: false,
-  activeElement: null,
-  body: new FakeEl('body'),
-  createElement: (tag) => new FakeEl(tag),
-  createTextNode: (text) => ({ tagName: '#text', textContent: text, children: [] }),
-  getElementById: (id) => byId[id] || null,
-  querySelector: (sel) => {
-    const m = /^\[data-widget-id="([^"]+)"\]$/.exec(sel);
-    if (m) {
-      return (byId['widget-cards-grid'].children || []).find((c) => c.dataset && c.dataset.widgetId === m[1]) || null;
-    }
-    return null;
-  },
-  querySelectorAll: (sel) => {
-    if (sel === '.tab-btn') return tabBtns;
-    if (sel === '.tab-pane') return tabPanes;
-    return [];
-  },
-  addEventListener: (t, fn) => {
-    if (!docListeners[t]) docListeners[t] = [];
-    docListeners[t].push(fn);
-  },
-  execCommand: () => true,
-};
-
-const copied = [];
-const windowObj = {
-  location: { origin: 'http://localhost:8080', hostname: 'localhost', port: '8080', hash: '' },
-  document,
-  open: () => {},
-  addEventListener: (t, fn) => {
-    if (!winListeners[t]) winListeners[t] = [];
-    winListeners[t].push(fn);
-  },
-  setWidgetApiToken: (v) => { windowObj._appliedToken = v; },
-};
-
-const flush = () => new Promise((r) => setTimeout(r, 15));
-function emitWin(type) {
-  for (const fn of (winListeners[type] || [])) fn();
-}
-function emitDoc(type) {
-  for (const fn of (docListeners[type] || [])) fn();
-}
-function emitBc(name, data = {}) {
-  for (const inst of (bcInstances[name] || [])) {
-    if (typeof inst.onmessage === 'function') inst.onmessage({ data });
-  }
-}
-
-function makeSandbox(fetchFn) {
   const sb = {
     window: windowObj,
     document,
@@ -1647,10 +1698,18 @@ function makeSandbox(fetchFn) {
     clearTimeout,
     BroadcastChannel: FakeBroadcastChannel,
     console,
+    byId,
+    copied,
+    windowObj,
+    emitWin,
+    emitDoc,
+    emitBc,
   };
   sb.globalThis = sb;
   return sb;
 }
+
+const flush = () => new Promise((r) => setTimeout(r, 15));
 
 function defaultCfg(overrides = {}) {
   return Object.assign({
@@ -1698,15 +1757,15 @@ const sb1 = makeSandbox(async (url) => {
 });
 vm.runInNewContext(code, sb1, { filename: jsPath });
 await flush();
-assert.strictEqual(byId['onboarding-guide'].hidden, false, 'fresh env should expand onboarding guide');
-assert.strictEqual(byId['guide-clock-url'].textContent, 'http://localhost:8080/Clock/Date.html');
-assert.strictEqual(byId['guide-ticker-url'].textContent, 'http://localhost:8080/Ticker/info.html');
-byId['btn-guide-copy-clock'].click();
-byId['btn-guide-copy-ticker'].click();
-assert.ok(copied.includes('http://localhost:8080/Clock/Date.html'));
-assert.ok(copied.includes('http://localhost:8080/Ticker/info.html'));
-byId['btn-guide-open-ticker'].click();
-assert.strictEqual(byId['tab-ticker'].hidden, false, 'guide link should open ticker tab');
+assert.strictEqual(sb1.byId['onboarding-guide'].hidden, false, 'fresh env should expand onboarding guide');
+assert.strictEqual(sb1.byId['guide-clock-url'].textContent, 'http://localhost:8080/Clock/Date.html');
+assert.strictEqual(sb1.byId['guide-ticker-url'].textContent, 'http://localhost:8080/Ticker/info.html');
+sb1.byId['btn-guide-copy-clock'].click();
+sb1.byId['btn-guide-copy-ticker'].click();
+assert.ok(sb1.copied.includes('http://localhost:8080/Clock/Date.html'));
+assert.ok(sb1.copied.includes('http://localhost:8080/Ticker/info.html'));
+sb1.byId['btn-guide-open-ticker'].click();
+assert.strictEqual(sb1.byId['tab-ticker'].hidden, false, 'guide link should open ticker tab');
 
 // Case 2: configuredCount > 0 -> collapsed even when wizard_completed is false
 const sb2 = makeSandbox(async (url) => {
@@ -1719,7 +1778,20 @@ const sb2 = makeSandbox(async (url) => {
 });
 vm.runInNewContext(code, sb2, { filename: jsPath });
 await flush();
-assert.strictEqual(byId['onboarding-guide'].hidden, true, 'existing env with configured widgets should keep guide hidden');
+assert.strictEqual(sb2.byId['onboarding-guide'].hidden, true, 'existing env with configured widgets should keep guide hidden');
+
+// Case 3: wizard_completed === true && configuredCount === 0 -> collapsed
+const sb3 = makeSandbox(async (url) => {
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => defaultCfg({
+    wizard_completed: true,
+    configured_widgets: {},
+  }) };
+});
+vm.runInNewContext(code, sb3, { filename: jsPath });
+await flush();
+assert.strictEqual(sb3.byId['onboarding-guide'].hidden, true, 'wizard_completed=true with zero configured widgets must keep guide hidden');
 """)
 
     def test_guide_dismiss_saves_only_wizard_completed_and_falls_back_on_error(self):
@@ -1738,21 +1810,21 @@ const sb = makeSandbox(async (url, opts) => {
 });
 vm.runInNewContext(code, sb, { filename: jsPath });
 await flush();
-assert.strictEqual(byId['onboarding-guide'].hidden, false);
+assert.strictEqual(sb.byId['onboarding-guide'].hidden, false);
 
-byId['btn-guide-dismiss'].click();
+sb.byId['btn-guide-dismiss'].click();
 await flush();
 assert.strictEqual(saves.length, 1);
 assert.deepStrictEqual(saves[0], { wizard_completed: true }, 'dismiss must send ONLY wizard_completed: true');
-assert.strictEqual(byId['onboarding-guide'].hidden, true);
+assert.strictEqual(sb.byId['onboarding-guide'].hidden, true);
 
 // Re-open via toggle button, then simulate save failure -> still closes in session memory
-byId['btn-toggle-guide'].click();
-assert.strictEqual(byId['onboarding-guide'].hidden, false);
+sb.byId['btn-toggle-guide'].click();
+assert.strictEqual(sb.byId['onboarding-guide'].hidden, false);
 failSave = true;
-byId['btn-guide-dismiss'].click();
+sb.byId['btn-guide-dismiss'].click();
 await flush();
-assert.strictEqual(byId['onboarding-guide'].hidden, true, 'dismiss must still close panel in memory on save error');
+assert.strictEqual(sb.byId['onboarding-guide'].hidden, true, 'dismiss must still close panel in memory on save error');
 """)
 
     def test_card_badges_count_optional_notes_and_stamp_alert_fix(self):
@@ -1767,8 +1839,8 @@ const sb = makeSandbox(async (url) => {
 vm.runInNewContext(code, sb, { filename: jsPath });
 await flush();
 
-assert.strictEqual(byId['configured-count-badge'].textContent, '設定変更済み: 2 件');
-const cards = byId['widget-cards-grid'].children;
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 2 件');
+const cards = sb.byId['widget-cards-grid'].children;
 assert.strictEqual(cards.length, 9);
 
 const obsRequiredIds = cards.filter((c) => findByClass(c, 'badge-obs').length > 0).map((c) => c.dataset.widgetId).sort();
@@ -1794,7 +1866,9 @@ assert.ok(collectText(voiceCard).includes('ブラウザソース不要'), 'voice
         self._run_admin_script(r"""
 let obsHandler = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) });
 const obsUrls = [];
-const sb = makeSandbox(async (url) => {
+const sb = makeSandbox(async (url, opts) => {
+  if (url === '/api/obs/test') return { ok: true, status: 200, json: async () => ({ ok: true, scenes: [] }) };
+  if (url === '/api/twitch/save-config') return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
   if (url.startsWith('/api/obs/status')) {
     obsUrls.push(url);
     return obsHandler(url);
@@ -1804,33 +1878,59 @@ const sb = makeSandbox(async (url) => {
 });
 vm.runInNewContext(code, sb, { filename: jsPath });
 await flush();
-assert.ok(byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
 
 // auth_failed
 obsHandler = async () => ({ ok: true, status: 200, json: async () => ({ ok: false, reason: 'auth_failed', message: 'pw mismatch' }) });
-byId['btn-obs-status-refresh'].click();
+sb.byId['btn-obs-status-refresh'].click();
 await flush();
 assert.strictEqual(obsUrls[obsUrls.length - 1], '/api/obs/status?force=1');
-assert.ok(byId['obs-status-badge'].textContent.includes('パスワード不一致'));
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('パスワード不一致'));
 
 // not_running
 obsHandler = async () => ({ ok: true, status: 200, json: async () => ({ ok: false, reason: 'not_running', message: 'not running' }) });
-byId['btn-obs-status-refresh'].click();
+sb.byId['btn-obs-status-refresh'].click();
 await flush();
-assert.ok(byId['obs-status-badge'].textContent.includes('疎通できません'));
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('疎通できません'));
 
 // timeout / protocol_error
 obsHandler = async () => ({ ok: true, status: 200, json: async () => ({ ok: false, reason: 'timeout', message: 'timeout' }) });
-byId['btn-obs-status-refresh'].click();
+sb.byId['btn-obs-status-refresh'].click();
 await flush();
-assert.ok(byId['obs-status-badge'].textContent.includes('ポート競合'));
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('ポート競合'));
 
 // 403 token required
 obsHandler = async () => ({ ok: false, status: 403, json: async () => ({ error: 'Forbidden' }) });
-byId['btn-obs-status-refresh'].click();
+sb.byId['btn-obs-status-refresh'].click();
 await flush();
-assert.ok(byId['obs-status-badge'].textContent.includes('API トークンが必要'));
-assert.strictEqual(byId['token-panel'].hidden, false);
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('API トークンが必要'));
+assert.strictEqual(sb.byId['token-panel'].hidden, false);
+
+// LAN token apply triggers ?force=1
+obsHandler = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) });
+const lenBeforeToken = obsUrls.length;
+sb.byId['api-token-input'].value = 'my-lan-token';
+sb.byId['btn-save-token'].click();
+await flush();
+assert.ok(obsUrls.length > lenBeforeToken);
+assert.strictEqual(obsUrls[obsUrls.length - 1], '/api/obs/status?force=1');
+assert.strictEqual(sb.windowObj._appliedToken, 'my-lan-token');
+
+// #btn-common-obs-test triggers ?force=1
+const lenBeforeTest = obsUrls.length;
+sb.byId['common-obs-port'].value = '4455';
+sb.byId['btn-common-obs-test'].click();
+await flush();
+assert.ok(obsUrls.length > lenBeforeTest);
+assert.strictEqual(obsUrls[obsUrls.length - 1], '/api/obs/status?force=1');
+
+// #btn-common-obs-save triggers ?force=1
+const lenBeforeObsSave = obsUrls.length;
+sb.byId['common-obs-port'].value = '4455';
+sb.byId['btn-common-obs-save'].click();
+await flush();
+assert.ok(obsUrls.length > lenBeforeObsSave);
+assert.strictEqual(obsUrls[obsUrls.length - 1], '/api/obs/status?force=1');
 
 // epoch guard: slow first response must not overwrite newer response
 let resolveSlow;
@@ -1842,74 +1942,184 @@ obsHandler = () => {
   }
   return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4456 }) });
 };
-byId['btn-obs-status-refresh'].click();
-byId['btn-obs-status-refresh'].click();
+sb.byId['btn-obs-status-refresh'].click();
+sb.byId['btn-obs-status-refresh'].click();
 await flush();
-assert.ok(byId['obs-status-badge'].textContent.includes('4456'));
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('4456'));
 resolveSlow({ ok: true, status: 200, json: async () => ({ ok: false, reason: 'auth_failed', message: 'stale' }) });
 await flush();
-assert.ok(byId['obs-status-badge'].textContent.includes('4456'), 'stale OBS status response must be discarded');
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('4456'), 'stale OBS status response must be discarded');
+
+// Server unavailable state display
+const sbDown = makeSandbox(async () => {
+  throw new Error('ECONNREFUSED');
+});
+vm.runInNewContext(code, sbDown, { filename: jsPath });
+await flush();
+assert.ok(sbDown.byId['obs-status-badge'].textContent.includes('サーバー未接続のため確認不可'));
+assert.strictEqual(sbDown.byId['server-status-badge'].textContent, '未接続');
 """)
 
     def test_dashboard_config_sync_triggers_and_epoch_guard(self):
         self._run_admin_script(r"""
 let configured = { clock: false };
+let configStatus = { status: 'ok' };
 let slowResolve = null;
 const sb = makeSandbox(async (url, opts) => {
   if (url === '/api/twitch/save-config') {
-    configured = { clock: true, ticker: true };
     return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
   }
-  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/obs/status')) {
+    return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  }
   if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
   if (slowResolve === 'ARM') {
     return new Promise((resolve) => { slowResolve = resolve; });
   }
-  return { ok: true, status: 200, json: async () => defaultCfg({ configured_widgets: { ...configured } }) };
+  return { ok: true, status: 200, json: async () => defaultCfg({
+    config_status: configStatus,
+    configured_widgets: { ...configured },
+    streamer_name: 'server-name',
+  }) };
 });
 vm.runInNewContext(code, sb, { filename: jsPath });
 await flush();
-assert.strictEqual(byId['configured-count-badge'].textContent, '設定変更済み: 0 件');
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 0 件');
+
+// Unsaved edits must NOT be overwritten by dashboard resync
+sb.byId['common-streamer-name'].value = 'unsaved-streamer';
+sb.byId['ext-twitch-client-id'].value = 'unsaved-client-id';
 
 // Save ticker -> triggers immediate refresh
-byId['ticker-text-input'].value = 'hello';
-byId['btn-ticker-apply'].click();
+configured = { clock: true, ticker: true };
+sb.byId['ticker-text-input'].value = 'hello';
+sb.byId['btn-ticker-apply'].click();
 await flush();
-assert.strictEqual(byId['configured-count-badge'].textContent, '設定変更済み: 2 件');
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 2 件');
+assert.strictEqual(sb.byId['common-streamer-name'].value, 'unsaved-streamer', 'resync must not overwrite unsaved common input');
+assert.strictEqual(sb.byId['ext-twitch-client-id'].value, 'unsaved-client-id', 'resync must not overwrite unsaved integration input');
+
+// Save style -> triggers immediate refresh
+configured = { clock: true, ticker: true, png_avatar: true };
+sb.byId['btn-style-save'].click();
+await flush();
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 3 件');
 
 // BroadcastChannel obs_widgets_config_sync_v1
-configured = { clock: true, ticker: true, png_avatar: true };
-emitBc('obs_widgets_config_sync_v1', { type: 'config_updated' });
+configured = { clock: true, ticker: true, png_avatar: true, voice_command: true };
+sb.emitBc('obs_widgets_config_sync_v1', { type: 'config_updated' });
 await flush();
-assert.strictEqual(byId['configured-count-badge'].textContent, '設定変更済み: 3 件');
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 4 件');
 
 // OAuth BroadcastChannel
-configured = { clock: true, ticker: true, png_avatar: true, comment_viewer: true };
-emitBc('obs_widgets_twitch_auth_v1', {});
+configured = { clock: true, ticker: true, png_avatar: true, voice_command: true, comment_viewer: true };
+sb.emitBc('obs_widgets_twitch_auth_v1', {});
 await flush();
-assert.strictEqual(byId['configured-count-badge'].textContent, '設定変更済み: 4 件');
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 5 件');
+
+// Save common -> triggers immediate refresh
+configured = { clock: true, ticker: true, png_avatar: true, voice_command: true, comment_viewer: true, end_roll: true };
+sb.byId['common-channel-name'].value = 'new-channel';
+sb.byId['btn-common-save'].click();
+await flush();
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 6 件');
+assert.strictEqual(sb.byId['common-streamer-name'].value, 'unsaved-streamer');
 
 // focus + visibilitychange + epoch guard
 slowResolve = 'ARM';
-emitWin('focus');
+sb.emitWin('focus');
 const stale = slowResolve;
 slowResolve = null;
 configured = { clock: true, ticker: true, png_avatar: true, comment_viewer: true, stamp_alert: true };
-document.hidden = false;
-emitDoc('visibilitychange');
+sb.document.hidden = false;
+sb.emitDoc('visibilitychange');
 await flush();
-assert.strictEqual(byId['configured-count-badge'].textContent, '設定変更済み: 5 件');
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 5 件');
 stale({ ok: true, status: 200, json: async () => defaultCfg({ configured_widgets: {} }) });
 await flush();
-assert.strictEqual(byId['configured-count-badge'].textContent, '設定変更済み: 5 件', 'stale dashboard refresh must be ignored');
+assert.strictEqual(sb.byId['configured-count-badge'].textContent, '設定変更済み: 5 件', 'stale dashboard refresh must be ignored');
+
+// Low #1: corrupt -> repaired -> single focus event updates both banner AND OBS status immediately
+configStatus = { status: 'corrupt', error: 'broken' };
+sb.emitWin('focus');
+await flush();
+assert.strictEqual(sb.byId['config-error-banner'].hidden, false);
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('設定破損'));
+
+configStatus = { status: 'ok' };
+sb.emitWin('focus');
+await flush();
+assert.strictEqual(sb.byId['config-error-banner'].hidden, true);
+assert.ok(sb.byId['obs-status-badge'].textContent.includes('OBS 接続済み'), 'OBS status must recover on the very first focus after corrupt repair');
 """)
 
     def test_common_dirty_save_and_corrupt_blocks_all_tab_saves(self):
         self._run_admin_script(r"""
-const saves = [];
-const sb = makeSandbox(async (url, opts) => {
+// Part 1: Normal common tab dirty save (unchanged -> skip, changed-only, empty password omitted, OBS force refresh)
+const normalSaves = [];
+const obsUrls = [];
+const sbNormal = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    normalSaves.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (url.startsWith('/api/obs/status')) {
+    obsUrls.push(url);
+    return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  }
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => defaultCfg({
+    obs_ws_port: 4455,
+    obs_password_configured: true,
+    streamer_name: 'Alice',
+    channel_name: 'alice_ch',
+    youtube_handle: '@alice',
+  }) };
+});
+vm.runInNewContext(code, sbNormal, { filename: jsPath });
+await flush();
+
+// Unchanged -> no save sent
+sbNormal.byId['btn-common-save'].click();
+await flush();
+assert.strictEqual(normalSaves.length, 0, 'unchanged common form must not send save request');
+
+// Change only channel_name, leave obs_password empty -> only channel_name sent, no obs_password
+sbNormal.byId['common-channel-name'].value = 'alice_new';
+sbNormal.byId['common-obs-password'].value = '';
+sbNormal.byId['btn-common-save'].click();
+await flush();
+assert.strictEqual(normalSaves.length, 1);
+assert.deepStrictEqual(normalSaves[0], { channel_name: 'alice_new' });
+assert.strictEqual('obs_password' in normalSaves[0], false);
+
+// Change obs_ws_port via #btn-common-save -> sends port only & calls /api/obs/status?force=1
+const obsBeforeCommonSave = obsUrls.length;
+sbNormal.byId['common-obs-port'].value = '4460';
+sbNormal.byId['common-obs-password'].value = '';
+sbNormal.byId['btn-common-save'].click();
+await flush();
+assert.strictEqual(normalSaves.length, 2);
+assert.deepStrictEqual(normalSaves[1], { obs_ws_port: 4460 });
+assert.ok(obsUrls.length > obsBeforeCommonSave);
+assert.strictEqual(obsUrls[obsUrls.length - 1], '/api/obs/status?force=1');
+
+// #btn-common-obs-save with empty password -> omits obs_password & calls /api/obs/status?force=1
+const obsBeforeObsSave = obsUrls.length;
+sbNormal.byId['common-obs-port'].value = '4461';
+sbNormal.byId['common-obs-password'].value = '';
+sbNormal.byId['btn-common-obs-save'].click();
+await flush();
+assert.strictEqual(normalSaves.length, 3);
+assert.deepStrictEqual(normalSaves[2], { obs_ws_port: 4461 });
+assert.ok(obsUrls.length > obsBeforeObsSave);
+assert.strictEqual(obsUrls[obsUrls.length - 1], '/api/obs/status?force=1');
+
+// Part 2: Corrupt config blocks ALL tab saves (including ext-twitch, ext-tc, ext-yt-json, ticker preset display)
+const corruptSaves = [];
+const sbCorrupt = makeSandbox(async (url, opts) => {
   if (url === '/api/twitch/save-config' || url === '/api/youtube/live/client-secret') {
-    saves.push({ url, body: JSON.parse(opts.body) });
+    corruptSaves.push({ url, body: JSON.parse(opts.body) });
     return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
   }
   if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
@@ -1917,45 +2127,89 @@ const sb = makeSandbox(async (url, opts) => {
   return { ok: true, status: 200, json: async () => defaultCfg({
     config_status: { status: 'corrupt', error: 'bad json' },
     obs_password_configured: true,
+    ticker_presets: [{ label: '挨拶', msg: 'こんにちは' }],
   }) };
 });
-vm.runInNewContext(code, sb, { filename: jsPath });
+vm.runInNewContext(code, sbCorrupt, { filename: jsPath });
 await flush();
-assert.strictEqual(byId['config-error-banner'].hidden, false);
-assert.ok(byId['obs-status-badge'].textContent.includes('設定破損'));
+assert.strictEqual(sbCorrupt.byId['config-error-banner'].hidden, false);
+assert.ok(sbCorrupt.byId['obs-status-badge'].textContent.includes('設定破損'));
 
-// Try saving on every tab while corrupt -> zero network saves
-byId['btn-style-save'].click();
-byId['btn-ticker-apply'].click();
-byId['btn-ticker-save-presets'].click();
-byId['btn-common-obs-save'].click();
-byId['common-channel-name'].value = 'chan';
-byId['btn-common-save'].click();
-byId['ext-yt-client-id'].value = 'cid';
-byId['btn-ext-yt-save-manual'].click();
-byId['btn-guide-dismiss'].click();
+sbCorrupt.byId['btn-style-save'].click();
+sbCorrupt.byId['btn-ticker-apply'].click();
+sbCorrupt.byId['btn-ticker-save-presets'].click();
+const presetUseBtn = findByClass(sbCorrupt.byId['ticker-presets-list'], 'btn-secondary')[0];
+assert.ok(presetUseBtn, 'ticker preset display button should exist');
+presetUseBtn.click();
+sbCorrupt.byId['btn-common-obs-save'].click();
+sbCorrupt.byId['common-channel-name'].value = 'chan';
+sbCorrupt.byId['btn-common-save'].click();
+sbCorrupt.byId['ext-twitch-client-id'].value = 'tw-id';
+sbCorrupt.byId['btn-ext-twitch-save'].click();
+sbCorrupt.byId['ext-tc-client-id'].value = 'tc-id';
+sbCorrupt.byId['btn-ext-tc-save'].click();
+sbCorrupt.byId['btn-ext-yt-save-json'].click();
+sbCorrupt.byId['ext-yt-client-id'].value = 'cid';
+sbCorrupt.byId['btn-ext-yt-save-manual'].click();
+sbCorrupt.byId['btn-guide-dismiss'].click();
 await flush();
-assert.strictEqual(saves.length, 0, 'corrupt config must block all tab saves');
+assert.strictEqual(corruptSaves.length, 0, 'corrupt config must block all tab saves');
+assert.strictEqual(sbCorrupt.byId['onboarding-guide'].hidden, true, 'dismiss must hide guide in session when corrupt');
+
+// Part 3: Initial load failure blocks saves, and focus recovery performs FULL re-init before unblocking (High fix)
+let serverDown = true;
+const downSaves = [];
+const sbRecover = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    downSaves.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (serverDown) throw new Error('ECONNREFUSED');
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4466 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => defaultCfg({
+    obs_ws_port: 4466,
+    streamer_name: 'RecoveredUser',
+    channel_name: 'recovered_ch',
+    configured_widgets: { clock: true },
+  }) };
+});
+vm.runInNewContext(code, sbRecover, { filename: jsPath });
+await flush();
+assert.ok(sbRecover.byId['obs-status-badge'].textContent.includes('サーバー未接続のため確認不可'));
+sbRecover.byId['btn-style-save'].click();
+sbRecover.byId['btn-common-obs-save'].click();
+await flush();
+assert.strictEqual(downSaves.length, 0, 'server unavailable must block saves');
+
+// Server comes back -> focus triggers full loadInitialConfig()
+serverDown = false;
+sbRecover.emitWin('focus');
+await flush();
+assert.strictEqual(sbRecover.byId['server-status-badge'].textContent, '接続中');
+assert.strictEqual(sbRecover.byId['common-obs-port'].value, '4466', 'recovery must populate obs port');
+assert.strictEqual(sbRecover.byId['common-streamer-name'].value, 'RecoveredUser', 'recovery must populate streamer name');
+assert.ok(sbRecover.byId['obs-status-badge'].textContent.includes('OBS 接続済み'), 'recovery must restore OBS status badge');
+assert.strictEqual(sbRecover.byId['configured-count-badge'].textContent, '設定変更済み: 1 件');
 """)
 
     def test_external_links_open_in_new_tab_and_hash_tabs_work(self):
         self._run_admin_script(r"""
-windowObj.location.hash = '#common';
 const sb = makeSandbox(async (url) => {
   if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
   if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
   return { ok: true, status: 200, json: async () => defaultCfg() };
-});
+}, { hash: '#common' });
 vm.runInNewContext(code, sb, { filename: jsPath });
 await flush();
-assert.strictEqual(byId['tab-common'].hidden, false, '#common hash should activate common tab');
-const links = findLinks(byId['widget-cards-grid']);
+assert.strictEqual(sb.byId['tab-common'].hidden, false, '#common hash should activate common tab');
+const links = findLinks(sb.byId['widget-cards-grid']);
 assert.ok(links.length >= 6, 'dashboard should have detail page links');
 for (const a of links) {
   assert.strictEqual(a.target, '_blank', 'detail link must open in new tab: ' + a.href);
   assert.strictEqual(a.rel, 'noopener', 'detail link must set rel=noopener: ' + a.href);
 }
-windowObj.location.hash = '#integrations';
-emitWin('hashchange');
-assert.strictEqual(byId['tab-integrations'].hidden, false, '#integrations hash should activate integrations tab');
+sb.windowObj.location.hash = '#integrations';
+sb.emitWin('hashchange');
+assert.strictEqual(sb.byId['tab-integrations'].hidden, false, '#integrations hash should activate integrations tab');
 """)

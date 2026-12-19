@@ -435,51 +435,6 @@ textarea {
   margin: 4px 0;
 }
 
-/* Wizard */
-.wizard-card {
-  border-color: rgba(168, 85, 247, 0.5);
-}
-
-.wizard-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.wizard-steps {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.step-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--card-soft);
-  border: 1px solid var(--border);
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--muted);
-}
-
-.step-item.active {
-  border-color: rgba(192, 132, 252, 0.7);
-  background: rgba(168, 85, 247, 0.2);
-  color: #ffffff;
-}
-
-.step-item.done {
-  border-color: rgba(34, 197, 94, 0.45);
-  color: #86efac;
-}
-
 .step-num {
   width: 22px;
   height: 22px;
@@ -492,76 +447,12 @@ textarea {
   flex-shrink: 0;
 }
 
-.wizard-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.wizard-pane[hidden] { display: none; }
-
-.pane-title {
-  margin: 0;
-  font-size: 15px;
-}
-
-.wizard-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .group-heading {
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 13px;
   font-weight: 700;
-}
-
-.wizard-widget-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 8px;
-}
-
-.wizard-widget-opt {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--card-soft);
-  cursor: pointer;
-}
-
-.wizard-widget-opt.is-configured {
-  border-color: rgba(56, 189, 248, 0.45);
-}
-
-.wizard-widget-title {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 13px;
-}
-
-.wizard-widget-opt input {
-  width: 18px;
-  height: 18px;
-  margin-top: 2px;
-  accent-color: var(--accent);
-}
-
-.wizard-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
 }
 
 .obs-result {
@@ -728,7 +619,6 @@ textarea {
 @media (max-width: 680px) {
   body { padding: 10px; }
   .form-grid-2 { grid-template-columns: 1fr; }
-  .wizard-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .preset-row-card { grid-template-columns: 1fr; }
 }
 
