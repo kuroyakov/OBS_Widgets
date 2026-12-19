@@ -173,7 +173,7 @@ def render_release_notes(pkg, version, repo=None, prev_tag=None, target="HEAD"):
         install_steps = [
             f"1. 下部のアセットから、Windows (64-bit) をお使いの方は `{win_zip_name}`（Python 同梱）、"
             f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、**固定フォルダ**（例: `C:\\OBS_Widgets\\`）へ展開してください（登録後はフォルダを移動しないでください）。",
-            "2. OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）から初回セットアップウィザードを実行します（Lua 導入 3 ステップの詳細は "
+            "2. OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）を開いて、ダッシュボードの「はじめてガイド」に沿って設定します（Lua 導入 3 ステップの詳細は "
             f"{readme_ref} / {common_setup_ref} を参照）。",
             "3. アップデート時は OBS を終了してから旧フォルダの `data/` を新しい展開フォルダへコピーしてください。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
             f"4. 過去の単体ウィジェット配布版が必要な場合は {releases_ref} を参照してください（今後の保守は統合版 `obs-widgets` およびわんコメ用 `endroll` のみ）。",

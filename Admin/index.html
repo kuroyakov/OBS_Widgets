@@ -14,7 +14,6 @@
         <span id="server-status-badge" class="pill pill-muted">確認中...</span>
       </div>
       <div class="topbar-actions">
-        <button id="btn-open-wizard" type="button" class="btn btn-secondary">ウィザード</button>
         <a id="link-controller" class="btn btn-ghost" href="/Controller/" hidden>コントローラー</a>
         <button id="btn-toggle-token" type="button" class="btn btn-ghost" hidden>トークン</button>
       </div>
@@ -40,118 +39,6 @@
 
     <div id="toast-banner" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <!-- 初回セットアップウィザード -->
-    <section id="wizard-section" class="card wizard-card" hidden aria-labelledby="wizard-title">
-      <div class="wizard-head">
-        <div>
-          <h2 id="wizard-title">初回セットアップウィザード</h2>
-          <p class="hint">使う機能を選んで OBS 接続と基本設定をまとめて準備できます。選ばなかった機能も管理画面トップからいつでも URL コピーや設定を行えます。</p>
-        </div>
-        <button id="btn-close-wizard" type="button" class="btn btn-ghost">閉じる</button>
-      </div>
-
-      <ol class="wizard-steps" id="wizard-step-bar">
-        <li class="step-item active" data-step="1"><span class="step-num">1</span><span>機能選択</span></li>
-        <li class="step-item" data-step="2"><span class="step-num">2</span><span>OBS 接続</span></li>
-        <li class="step-item" data-step="3"><span class="step-num">3</span><span>基本設定</span></li>
-        <li class="step-item" data-step="4"><span class="step-num">4</span><span>OBS 登録</span></li>
-      </ol>
-
-      <!-- Step 1: 機能選択 -->
-      <div class="wizard-pane" data-wizard-pane="1">
-        <h3 class="pane-title">1. 使いたい機能を選んでください</h3>
-        <p id="wizard-step1-note" class="hint">※ ここでのチェックは Step 4（OBS 登録）で URL を表示する機能の選択です。チェックを外しても OBS 側で稼働中のソースは停止しません。</p>
-        <div class="wizard-group">
-          <div class="group-heading">
-            <span class="badge badge-free">登録不要</span>
-            <span>アカウント登録なしですぐ使える機能</span>
-          </div>
-          <div id="wizard-widgets-free" class="wizard-widget-grid"></div>
-        </div>
-        <div class="wizard-group">
-          <div class="group-heading">
-            <span class="badge badge-ext">外部連携が必要</span>
-            <span>配信プラットフォーム等の設定が必要な機能</span>
-          </div>
-          <div id="wizard-widgets-ext" class="wizard-widget-grid"></div>
-        </div>
-        <div class="wizard-footer">
-          <span class="hint">ここで選ばなかった機能も、管理画面トップからいつでも URL コピーや設定を行えます。</span>
-          <div class="inline-controls">
-            <button id="btn-wiz-next-1" type="button" class="btn btn-primary">次へ（OBS 接続テスト）</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Step 2: OBS 接続テスト -->
-      <div class="wizard-pane" data-wizard-pane="2" hidden>
-        <h3 class="pane-title">2. OBS WebSocket 接続テスト</h3>
-        <p class="hint">OBS の「ツール → WebSocket サーバー設定」でサーバーを有効にして接続を確認します（時計など単体機能のみ使う場合はスキップできます）。</p>
-        <div class="form-grid-2">
-          <div class="field">
-            <label for="wiz-obs-port">OBS WebSocket ポート</label>
-            <input id="wiz-obs-port" type="number" min="1" max="65535" value="4455">
-          </div>
-          <div class="field">
-            <label for="wiz-obs-password">OBS WebSocket パスワード</label>
-            <input id="wiz-obs-password" type="password" autocomplete="off" placeholder="パスワード未設定の場合は空欄">
-            <span id="wiz-obs-pw-hint" class="hint"></span>
-          </div>
-        </div>
-        <div class="inline-controls">
-          <button id="btn-wiz-obs-test" type="button" class="btn btn-primary">接続テストを実行</button>
-          <button id="btn-wiz-obs-save" type="button" class="btn btn-secondary">ポート・パスワードを保存</button>
-        </div>
-        <div id="wiz-obs-result" class="obs-result" hidden></div>
-        <div class="wizard-footer">
-          <button id="btn-wiz-prev-2" type="button" class="btn btn-ghost">戻る</button>
-          <div class="inline-controls">
-            <button id="btn-wiz-skip-2" type="button" class="btn btn-ghost">スキップ</button>
-            <button id="btn-wiz-next-2" type="button" class="btn btn-primary">次へ（基本設定）</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Step 3: 基本初期設定 -->
-      <div class="wizard-pane" data-wizard-pane="3" hidden>
-        <h3 class="pane-title">3. 基本初期設定（任意）</h3>
-        <p class="hint">配信者名やチャンネル名を入力すると、対応する機能に自動で引き継がれます。空欄のまま次へ進むこともできます。</p>
-        <div class="form-grid-2">
-          <div class="field">
-            <label for="wiz-streamer-name">配信者名</label>
-            <input id="wiz-streamer-name" type="text" maxlength="100" placeholder="例: あなたの配信名">
-          </div>
-          <div class="field">
-            <label for="wiz-channel-name">Twitch チャンネル名</label>
-            <input id="wiz-channel-name" type="text" maxlength="100" placeholder="例: your_channel">
-          </div>
-          <div class="field">
-            <label for="wiz-youtube-handle">YouTube ハンドル</label>
-            <input id="wiz-youtube-handle" type="text" maxlength="100" placeholder="例: @your_channel">
-          </div>
-        </div>
-        <div class="wizard-footer">
-          <button id="btn-wiz-prev-3" type="button" class="btn btn-ghost">戻る</button>
-          <div class="inline-controls">
-            <button id="btn-wiz-next-3" type="button" class="btn btn-primary">保存して次へ（OBS 登録ガイド）</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Step 4: OBS ブラウザソース登録ガイド -->
-      <div class="wizard-pane" data-wizard-pane="4" hidden>
-        <h3 class="pane-title">4. OBS ブラウザソース登録ガイド</h3>
-        <p class="hint">OBS の「ソース → ＋ → ブラウザ」を追加し、下の URL と推奨サイズ（幅・高さ）を設定してください。</p>
-        <div id="wizard-obs-guide-list" class="guide-list"></div>
-        <div class="wizard-footer">
-          <button id="btn-wiz-prev-4" type="button" class="btn btn-ghost">戻る</button>
-          <div class="inline-controls">
-            <button id="btn-wiz-finish" type="button" class="btn btn-primary">セットアップを完了して管理画面へ</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <!-- メインナビゲーション -->
     <nav class="tab-bar" role="tablist" aria-label="管理画面セクション">
       <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="dashboard">ダッシュボード</button>
@@ -163,6 +50,53 @@
 
     <!-- タブ 1: ダッシュボード＆機能一覧 -->
     <main id="tab-dashboard" class="tab-pane active">
+      <!-- 初回導線（はじめてガイド） -->
+      <section id="onboarding-guide" class="card onboarding-card" hidden aria-labelledby="onboarding-title">
+        <div class="card-head">
+          <div>
+            <h2 id="onboarding-title">はじめてガイド</h2>
+            <p class="hint">まずは設定不要ですぐ動く「時計」と「お知らせバー」で、OBS への登録と文面編集の基本を体験できます。</p>
+          </div>
+        </div>
+
+        <div class="onboarding-steps">
+          <div class="onboarding-step">
+            <div class="onboarding-step-head">
+              <span class="step-num">1</span>
+              <strong>時計を OBS に表示してみる</strong>
+              <span class="hint">推奨サイズ: 320 × 140</span>
+            </div>
+            <p class="hint">OBS の「ソース → ＋ → ブラウザ」を追加し、下の URL を貼り付けてください。</p>
+            <div class="obs-url-row">
+              <span id="guide-clock-url" class="obs-url-text">/Clock/Date.html</span>
+              <button id="btn-guide-copy-clock" type="button" class="btn btn-sm btn-secondary">URL をコピー</button>
+              <button id="btn-guide-jump-clock" type="button" class="btn btn-sm btn-ghost">時計カードへ</button>
+            </div>
+          </div>
+
+          <div class="onboarding-step">
+            <div class="onboarding-step-head">
+              <span class="step-num">2</span>
+              <strong>お知らせバーを登録して文面を編集する</strong>
+              <span class="hint">推奨サイズ: 1920 × 80</span>
+            </div>
+            <p class="hint">URL を OBS に登録した後、「お知らせバー」タブから文面を書き換えて即時反映を試せます。</p>
+            <div class="obs-url-row">
+              <span id="guide-ticker-url" class="obs-url-text">/Ticker/info.html</span>
+              <button id="btn-guide-copy-ticker" type="button" class="btn btn-sm btn-secondary">URL をコピー</button>
+              <button id="btn-guide-open-ticker" type="button" class="btn btn-sm btn-ghost">お知らせバーを編集</button>
+            </div>
+          </div>
+        </div>
+
+        <p class="hint onboarding-next-step">次のステップ: OBS 連携が必要な機能や外部連携を使う場合は、各カードのバッジや下の OBS 接続状態から「共通設定」「外部連携」タブへ進めます。</p>
+
+        <div class="onboarding-footer">
+          <span class="hint">閉じたあとも「はじめてガイド」ボタンからいつでも再表示できます。</span>
+          <button id="btn-guide-dismiss" type="button" class="btn btn-secondary">次回以降表示しない</button>
+        </div>
+      </section>
+
       <section class="card summary-card">
         <div class="summary-main">
           <div>
@@ -170,8 +104,34 @@
             <p class="hint">各機能の設定状況の確認、詳細設定ページへの移動、OBS ブラウザソース URL のコピーができます。</p>
           </div>
           <div class="summary-actions">
-            <span id="configured-count-badge" class="pill pill-accent">設定済み: 0 / 9</span>
-            <button id="btn-rerun-wizard" type="button" class="btn btn-secondary">ウィザードを再実行</button>
+            <span id="configured-count-badge" class="pill pill-accent">設定変更済み: 0 件</span>
+            <button id="btn-toggle-guide" type="button" class="btn btn-secondary">はじめてガイド</button>
+          </div>
+        </div>
+
+        <div id="obs-global-status" class="obs-status-bar" aria-live="polite">
+          <div class="obs-status-info">
+            <span id="obs-status-badge" class="pill pill-muted">OBS 確認中...</span>
+            <span id="obs-status-detail" class="hint">OBS WebSocket の接続状態を確認しています。</span>
+          </div>
+          <div class="obs-status-actions">
+            <button id="btn-obs-status-refresh" type="button" class="btn btn-sm btn-secondary">再確認</button>
+            <button id="btn-obs-status-settings" type="button" class="btn btn-sm btn-ghost">OBS 接続設定</button>
+          </div>
+        </div>
+
+        <div class="badge-legend" aria-label="バッジ凡例">
+          <div class="legend-item">
+            <span class="badge badge-obs">OBS接続が必要</span>
+            <span>OBS WebSocket 接続が必須の機能（未接続時は上の OBS 接続設定から設定）</span>
+          </div>
+          <div class="legend-item">
+            <span class="badge badge-ext">外部連携が必要</span>
+            <span>配信プラットフォームの開発者登録・OAuth、または外部ツール（わんコメ）が必要な機能</span>
+          </div>
+          <div class="legend-item">
+            <span class="badge badge-configured">設定変更済み</span>
+            <span>初期設定からカスタマイズ・設定ファイル保存済みの機能（初期値のまま利用中の機能には付きません）</span>
           </div>
         </div>
       </section>
@@ -198,6 +158,7 @@
             </div>
             <ul class="ext-scope-list">
               <li>時計 / お知らせバー / PNGアバター / 音声コマンド / 安心画面共有＋注記 / MIDI鍵盤表示</li>
+              <li><strong>スタンプ演出</strong>（共通設定で Twitch チャンネル名を入力するのみ）</li>
               <li><strong>YouTube コメント読み取り</strong>（共通設定でハンドルを入力するのみ）</li>
             </ul>
           </div>
@@ -207,7 +168,7 @@
               <span>下の手順で連携する機能</span>
             </div>
             <ul class="ext-scope-list">
-              <li><strong>Twitch 連携</strong>：コメント・アラート・配信タイトル/カテゴリ変更・スタンプ演出</li>
+              <li><strong>Twitch 連携</strong>：コメント・アラート・配信タイトル/カテゴリ変更</li>
               <li><strong>ツイキャス連携</strong>：ツイキャスのライブコメント取得</li>
               <li><strong>YouTube 枠作成 API</strong>：配信枠の作成・自動開始紐づけ（任意）</li>
             </ul>
@@ -220,7 +181,7 @@
         <div class="card-head">
           <div>
             <h3>🟣 Twitch 連携</h3>
-            <p class="hint">コメント・EventSub アラート・タイトル/カテゴリ変更・スタンプ演出に必要です。</p>
+            <p class="hint">コメント・EventSub アラート・タイトル/カテゴリ変更に必要です。</p>
           </div>
           <a class="btn btn-secondary" href="https://dev.twitch.tv/console/apps" target="_blank" rel="noopener noreferrer">Twitch 開発者コンソールを開く ↗</a>
         </div>
@@ -506,13 +467,13 @@
 
     <!-- タブ 4: 共通設定 -->
     <section id="tab-common" class="tab-pane" hidden>
-      <div class="card">
+      <div class="card" id="common-obs-card">
         <div class="card-head">
           <div>
-            <h2>OBS 接続・共通設定</h2>
-            <p class="hint">設定は <code>data/twitch_config.json</code> に保存されます。ファイルを直接手編集する必要はありません。</p>
+            <h2>OBS WebSocket 接続設定</h2>
+            <p class="hint">OBS の「ツール → WebSocket サーバー設定」の内容を保存します。設定は <code>data/twitch_config.json</code> に保存されます。</p>
           </div>
-          <button id="btn-common-save" type="button" class="btn btn-primary">共通設定を保存</button>
+          <button id="btn-common-obs-save" type="button" class="btn btn-primary">OBS 接続設定を保存</button>
         </div>
 
         <div class="form-grid-2">
@@ -525,18 +486,6 @@
             <input id="common-obs-password" type="password" autocomplete="off" placeholder="変更する場合のみ入力">
             <span id="common-obs-pw-status" class="hint"></span>
           </div>
-          <div class="field">
-            <label for="common-streamer-name">配信者名</label>
-            <input id="common-streamer-name" type="text" maxlength="100" placeholder="例: 配信者名">
-          </div>
-          <div class="field">
-            <label for="common-channel-name">Twitch チャンネル名</label>
-            <input id="common-channel-name" type="text" maxlength="100" placeholder="例: your_channel">
-          </div>
-          <div class="field">
-            <label for="common-youtube-handle">YouTube ハンドル</label>
-            <input id="common-youtube-handle" type="text" maxlength="100" placeholder="例: @your_channel">
-          </div>
         </div>
 
         <div class="inline-controls">
@@ -545,20 +494,48 @@
         <div id="common-obs-result" class="obs-result" hidden></div>
       </div>
 
+      <div class="card" id="common-basic-card">
+        <div class="card-head">
+          <div>
+            <h2>チャンネル・基本情報</h2>
+            <p class="hint">各ウィジェットで共通利用するチャンネル名や基本情報を保存します。</p>
+          </div>
+          <button id="btn-common-save" type="button" class="btn btn-primary">共通設定を保存</button>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="common-channel-name">Twitch チャンネル名</label>
+            <input id="common-channel-name" type="text" maxlength="100" placeholder="例: your_channel">
+            <span class="hint">コメント＆リスナー管理・スタンプ演出で利用します。</span>
+          </div>
+          <div class="field">
+            <label for="common-youtube-handle">YouTube ハンドル</label>
+            <input id="common-youtube-handle" type="text" maxlength="100" placeholder="例: @your_channel">
+            <span class="hint">コメント＆リスナー管理の YouTube コメント読取で利用します。</span>
+          </div>
+          <div class="field">
+            <label for="common-streamer-name">配信者名</label>
+            <input id="common-streamer-name" type="text" maxlength="100" placeholder="例: 配信者名">
+            <span class="hint">公開版の標準機能では現在未使用（将来の互換維持用）</span>
+          </div>
+        </div>
+      </div>
+
       <div class="card">
         <h2>各機能の詳細設定ページ</h2>
-        <p class="hint">既存の詳細設定ページもそのまま利用できます。</p>
+        <p class="hint">既存の詳細設定ページは新しいタブで開きます。</p>
         <div class="settings-links-grid">
-          <a class="link-card" href="/CommentViewer/settings.html">
-            <strong>コメント＆リスナー管理 設定</strong>
+          <a class="link-card" href="/CommentViewer/settings.html" target="_blank" rel="noopener">
+            <strong>コメント＆リスナー管理 設定 ↗</strong>
             <span>読み上げ・翻訳・リスナー台帳・配信情報</span>
           </a>
-          <a class="link-card" href="/PngTuber/settings.html">
-            <strong>PNGアバター 設定</strong>
+          <a class="link-card" href="/PngTuber/settings.html" target="_blank" rel="noopener">
+            <strong>PNGアバター 設定 ↗</strong>
             <span>アバター画像・口パクしきい値・対象マイク</span>
           </a>
-          <a class="link-card" href="/VoiceCommand/settings.html">
-            <strong>音声コマンド 設定</strong>
+          <a class="link-card" href="/VoiceCommand/settings.html" target="_blank" rel="noopener">
+            <strong>音声コマンド 設定 ↗</strong>
             <span>ウェイクワード・音量・シーン操作マッピング</span>
           </a>
         </div>

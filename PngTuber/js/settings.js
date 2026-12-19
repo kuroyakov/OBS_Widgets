@@ -701,6 +701,11 @@
         }
       }
       showBanner('設定を data/pngtuber_config.json に保存しました（サーバーへ自動反映されます）。', 'ok', 4500);
+      try {
+        const ch = new BroadcastChannel('obs_widgets_config_sync_v1');
+        ch.postMessage({ type: 'config_updated' });
+        ch.close();
+      } catch (e) {}
     } catch (e) {
       showBanner(`保存エラー: ${e.message}`, 'error');
     } finally {
