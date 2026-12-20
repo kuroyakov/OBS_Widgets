@@ -1315,7 +1315,10 @@ test('Phase 2a: Hub mode ignores shared CommentViewerObsClient events (no double
   assert.equal(h.doc.getElementById('sm-btn-intermission').disabled, false);
   assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, false);
 
+  // Phase 2c: 共有 Hub は translator-jimaku.js が所有し、StreamerMode.destroy() では切断せず beforeunload で切断される
   h.ctx.StreamerMode.destroy();
+  assert.equal(es.closed, false);
+  h.dispatchWindowEvent('beforeunload');
   assert.equal(es.closed, true);
 });
 

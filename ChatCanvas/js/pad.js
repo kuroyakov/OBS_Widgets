@@ -101,6 +101,14 @@
 
   let obs = null;
   let isConnected = false;
+  let obsTransportMode = 'pending'; // 'pending' | 'hub' | 'direct'
+  let obsTransportInitEpoch = 0;
+  let hubClient = null;
+  let hubClientStarted = false;
+  let directClientStarted = false;
+  let hubInputsEpoch = 0;
+  let hubInputsInFlightCount = 0;
+  let hubConnectedEpoch = -1;
   let rawObsInputs = [];
   let tokenModalAutoShown = false;
   let tokenApplyPending = false;
@@ -1002,8 +1010,73 @@
     });
   }
 
+  function isObsReady() {
+    if (obsTransportMode === 'hub') {
+      return Boolean(isConnected && hubClient);
+    }
+    return Boolean(isConnected && obs);
+  }
+
+  async function requestSourceScreenshot({
+    sourceName,
+    imageWidth,
+    imageHeight,
+    imageCompressionQuality
+  }) {
+    if (obsTransportMode === 'hub') {
+      const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+      const res = await doFetch('/api/obs/screenshot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_name: sourceName,
+          image_format: 'jpeg',
+          image_width: imageWidth,
+          image_height: imageHeight,
+          image_compression_quality: imageCompressionQuality
+        })
+      });
+      let parsed = null;
+      if (res && typeof res.json === 'function') {
+        try {
+          parsed = await res.json();
+        } catch (_) {
+          parsed = null;
+        }
+      }
+      if (!res || res.status === 401 || res.status === 403) {
+        const err = new Error('OBS screenshot authentication failed');
+        err.auth = true;
+        err.status = res ? res.status : 0;
+        throw err;
+      }
+      if (!res.ok || !parsed || parsed.ok !== true || !parsed.image_data) {
+        const errInfo = (parsed && parsed.error) || {};
+        const err = new Error(errInfo.message || 'スクリーンショット取得に失敗しました');
+        err.category = errInfo.category || 'http_error';
+        err.code = errInfo.obs_code || errInfo.close_code || null;
+        err.status = res.status;
+        if (errInfo.category === 'auth_failed') {
+          err.auth = true;
+        }
+        throw err;
+      }
+      return { imageData: parsed.image_data };
+    }
+    if (!obs) {
+      throw new Error('OBS に接続されていません');
+    }
+    return await obs.call('GetSourceScreenshot', {
+      sourceName,
+      imageFormat: 'jpeg',
+      imageWidth,
+      imageHeight,
+      imageCompressionQuality
+    });
+  }
+
   async function captureSourceScreenshot() {
-    if (!isConnected || !obs) {
+    if (!isObsReady()) {
       showNotice('OBS に接続されていません。', 'error');
       return;
     }
@@ -1015,6 +1088,7 @@
     if (isFetchingScreenshot || isShareBusy) return;
     isFetchingScreenshot = true;
     const mySeq = ++captureSeq;
+    const myMode = obsTransportMode;
     if (cancelActiveDrag()) {
       renderPreview();
     } else {
@@ -1022,20 +1096,19 @@
     }
 
     try {
-      const res = await obs.call('GetSourceScreenshot', {
+      const res = await requestSourceScreenshot({
         sourceName: targetSource,
-        imageFormat: 'jpeg',
         imageWidth: OBS_CONFIG.screenshotMaxWidth,
         imageHeight: OBS_CONFIG.screenshotMaxHeight,
         imageCompressionQuality: OBS_CONFIG.screenshotQuality
       });
-      if (mySeq !== captureSeq) return;
+      if (mySeq !== captureSeq || myMode !== obsTransportMode) return;
       if (!res || !res.imageData) {
         showNotice('ソースから画像を取得できませんでした（ソースが非表示または未準備の可能性があります）。', 'error');
         return;
       }
       const decodedImg = await loadImageElement(res.imageData);
-      if (mySeq !== captureSeq) return;
+      if (mySeq !== captureSeq || myMode !== obsTransportMode) return;
 
       // 下書きのみ更新する。公開中 (liveState / overlay) は一切変更しない
       cancelActiveDrag();
@@ -1324,10 +1397,15 @@
    * 注記モード（ChatCanvasAnnotate 連携・16:9 ステージ・生キャプチャ隔離）
    * ======================================================== */
   function sendAnnotateEvent(rawPayload) {
-    if (!Annotate || !isConnected || !obs) return;
+    if (!Annotate || !isObsReady()) return;
     const safePayload = Annotate.validateCustomEventPayload(rawPayload);
     if (!safePayload) return;
-    obs.call('BroadcastCustomEvent', { eventData: safePayload }).catch(() => {});
+    const reqName = 'BroadcastCustomEvent';
+    if (obsTransportMode === 'hub') {
+      hubClient.sendCommand(reqName, { eventData: safePayload }).catch(() => {});
+      return;
+    }
+    obs.call(reqName, { eventData: safePayload }).catch(() => {});
   }
 
   function syncAnnotateHistoryToOBS() {
@@ -1485,24 +1563,25 @@
     // 共有モード中または共有中は注記用ライブプレビューを取得しない
     if (padMode !== 'annotate') return;
     if (liveState && liveState.active) return;
-    if (!isConnected || !obs || !annotateBgImage) return;
+    if (!isObsReady() || !annotateBgImage) return;
     const targetSource = selectSource.value;
     if (!targetSource || isFetchingAnnotateScreenshot) return;
 
     isFetchingAnnotateScreenshot = true;
     const myPreviewSeq = ++annotatePreviewSeq;
+    const myMode = obsTransportMode;
     updateActionButtons();
 
     try {
-      const res = await obs.call('GetSourceScreenshot', {
+      const res = await requestSourceScreenshot({
         sourceName: targetSource,
-        imageFormat: 'jpeg',
         imageWidth: OBS_CONFIG.annotateScreenshotMaxWidth,
         imageHeight: OBS_CONFIG.annotateScreenshotMaxHeight,
         imageCompressionQuality: OBS_CONFIG.annotateScreenshotQuality
       });
       if (
         myPreviewSeq !== annotatePreviewSeq ||
+        myMode !== obsTransportMode ||
         padMode !== 'annotate' ||
         (liveState && liveState.active)
       ) {
@@ -2027,7 +2106,7 @@
    * ======================================================== */
   function isAuthFailure(err) {
     if (!err) return false;
-    if (err.code === 4009) return true;
+    if (err.auth === true || err.category === 'auth_failed' || err.code === 4009) return true;
     const msg = String(err.message || err).toLowerCase();
     return msg.includes('authentication') || msg.includes('password');
   }
@@ -2075,11 +2154,98 @@
     }
   }
 
+  function maybeStartAnnotatePreviewAfterConnect() {
+    if (
+      padMode === 'annotate' &&
+      Annotate &&
+      annotateHistory &&
+      Annotate.shouldRunAnnotateAutoSync({
+        padMode,
+        liveActive: Boolean(liveState && liveState.active),
+        isAutoSyncEnabled,
+        documentHidden: document.hidden,
+        isDrawing: isAnnotateDrawing,
+        historyCount: annotateHistory.count(),
+        isConnected,
+        hasSource: Boolean(selectSource.value),
+        isFetchingScreenshot: isFetchingAnnotateScreenshot
+      })
+    ) {
+      fetchAnnotatePreviewScreenshot();
+    }
+  }
+
+  async function syncHubInputs() {
+    if (obsTransportMode !== 'hub' || !hubClient || !isConnected) return;
+    // ST-3: await 開始前に epoch 採番し、inFlight カウンタは接続状態と独立管理する
+    const myInputsEpoch = ++hubInputsEpoch;
+    const myServerEpoch = hubClient.serverEpoch;
+    hubInputsInFlightCount += 1;
+    try {
+      const res = await hubClient.sendCommand('GetInputList', {});
+      if (
+        myInputsEpoch !== hubInputsEpoch ||
+        obsTransportMode !== 'hub' ||
+        !hubClient ||
+        !isConnected ||
+        (myServerEpoch !== hubClient.serverEpoch && res && !res.stale)
+      ) {
+        return;
+      }
+      if (res && res.ok && res.data && Array.isArray(res.data.inputs)) {
+        populateSourceDropdown(res.data.inputs);
+      }
+    } catch (_) {
+      // 次回再接続時に再取得する
+    } finally {
+      hubInputsInFlightCount = Math.max(0, hubInputsInFlightCount - 1);
+    }
+  }
+
+  function applyHubConnectedState(epoch) {
+    const wasConnected = isConnected;
+    const epochChanged = Number.isInteger(epoch) && epoch !== hubConnectedEpoch;
+    if (Number.isInteger(epoch)) {
+      hubConnectedEpoch = epoch;
+    }
+    isConnected = true;
+    tokenApplyPending = false;
+    tokenModalAutoShown = false;
+    closeTokenModal();
+    statusPill.textContent = '接続完了';
+    statusPill.className = 'connected';
+    updateActionButtons();
+    if (!wasConnected || epochChanged) {
+      syncHubInputs();
+      maybeStartAnnotatePreviewAfterConnect();
+    }
+  }
+
+  function applyHubDisconnectedState(nextState, errInfo) {
+    isConnected = false;
+    hubInputsEpoch += 1;
+    if (nextState === 'config_corrupt') {
+      statusPill.textContent = '設定破損';
+    } else if (nextState === 'auth_failed') {
+      statusPill.textContent = '認証エラー';
+    } else {
+      statusPill.textContent = '切断 (再接続中)';
+    }
+    statusPill.className = '';
+    updateActionButtons();
+    if (nextState === 'auth_failed') {
+      maybeShowTokenModalOnFailure({ code: 4009, category: 'auth_failed', message: 'authentication failed' });
+    } else if (errInfo && errInfo.category === 'unauthorized') {
+      maybeShowTokenModalOnFailure({ auth: true, message: errInfo.message || 'unauthorized' });
+    }
+  }
+
   const obsClient = window.OBSWidgetsClient.createManagedObsClient({
     addresses: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_FALLBACK_ADDRESSES) || [OBS_CONFIG.address],
     password: OBS_CONFIG.password,
     reconnectDelayMs: 3000,
     onConnected: async (connectedObs) => {
+      if (obsTransportMode !== 'direct') return;
       obs = connectedObs;
       isConnected = true;
       tokenApplyPending = false;
@@ -2090,34 +2256,96 @@
       updateActionButtons();
 
       const res = await obs.call('GetInputList').catch(() => null);
+      if (obsTransportMode !== 'direct' || !isConnected) return;
       if (res && Array.isArray(res.inputs)) {
         populateSourceDropdown(res.inputs);
       }
-      if (
-        padMode === 'annotate' &&
-        Annotate &&
-        annotateHistory &&
-        Annotate.shouldRunAnnotateAutoSync({
-          padMode,
-          liveActive: Boolean(liveState && liveState.active),
-          isAutoSyncEnabled,
-          documentHidden: document.hidden,
-          isDrawing: isAnnotateDrawing,
-          historyCount: annotateHistory.count(),
-          isConnected,
-          hasSource: Boolean(selectSource.value),
-          isFetchingScreenshot: isFetchingAnnotateScreenshot
-        })
-      ) {
-        fetchAnnotatePreviewScreenshot();
-      }
+      maybeStartAnnotatePreviewAfterConnect();
     },
     onDisconnected: (err) => {
+      if (obsTransportMode !== 'direct') return;
       isConnected = false;
       statusPill.textContent = '切断 (再接続中)';
       statusPill.className = '';
       updateActionButtons();
       maybeShowTokenModalOnFailure(err);
+    }
+  });
+
+  function startDirectObsClient() {
+    if (directClientStarted) return;
+    obsTransportMode = 'direct';
+    directClientStarted = true;
+    obsClient.connect();
+  }
+
+  function startHubObsClient() {
+    if (hubClientStarted) return;
+    const hubApi = window.OBSWidgetsHubClient;
+    if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
+      startDirectObsClient();
+      return;
+    }
+    obsTransportMode = 'hub';
+    hubClientStarted = true;
+    const hc = hubApi.createObsHubClient({
+      events: [],
+      onSnapshot: (snap) => {
+        if (hubClient !== hc || obsTransportMode !== 'hub') return;
+        const ui = typeof hc.getUiState === 'function' ? hc.getUiState() : null;
+        const snapState = snap && snap.state;
+        if (snapState === 'connected' && (!ui || ui.transportConnected !== false)) {
+          applyHubConnectedState(snap.epoch);
+        } else {
+          applyHubDisconnectedState(snapState, snap && snap.last_error);
+        }
+      },
+      onStateChange: (nextState, meta) => {
+        if (hubClient !== hc || obsTransportMode !== 'hub') return;
+        const ui = typeof hc.getUiState === 'function' ? hc.getUiState() : null;
+        if (nextState === 'connected' && (!ui || ui.transportConnected !== false)) {
+          const ep = meta && meta.snapshot && Number.isInteger(meta.snapshot.epoch)
+            ? meta.snapshot.epoch
+            : hc.serverEpoch;
+          applyHubConnectedState(ep);
+        } else {
+          applyHubDisconnectedState(nextState, meta && meta.error);
+        }
+      },
+      onUiStateChange: (ui) => {
+        if (hubClient !== hc || obsTransportMode !== 'hub') return;
+        if (!ui.hubConnected && isConnected) {
+          applyHubDisconnectedState(ui.hubState, ui.lastError);
+        }
+      },
+      onFallback: (info) => {
+        const reason = (info && info.reason) || 'unknown';
+        const detail = info && info.message ? `: ${info.message}` : '';
+        try {
+          console.warn(`[ChatCanvas Pad] OBS Hub fallback (${reason})${detail}`);
+        } catch (_) {}
+        if (info && info.recoverable === false) {
+          if (hubClient === hc) {
+            hc.disconnect();
+            hubClient = null;
+          }
+          if (reason === 'unauthorized') {
+            maybeShowTokenModalOnFailure({ auth: true, message: 'unauthorized' });
+          }
+          startDirectObsClient();
+        }
+      }
+    });
+    hubClient = hc;
+    hc.connect();
+  }
+
+  window.addEventListener('beforeunload', () => {
+    obsTransportInitEpoch += 1;
+    hubInputsEpoch += 1;
+    if (hubClient && typeof hubClient.disconnect === 'function') {
+      try { hubClient.disconnect(); } catch (_) {}
+      hubClient = null;
     }
   });
 
@@ -2152,7 +2380,12 @@
       }
       tokenApplyPending = true;
       closeTokenModal();
-      obsClient.connect();
+      if (obsTransportMode === 'hub' && hubClient) {
+        hubClient.disconnect();
+        hubClient.connect();
+      } else {
+        obsClient.connect();
+      }
     });
   }
 
@@ -2206,8 +2439,40 @@
     }
   });
 
-  // 初期化: サーバーの公開状態を取得し、OBS へ接続する（共有モードでは自動キャプチャを行わない）
+  // 初期化: サーバーの公開状態を取得し、OBS Hub (既定 ON) または直接接続へ接続する
+  // (?obs_hub=0 / obs_hub_enabled: false / 非回復フォールバック時のみ旧直接接続へ切り戻し)
   renderPreview();
   fetchServerShareState();
-  obsClient.connect();
+
+  const hubApi = window.OBSWidgetsHubClient;
+  const hasHubClient = Boolean(
+    hubApi &&
+    typeof hubApi.createObsHubClient === 'function' &&
+    typeof hubApi.resolveObsHubEnabled === 'function'
+  );
+  const explicitHubOptIn = hasHubClient ? hubApi.resolveObsHubEnabled({ defaultEnabled: null }) : false;
+  const env = window.OBSWidgetsEnv || {};
+
+  if (!hasHubClient || explicitHubOptIn === false) {
+    startDirectObsClient();
+  } else if (explicitHubOptIn === true) {
+    startHubObsClient();
+  } else if (env.configReady && typeof env.configReady.then === 'function') {
+    const initEpoch = ++obsTransportInitEpoch;
+    env.configReady
+      .then((sData) => {
+        if (initEpoch !== obsTransportInitEpoch) return;
+        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
+          startHubObsClient();
+        } else {
+          startDirectObsClient();
+        }
+      })
+      .catch(() => {
+        if (initEpoch !== obsTransportInitEpoch) return;
+        startHubObsClient();
+      });
+  } else {
+    startHubObsClient();
+  }
 })();

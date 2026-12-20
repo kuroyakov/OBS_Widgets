@@ -28,6 +28,8 @@
     obsTransportMode: 'pending', // 'pending' | 'hub' | 'direct'
     obsTransportInitEpoch: 0,
     hubClient: null,
+    hubClientBorrowed: false,
+    hubClientUnsub: null,
     hubClientStarted: false,
     obsConnected: false,
     obsGen: 0,
@@ -875,6 +877,96 @@
 
   function activateHubMode() {
     if (state.hubClientStarted) return;
+    const sharedHub = (typeof window !== 'undefined' && window.CommentViewerSharedHub) || null;
+    if (
+      sharedHub &&
+      typeof sharedHub.isActive === 'function' &&
+      sharedHub.isActive() &&
+      sharedHub.client &&
+      typeof sharedHub.subscribe === 'function'
+    ) {
+      state.obsTransportMode = 'hub';
+      state.hubClientStarted = true;
+      const hc = sharedHub.client;
+      state.hubClient = hc;
+      state.hubClientBorrowed = true;
+      state.hubClientUnsub = sharedHub.subscribe({
+        onSnapshot: (snap) => {
+          if (state.hubClient !== hc || state.obsTransportMode !== 'hub') return;
+          handleHubSnapshot(snap);
+        },
+        onStateChange: (nextState, meta) => {
+          if (state.hubClient !== hc || state.obsTransportMode !== 'hub') return;
+          if (nextState !== 'connected') {
+            handleObsDisconnectedInternal();
+          } else if (!meta || !meta.snapshot) {
+            if (!state.obsConnected) {
+              state.obsGen += 1;
+              state.obsConnected = true;
+              startObsResyncTimer(state.obsGen);
+              renderObsHeader();
+            }
+            syncObsStatus(state.obsGen);
+          }
+        },
+        onUiStateChange: (ui) => {
+          if (state.hubClient !== hc || state.obsTransportMode !== 'hub') return;
+          if (!ui.sseConnected && state.obsConnected) {
+            handleObsDisconnectedInternal();
+          }
+        },
+        onSceneChanged: (data) => {
+          if (state.hubClient !== hc || state.obsTransportMode !== 'hub' || !state.obsConnected) return;
+          if (data && typeof data.scene_name === 'string') {
+            state.currentScene = data.scene_name;
+            renderObsHeader();
+          }
+        },
+        onSceneListChanged: (data) => {
+          if (state.hubClient !== hc || state.obsTransportMode !== 'hub' || !state.obsConnected) return;
+          if (data && Array.isArray(data.scenes)) {
+            state.availableScenes = data.scenes.filter(s => typeof s === 'string' && s);
+            updateIntermissionUi();
+          }
+          syncObsStatus(state.obsGen);
+        },
+        onStreamStateChanged: (data) => {
+          if (state.hubClient !== hc || state.obsTransportMode !== 'hub' || !state.obsConnected) return;
+          const active = Boolean(data && data.active);
+          state.isStreaming = active;
+          if (active) {
+            state.streamDurationMs = 0;
+            state.streamDurationSyncedAt = Date.now();
+            startElapsedTimer();
+          } else {
+            state.streamDurationMs = 0;
+            state.streamDurationSyncedAt = 0;
+            state.healthWarnText = '';
+            stopElapsedTimer();
+          }
+          renderObsHeader();
+          syncObsStatus(state.obsGen);
+        },
+        onFallback: (info) => {
+          if (info && info.recoverable === false) {
+            if (typeof state.hubClientUnsub === 'function') {
+              try { state.hubClientUnsub(); } catch (_) {}
+              state.hubClientUnsub = null;
+            }
+            if (state.hubClient === hc) state.hubClient = null;
+            state.hubClientBorrowed = false;
+            handleObsDisconnectedInternal();
+            activateDirectMode();
+          }
+        }
+      });
+      const existingSnap = typeof sharedHub.getLastSnapshot === 'function' ? sharedHub.getLastSnapshot() : null;
+      if (existingSnap) {
+        handleHubSnapshot(existingSnap);
+      }
+      return;
+    }
+
     const hubApi = window.OBSWidgetsHubClient;
     if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
       activateDirectMode();
@@ -882,6 +974,8 @@
     }
     state.obsTransportMode = 'hub';
     state.hubClientStarted = true;
+    state.hubClientBorrowed = false;
+    state.hubClientUnsub = null;
     const hc = hubApi.createObsHubClient({
       events: ['scene_changed', 'scene_list_changed', 'stream_state_changed'],
       onSnapshot: (snap) => {
@@ -1252,10 +1346,15 @@
     stopObsResyncTimer();
     stopAwayPolling();
     resetIntermissionConfirm();
-    if (state.hubClient && typeof state.hubClient.disconnect === 'function') {
-      try { state.hubClient.disconnect(); } catch (_) {}
-      state.hubClient = null;
+    if (typeof state.hubClientUnsub === 'function') {
+      try { state.hubClientUnsub(); } catch (_) {}
+      state.hubClientUnsub = null;
     }
+    if (state.hubClient && !state.hubClientBorrowed && typeof state.hubClient.disconnect === 'function') {
+      try { state.hubClient.disconnect(); } catch (_) {}
+    }
+    state.hubClient = null;
+    state.hubClientBorrowed = false;
   }
 
   // 公開フック API

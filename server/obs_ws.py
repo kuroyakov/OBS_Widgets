@@ -49,6 +49,18 @@ EVENT_SUBSCRIPTION_ALL_LOW_VOLUME = (
 )
 EVENT_SUBSCRIPTION_INPUT_VOLUME_METERS = 1 << 16  # 65536: 高頻度 InputVolumeMeters
 
+# obs-websocket v5 RequestBatch executionType 定数
+REQUEST_BATCH_EXECUTION_NONE = -1
+REQUEST_BATCH_EXECUTION_SERIAL_REALTIME = 0
+REQUEST_BATCH_EXECUTION_SERIAL_FRAME = 1
+REQUEST_BATCH_EXECUTION_PARALLEL = 2
+VALID_REQUEST_BATCH_EXECUTION_TYPES = frozenset({
+    REQUEST_BATCH_EXECUTION_NONE,
+    REQUEST_BATCH_EXECUTION_SERIAL_REALTIME,
+    REQUEST_BATCH_EXECUTION_SERIAL_FRAME,
+    REQUEST_BATCH_EXECUTION_PARALLEL,
+})
+
 
 class ObsWsError(Exception):
     def __init__(self, message, *, code=None, comment="", close_code=None):
@@ -337,6 +349,88 @@ class ObsWebSocketClient:
             },
         })
         return request_id
+
+    def _normalize_batch_requests(self, requests, execution_type):
+        if not isinstance(requests, (list, tuple)) or not requests:
+            raise ValueError("requests は空でないリストで指定してください")
+        if isinstance(execution_type, bool) or not isinstance(execution_type, int):
+            raise ValueError("execution_type は整数で指定してください")
+        if execution_type not in VALID_REQUEST_BATCH_EXECUTION_TYPES:
+            raise ValueError(f"サポートされていない execution_type です: {execution_type}")
+        normalized = []
+        for idx, item in enumerate(requests):
+            if not isinstance(item, dict):
+                raise ValueError(f"requests[{idx}] は dict である必要があります")
+            req_type = item.get("requestType")
+            if not isinstance(req_type, str) or not req_type.strip():
+                raise ValueError(f"requests[{idx}].requestType は空でない文字列である必要があります")
+            entry = {"requestType": req_type.strip()}
+            req_id = item.get("requestId")
+            if isinstance(req_id, str) and req_id.strip():
+                entry["requestId"] = req_id.strip()
+            req_data = item.get("requestData")
+            if req_data is not None:
+                if not isinstance(req_data, dict):
+                    raise ValueError(f"requests[{idx}].requestData は dict である必要があります")
+                entry["requestData"] = req_data
+            normalized.append(entry)
+        return normalized
+
+    def send_request_batch_async(
+        self,
+        requests,
+        *,
+        halt_on_failure=False,
+        execution_type=REQUEST_BATCH_EXECUTION_SERIAL_REALTIME,
+        request_id=None,
+    ):
+        """op=8 RequestBatch フレームのみを送信して requestId を返す（op=9 応答はリーダースレッドが受信）。"""
+        normalized = self._normalize_batch_requests(requests, execution_type)
+        with self._sock_lock:
+            if self._sock is None:
+                raise ObsWsError("未接続です")
+            if request_id is None:
+                self._request_seq += 1
+                request_id = f"muse-batch-{self._request_seq}"
+        self._send_message({
+            "op": 8,
+            "d": {
+                "requestId": request_id,
+                "haltOnFailure": bool(halt_on_failure),
+                "executionType": execution_type,
+                "requests": normalized,
+            },
+        })
+        return request_id
+
+    def request_batch(
+        self,
+        requests,
+        *,
+        halt_on_failure=False,
+        execution_type=REQUEST_BATCH_EXECUTION_SERIAL_REALTIME,
+    ):
+        """op=8 RequestBatch を送信し、対応する op=9 RequestBatchResponse の results を返す。"""
+        request_id = self.send_request_batch_async(
+            requests,
+            halt_on_failure=halt_on_failure,
+            execution_type=execution_type,
+        )
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ObsWsError("RequestBatch 応答がタイムアウトしました")
+            message = self.poll_message(timeout=remaining)
+            if message is None:
+                raise ObsWsError("RequestBatch 応答がタイムアウトしました")
+            if message.get("op") != 9:
+                continue
+            data = message.get("d") or {}
+            if data.get("requestId") != request_id:
+                continue
+            results = data.get("results")
+            return results if isinstance(results, list) else []
 
     def request(self, request_type, request_data=None):
         if self._sock is None:

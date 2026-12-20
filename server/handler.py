@@ -101,17 +101,21 @@ except ImportError as e:
 
 try:
     from .obs_hub import (
+        ALLOWED_BATCH_EXECUTION_TYPES as _ALLOWED_BATCH_EXECUTION_TYPES,
         ALLOWED_HUB_COMMANDS as _ALLOWED_HUB_COMMANDS,
         DEFAULT_COMMAND_TIMEOUT_MS as _DEFAULT_HUB_COMMAND_TIMEOUT_MS,
         MAX_COMMAND_TIMEOUT_MS as _MAX_HUB_COMMAND_TIMEOUT_MS,
+        MAX_HUB_BATCH_REQUESTS as _MAX_HUB_BATCH_REQUESTS,
         MIN_COMMAND_TIMEOUT_MS as _MIN_HUB_COMMAND_TIMEOUT_MS,
         OBS_HUB_HEARTBEAT_SEC as _OBS_HUB_HEARTBEAT_SEC,
         ObsHubCommandError as _ObsHubCommandError,
+        classify_obs_error as _classify_obs_error,
         make_hub_error as _make_hub_error,
         start_obs_hub as _start_obs_hub,
         stop_obs_hub as _stop_obs_hub,
         get_obs_hub_snapshot as _get_obs_hub_snapshot,
         send_obs_hub_command as _send_obs_hub_command,
+        send_obs_hub_batch as _send_obs_hub_batch,
         request_obs_hub_reconnect as _request_obs_hub_reconnect,
         notify_obs_hub_config_changed as _notify_obs_hub_config_changed,
         open_obs_hub_stream as _open_obs_hub_stream,
@@ -129,17 +133,21 @@ except ImportError as e:
             f" (OBS Hub API は無効化されます): {e}",
             file=sys.stderr,
         )
+    _ALLOWED_BATCH_EXECUTION_TYPES = frozenset({-1, 0, 1, 2})
     _ALLOWED_HUB_COMMANDS = frozenset()
     _DEFAULT_HUB_COMMAND_TIMEOUT_MS = 4000
     _MAX_HUB_COMMAND_TIMEOUT_MS = 15000
+    _MAX_HUB_BATCH_REQUESTS = 32
     _MIN_HUB_COMMAND_TIMEOUT_MS = 500
     _OBS_HUB_HEARTBEAT_SEC = 15.0
     _ObsHubCommandError = Exception
+    _classify_obs_error = None
     _make_hub_error = None
     _start_obs_hub = None
     _stop_obs_hub = None
     _get_obs_hub_snapshot = None
     _send_obs_hub_command = None
+    _send_obs_hub_batch = None
     _request_obs_hub_reconnect = None
     _notify_obs_hub_config_changed = None
     _open_obs_hub_stream = None
@@ -149,6 +157,19 @@ except ImportError as e:
     _is_obs_hub_running = None
     _is_obs_hub_stopped = None
     _OBS_HUB_ENABLED = False
+
+# OBS スクリーンショット単発 API (POST /api/obs/screenshot, Issue #208 Phase 2c-Public)
+# Hub 汎用キューを占有させず独立単発 ObsWebSocketClient で実行し、サイズ・品質・同時実行数を制限する。
+_OBS_SCREENSHOT_ALLOWED_FORMATS = frozenset({"jpeg", "png"})
+_OBS_SCREENSHOT_MAX_WIDTH = 1920
+_OBS_SCREENSHOT_MAX_HEIGHT = 1080
+_OBS_SCREENSHOT_MIN_QUALITY = 1
+_OBS_SCREENSHOT_MAX_QUALITY = 100
+_OBS_SCREENSHOT_DEFAULT_TIMEOUT_MS = 4000
+_OBS_SCREENSHOT_MIN_TIMEOUT_MS = 500
+_OBS_SCREENSHOT_MAX_TIMEOUT_MS = 10000
+_OBS_SCREENSHOT_MAX_CONCURRENT = 2
+_obs_screenshot_semaphore = threading.BoundedSemaphore(_OBS_SCREENSHOT_MAX_CONCURRENT)
 
 # OBS 接続状態プローブ API (GET /api/obs/status, Issue #184) のキャッシュ・singleflight
 _OBS_STATUS_CACHE_TTL_SEC = 20.0
@@ -3672,6 +3693,530 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "sources": sources,
         })
 
+    def _build_hub_error_dict(self, category, retryable=False, obs_code=None, message=None):
+        if _make_hub_error is not None:
+            return _make_hub_error(
+                category,
+                retryable=retryable,
+                obs_code=obs_code,
+                message=message,
+            )
+        return {
+            "category": category,
+            "retryable": bool(retryable),
+            "obs_code": obs_code,
+            "close_code": None,
+            "message": message or category,
+        }
+
+    def _get_current_hub_epoch(self):
+        if _OBS_HUB_ENABLED and _get_obs_hub_snapshot is not None:
+            try:
+                snap = _get_obs_hub_snapshot()
+                if isinstance(snap, dict) and isinstance(snap.get("epoch"), int):
+                    return snap["epoch"]
+            except Exception:
+                return 0
+        return 0
+
+    def _handle_obs_hub_batch(self, json_valid, req_data):
+        """POST /api/obs/hub/batch: 全要素ホワイトリスト検証付きで op=8 RequestBatch を実行する。"""
+        if not self._require_obs_hub_access(close_on_reject=True):
+            return
+        cur_epoch = self._get_current_hub_epoch()
+
+        if not json_valid or not isinstance(req_data, dict):
+            self.send_json(
+                {
+                    "ok": False,
+                    "epoch": cur_epoch,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message="リクエストボディは有効な JSON オブジェクトである必要があります。",
+                    ),
+                },
+                400,
+            )
+            return
+
+        raw_requests = req_data.get("requests")
+        if not isinstance(raw_requests, list) or len(raw_requests) == 0:
+            self.send_json(
+                {
+                    "ok": False,
+                    "epoch": cur_epoch,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message="requests は 1 件以上の配列で指定してください。",
+                    ),
+                },
+                400,
+            )
+            return
+        if len(raw_requests) > _MAX_HUB_BATCH_REQUESTS:
+            self.send_json(
+                {
+                    "ok": False,
+                    "epoch": cur_epoch,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message=f"requests は最大 {_MAX_HUB_BATCH_REQUESTS} 件までです。",
+                    ),
+                },
+                400,
+            )
+            return
+
+        # 全要素の事前検証（1 件でもホワイトリスト外なら全体 403・副作用ゼロ）
+        first_invalid_msg = None
+        forbidden_found = False
+        for idx, item in enumerate(raw_requests):
+            if not isinstance(item, dict):
+                if first_invalid_msg is None:
+                    first_invalid_msg = f"requests[{idx}] は JSON オブジェクトである必要があります。"
+                continue
+            raw_type = item.get("request_type")
+            if not isinstance(raw_type, str) or not raw_type.strip():
+                if first_invalid_msg is None:
+                    first_invalid_msg = f"requests[{idx}].request_type は空でない文字列で指定してください。"
+                continue
+            req_type = raw_type.strip()
+            if req_type not in _ALLOWED_HUB_COMMANDS:
+                forbidden_found = True
+                continue
+            if "request_data" in item and not isinstance(item["request_data"], dict):
+                if first_invalid_msg is None:
+                    first_invalid_msg = f"requests[{idx}].request_data は JSON オブジェクトで指定してください。"
+                continue
+            if "request_id" in item and item["request_id"] is not None:
+                raw_id = item["request_id"]
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    if first_invalid_msg is None:
+                        first_invalid_msg = f"requests[{idx}].request_id は空でない文字列で指定してください。"
+                    continue
+
+        if forbidden_found:
+            self.close_connection = True
+            self.send_json(
+                {
+                    "ok": False,
+                    "epoch": cur_epoch,
+                    "error": self._build_hub_error_dict("forbidden_command", retryable=False),
+                },
+                403,
+            )
+            return
+        if first_invalid_msg is not None:
+            self.send_json(
+                {
+                    "ok": False,
+                    "epoch": cur_epoch,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message=first_invalid_msg,
+                    ),
+                },
+                400,
+            )
+            return
+
+        halt_on_failure = False
+        if "halt_on_failure" in req_data:
+            if not isinstance(req_data["halt_on_failure"], bool):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": self._build_hub_error_dict(
+                            "invalid_request",
+                            retryable=False,
+                            message="halt_on_failure は真偽値で指定してください。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            halt_on_failure = req_data["halt_on_failure"]
+
+        execution_type = 0
+        if "execution_type" in req_data:
+            raw_exec = req_data["execution_type"]
+            if (
+                isinstance(raw_exec, bool)
+                or not isinstance(raw_exec, int)
+                or raw_exec not in _ALLOWED_BATCH_EXECUTION_TYPES
+            ):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": self._build_hub_error_dict(
+                            "invalid_request",
+                            retryable=False,
+                            message="execution_type が不正です。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            execution_type = raw_exec
+
+        timeout_ms = _DEFAULT_HUB_COMMAND_TIMEOUT_MS
+        if "timeout_ms" in req_data:
+            raw_timeout = req_data["timeout_ms"]
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or not math.isfinite(raw_timeout)
+            ):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": self._build_hub_error_dict(
+                            "invalid_request",
+                            retryable=False,
+                            message="timeout_ms は有限な数値で指定してください。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            timeout_ms = max(
+                _MIN_HUB_COMMAND_TIMEOUT_MS,
+                min(_MAX_HUB_COMMAND_TIMEOUT_MS, float(raw_timeout)),
+            )
+
+        if not _OBS_HUB_ENABLED or _send_obs_hub_batch is None:
+            self.send_json(
+                {
+                    "ok": False,
+                    "epoch": cur_epoch,
+                    "error": self._build_hub_error_dict("hub_disconnected", retryable=True),
+                },
+                503,
+            )
+            return
+
+        try:
+            batch_epoch, batch_results = _send_obs_hub_batch(
+                raw_requests,
+                halt_on_failure=halt_on_failure,
+                execution_type=execution_type,
+                timeout=timeout_ms / 1000.0,
+            )
+            self.send_json({"ok": True, "epoch": batch_epoch, "results": batch_results}, 200)
+        except _ObsHubCommandError as exc:
+            err_epoch = exc.epoch if isinstance(getattr(exc, "epoch", None), int) else cur_epoch
+            cat = exc.category
+            if cat == "invalid_request":
+                status_code = 400
+            elif cat == "forbidden_command":
+                self.close_connection = True
+                status_code = 403
+            elif cat == "timeout":
+                status_code = 504
+            elif cat in ("obs_transient", "obs_permanent"):
+                status_code = 200
+            else:
+                status_code = 503
+            self.send_json(
+                {"ok": False, "epoch": err_epoch, "error": exc.error_info},
+                status_code,
+            )
+        except Exception:
+            self.send_json(
+                {
+                    "ok": False,
+                    "epoch": cur_epoch,
+                    "error": self._build_hub_error_dict("hub_disconnected", retryable=True),
+                },
+                503,
+            )
+
+    def _handle_obs_screenshot(self, json_valid, req_data):
+        """POST /api/obs/screenshot: Hub キュー非占有の独立単発接続で GetSourceScreenshot を実行する。"""
+        if not self._require_obs_hub_access(close_on_reject=True):
+            return
+
+        if not json_valid or not isinstance(req_data, dict):
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message="リクエストボディは有効な JSON オブジェクトである必要があります。",
+                    ),
+                },
+                400,
+            )
+            return
+
+        raw_source = req_data.get("source_name")
+        if not isinstance(raw_source, str) or not raw_source.strip():
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message="source_name は空でない文字列で指定してください。",
+                    ),
+                },
+                400,
+            )
+            return
+        source_name = raw_source.strip()
+
+        image_format = "jpeg"
+        if "image_format" in req_data and req_data["image_format"] is not None:
+            raw_fmt = req_data["image_format"]
+            if not isinstance(raw_fmt, str) or not raw_fmt.strip():
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": self._build_hub_error_dict(
+                            "invalid_request",
+                            retryable=False,
+                            message="image_format は jpeg または png で指定してください。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            fmt_norm = raw_fmt.strip().lower()
+            if fmt_norm not in _OBS_SCREENSHOT_ALLOWED_FORMATS:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": self._build_hub_error_dict(
+                            "invalid_request",
+                            retryable=False,
+                            message="image_format は jpeg または png で指定してください。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            image_format = fmt_norm
+
+        def _parse_positive_clamped(key, max_val):
+            if key not in req_data or req_data[key] is None:
+                return True, None
+            raw_v = req_data[key]
+            if (
+                isinstance(raw_v, bool)
+                or not isinstance(raw_v, (int, float))
+                or not math.isfinite(raw_v)
+                or raw_v <= 0
+            ):
+                return False, None
+            return True, max(1, min(max_val, int(round(raw_v))))
+
+        ok_w, image_width = _parse_positive_clamped("image_width", _OBS_SCREENSHOT_MAX_WIDTH)
+        if not ok_w:
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message="image_width は正の有限な数値で指定してください。",
+                    ),
+                },
+                400,
+            )
+            return
+
+        ok_h, image_height = _parse_positive_clamped("image_height", _OBS_SCREENSHOT_MAX_HEIGHT)
+        if not ok_h:
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": self._build_hub_error_dict(
+                        "invalid_request",
+                        retryable=False,
+                        message="image_height は正の有限な数値で指定してください。",
+                    ),
+                },
+                400,
+            )
+            return
+
+        image_quality = None
+        if "image_compression_quality" in req_data and req_data["image_compression_quality"] is not None:
+            raw_q = req_data["image_compression_quality"]
+            if (
+                isinstance(raw_q, bool)
+                or not isinstance(raw_q, (int, float))
+                or not math.isfinite(raw_q)
+            ):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": self._build_hub_error_dict(
+                            "invalid_request",
+                            retryable=False,
+                            message="image_compression_quality は有限な数値で指定してください。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            image_quality = max(
+                _OBS_SCREENSHOT_MIN_QUALITY,
+                min(_OBS_SCREENSHOT_MAX_QUALITY, int(round(raw_q))),
+            )
+
+        timeout_ms = _OBS_SCREENSHOT_DEFAULT_TIMEOUT_MS
+        if "timeout_ms" in req_data and req_data["timeout_ms"] is not None:
+            raw_t = req_data["timeout_ms"]
+            if (
+                isinstance(raw_t, bool)
+                or not isinstance(raw_t, (int, float))
+                or not math.isfinite(raw_t)
+            ):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": self._build_hub_error_dict(
+                            "invalid_request",
+                            retryable=False,
+                            message="timeout_ms は有限な数値で指定してください。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            timeout_ms = max(
+                _OBS_SCREENSHOT_MIN_TIMEOUT_MS,
+                min(_OBS_SCREENSHOT_MAX_TIMEOUT_MS, float(raw_t)),
+            )
+
+        # ST-2: 設定ファイル破損時は OBS へ接続せず停止する
+        cfg_status = get_twitch_config_status()
+        if isinstance(cfg_status, dict) and cfg_status.get("status") == "corrupt":
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": self._build_hub_error_dict("config_corrupt", retryable=False),
+                },
+                503,
+            )
+            return
+
+        if not _OBS_WS_CLIENT_ENABLED or _ObsWebSocketClient is None:
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": self._build_hub_error_dict(
+                        "unavailable",
+                        retryable=False,
+                        message="OBS スクリーンショットモジュールが利用できません。",
+                    ),
+                },
+                503,
+            )
+            return
+
+        if not _obs_screenshot_semaphore.acquire(blocking=False):
+            body = json.dumps(
+                {
+                    "ok": False,
+                    "error": self._build_hub_error_dict(
+                        "screenshot_busy",
+                        retryable=True,
+                        message="スクリーンショット取得が混雑しています。しばらくして再試行してください。",
+                    ),
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            try:
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        try:
+            config = load_twitch_config()
+            if not isinstance(config, dict):
+                config = {}
+            raw_host = config.get("obs_ws_host")
+            host = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else OBS_WS_UPSTREAM_HOST
+            try:
+                port = validate_obs_ws_port(config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT))
+            except Exception:
+                port = OBS_WS_UPSTREAM_PORT
+            password = config.get("obs_password", "") or read_env_local_obs_password()
+
+            req_payload = {
+                "sourceName": source_name,
+                "imageFormat": image_format,
+            }
+            if image_width is not None:
+                req_payload["imageWidth"] = image_width
+            if image_height is not None:
+                req_payload["imageHeight"] = image_height
+            if image_quality is not None:
+                req_payload["imageCompressionQuality"] = image_quality
+
+            with _ObsWebSocketClient(
+                host=host,
+                port=port,
+                password=password,
+                timeout=timeout_ms / 1000.0,
+            ) as client:
+                data = client.request("GetSourceScreenshot", req_payload)
+
+            image_data = data.get("imageData") if isinstance(data, dict) else None
+            if not isinstance(image_data, str) or not image_data:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": self._build_hub_error_dict(
+                            "obs_transient",
+                            retryable=True,
+                            message="ソースから画像を取得できませんでした。",
+                        ),
+                    },
+                    200,
+                )
+                return
+
+            self.send_json(
+                {
+                    "ok": True,
+                    "image_data": image_data,
+                    "image_format": image_format,
+                },
+                200,
+            )
+        except Exception as exc:
+            if _classify_obs_error is not None:
+                err_info = _classify_obs_error(exc, is_request=True)
+            else:
+                err_info = self._build_hub_error_dict("not_running", retryable=True)
+            cat = err_info.get("category")
+            if cat == "timeout":
+                status_code = 504
+            elif cat in ("obs_transient", "obs_permanent"):
+                status_code = 200
+            else:
+                status_code = 503
+            self.send_json({"ok": False, "error": err_info}, status_code)
+        finally:
+            _obs_screenshot_semaphore.release()
+
     @classmethod
     def _obs_status_from_hub_snapshot(cls, expected_port):
         """稼働中 OBS Hub のスナップショットが確定状態なら /api/obs/status 応答辞書を返す。
@@ -4190,6 +4735,18 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     },
                     503,
                 )
+            return
+
+        # 0-OBS-HUB-BATCH. OBS WebSocket Hub バッチ API (Issue #208 Phase 2c-Public):
+        #   全要素ホワイトリスト検証・件数上限・halt_on_failure 対応（副作用ゼロ拒否）。
+        if parsed.path == "/api/obs/hub/batch":
+            self._handle_obs_hub_batch(json_valid, req_data)
+            return
+
+        # 0-OBS-SCREENSHOT. OBS 単発スクリーンショット API (Issue #208 Phase 2c-Public):
+        #   Hub 汎用キュー非占有の独立接続・サイズ/品質上限クランプ・同時実行制限。
+        if parsed.path == "/api/obs/screenshot":
+            self._handle_obs_screenshot(json_valid, req_data)
             return
 
         # 0-EXT. 外部連携の認証情報保存・疎通確認 API (Issue #155):
