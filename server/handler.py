@@ -3674,7 +3674,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
     @classmethod
     def _obs_status_from_hub_snapshot(cls, expected_port):
-        """稼働中 OBS Hub のスナップショットが確定状態なら /api/obs/status 応答辞書を返す。"""
+        """稼働中 OBS Hub のスナップショットが確定状態なら /api/obs/status 応答辞書を返す。
+
+        config_corrupt は呼び出し元の _visible_config_status() で実ファイル状態を即時判定済みのため、
+        ここで state == "config_corrupt" を見つけた場合は修復直後の古いスナップショットとみなし None を返す。
+        """
         try:
             snap = _get_obs_hub_snapshot()
         except Exception:
@@ -3687,15 +3691,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         if not isinstance(checked_at, (int, float)) or isinstance(checked_at, bool):
             checked_at = time.time()
 
+        # 呼び出し元で _visible_config_status() != "corrupt" を確認済みのため、
+        # Hub 側の config_corrupt は修復直後の stale 状態としてフォールバックさせる。
         if state == "config_corrupt":
-            return {
-                "ok": False,
-                "reason": "config_corrupt",
-                "message": "設定ファイルが破損しているため OBS 接続確認を停止しています。",
-                "port": None,
-                "checked_at": checked_at,
-                "cached": True,
-            }
+            return None
 
         obs_info = snap.get("obs") if isinstance(snap.get("obs"), dict) else {}
         if obs_info.get("port") != expected_port:

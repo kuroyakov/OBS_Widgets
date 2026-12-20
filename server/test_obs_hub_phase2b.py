@@ -8,10 +8,13 @@ Issue #205 Phase 2b-Public: サーバー側モジュールの OBS Hub 共有化�
   - HubObsClientAdapter (close は共有 Hub を閉じない、EXCLUDED_HUB_REQUESTS 拒否、207/600 分類)
 - GET /api/obs/status の Hub スナップショット共有化:
   - force=False かつ Hub 稼働中 (connected / auth_failed / reconnecting+not_running /
-    timeout / protocol_error / config_corrupt) では TCP プローブを行わず即応答
-  - force=True / ポート不一致 / connecting 中は従来単発プローブへフォールバック
+    timeout / protocol_error) では TCP プローブを行わず即応答
+  - 実ファイル破損時の config_corrupt は _visible_config_status() が即時応答 (cached=False)
+  - force=True / ポート不一致 / connecting 中 / 修復直後の stale config_corrupt は
+    従来単発プローブへフォールバック
   - POST /api/obs/test は Hub 稼働中も独立接続を維持
-  - ST-2: config_corrupt → 修復 → connected 復帰
+  - ST-1 結合テスト: 未起動 (not_running) → 起動+認証不一致 (auth_failed) → 修正 (connected)
+  - ST-2 結合テスト: connected → config_corrupt → 修復 → connected 復帰
 - server/subtitle_mute_link.py Hub 共有化:
   - 偽 OBS WS サーバー＋実 ObsHub 結合で初回 reconcile・InputMuteStateChanged 連動・
     切断→再接続後 reconcile・stop() 時の購読解除を確認（デッドロックなし）
@@ -230,7 +233,6 @@ class TestObsStatusHubSharing(_TempConfigBase):
             ({"state": "reconnecting", "obs": {"port": 4455}, "last_error": make_hub_error("not_running"), "updated_at": 102.0}, False, "not_running"),
             ({"state": "reconnecting", "obs": {"port": 4455}, "last_error": make_hub_error("timeout"), "updated_at": 103.0}, False, "timeout"),
             ({"state": "reconnecting", "obs": {"port": 4455}, "last_error": make_hub_error("protocol_error"), "updated_at": 104.0}, False, "protocol_error"),
-            ({"state": "config_corrupt", "obs": {"port": 4455}, "last_error": make_hub_error("config_corrupt"), "updated_at": 105.0}, False, "config_corrupt"),
         )
         mock_cls = mock.MagicMock()
         for snap, exp_ok, exp_reason in cases:
@@ -258,6 +260,8 @@ class TestObsStatusHubSharing(_TempConfigBase):
             ("/api/obs/status", {"state": "connecting", "obs": {"port": 4455}, "last_error": None}),
             ("/api/obs/status", {"state": "connected", "obs": {"port": 4466}, "last_error": None}),
             ("/api/obs/status", {"state": "reconnecting", "obs": {"port": 4455}, "last_error": None}),
+            # 修復直後 (実ファイルは正常だが Hub 側スナップショットが stale config_corrupt)
+            ("/api/obs/status", {"state": "config_corrupt", "obs": {"port": 4455}, "last_error": make_hub_error("config_corrupt")}),
         )
         for path, snap in fallback_scenarios:
             server_handler._invalidate_obs_status_cache()
@@ -293,6 +297,120 @@ class TestObsStatusHubSharing(_TempConfigBase):
             self.assertEqual(st, 200)
             self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
             self.assertEqual(mock_cls.call_count, 1)
+
+    def test_st1_status_with_real_hub_not_running_auth_failed_then_connected(self):
+        obs_port = _find_free_port()
+        self._write_twitch_config({"obs_ws_port": obs_port, "obs_password": "wrong"})
+        hub = self._make_hub()
+        obs_hub._HUB_INSTANCE = hub
+        hub.start()
+        fake = None
+        mock_cls = mock.MagicMock()
+        try:
+            with (
+                mock.patch.object(server_handler, "_OBS_WS_CLIENT_ENABLED", True),
+                mock.patch.object(server_handler, "_ObsWebSocketClient", mock_cls),
+            ):
+                # 1. OBS 未起動 -> Hub reconnecting/not_running -> /api/obs/status はプローブ無しで即応答
+                self.assertTrue(
+                    _wait_until(
+                        lambda: hub.get_snapshot()["state"] == HUB_STATE_RECONNECTING
+                        and (hub.get_snapshot().get("last_error") or {}).get("category") == "not_running",
+                        timeout=3.0,
+                    )
+                )
+                st, _, raw = _http_request(self.port, "GET", "/api/obs/status")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertFalse(data["ok"])
+                self.assertEqual(data["reason"], "not_running")
+                self.assertTrue(data["cached"])
+
+                # 2. OBS 起動 (パスワード不一致) -> auth_failed -> /api/obs/status はプローブ無しで即応答
+                fake = FakeObsWsServer(port=obs_port, password="correct")
+                fake.start()
+                self.assertTrue(
+                    _wait_until(lambda: hub.get_snapshot()["state"] == "auth_failed", timeout=3.0)
+                )
+                st, _, raw = _http_request(self.port, "GET", "/api/obs/status")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertFalse(data["ok"])
+                self.assertEqual(data["reason"], "auth_failed")
+                self.assertTrue(data["cached"])
+
+                # 3. パスワード修正 -> connected -> /api/obs/status はプローブ無しで ok 復帰
+                self._write_twitch_config({"obs_ws_port": obs_port, "obs_password": "correct"})
+                hub.notify_config_changed()
+                self.assertTrue(
+                    _wait_until(lambda: hub.get_snapshot()["state"] == HUB_STATE_CONNECTED, timeout=3.0)
+                )
+                st, _, raw = _http_request(self.port, "GET", "/api/obs/status")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["reason"], "ok")
+                self.assertTrue(data["cached"])
+            mock_cls.assert_not_called()
+        finally:
+            hub.stop()
+            if fake is not None:
+                fake.stop()
+
+    def test_st2_status_with_real_hub_config_corrupt_then_repair_recovers(self):
+        fake = FakeObsWsServer(password="pw")
+        obs_port = fake.start()
+        hub = self._make_hub()
+        obs_hub._HUB_INSTANCE = hub
+        mock_cls = mock.MagicMock()
+        try:
+            self._write_twitch_config({"obs_ws_port": obs_port, "obs_password": "pw"})
+            hub.start()
+            with (
+                mock.patch.object(server_handler, "_OBS_WS_CLIENT_ENABLED", True),
+                mock.patch.object(server_handler, "_ObsWebSocketClient", mock_cls),
+            ):
+                # 1. 正常接続
+                self.assertTrue(
+                    _wait_until(lambda: hub.get_snapshot()["state"] == HUB_STATE_CONNECTED, timeout=3.0)
+                )
+                st, _, raw = _http_request(self.port, "GET", "/api/obs/status")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["reason"], "ok")
+                self.assertTrue(data["cached"])
+
+                # 2. twitch_config.json 破損 -> Hub config_corrupt & /api/obs/status は即時 config_corrupt (cached=False)
+                with open(self.config_path, "w", encoding="utf-8") as f:
+                    f.write("{corrupt json")
+                server_config._CONFIG_CACHE["key"] = None
+                server_config._CONFIG_CACHE["data"] = None
+                self.assertTrue(
+                    _wait_until(lambda: hub.get_snapshot()["state"] == "config_corrupt", timeout=3.0)
+                )
+                st, _, raw = _http_request(self.port, "GET", "/api/obs/status")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertFalse(data["ok"])
+                self.assertEqual(data["reason"], "config_corrupt")
+                self.assertFalse(data["cached"])
+
+                # 3. 修復 -> Hub connected 復帰 & /api/obs/status ok 復帰
+                self._write_twitch_config({"obs_ws_port": obs_port, "obs_password": "pw"})
+                self.assertTrue(
+                    _wait_until(lambda: hub.get_snapshot()["state"] == HUB_STATE_CONNECTED, timeout=3.0)
+                )
+                st, _, raw = _http_request(self.port, "GET", "/api/obs/status")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["reason"], "ok")
+                self.assertTrue(data["cached"])
+            mock_cls.assert_not_called()
+        finally:
+            hub.stop()
+            fake.stop()
 
 
 class TestSubtitleMuteLinkHubIntegration(_TempConfigBase):
