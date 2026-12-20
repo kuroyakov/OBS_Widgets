@@ -325,11 +325,67 @@
   }
 
   /* ========================================================
-   * 1. OBS WebSocket 連携 (shared/obs-client.js 共通ラッパー使用)
-   * - iPad等LAN端末からの BroadcastCustomEvent 受信
-   * - シーン切替連動
+   * 1. OBS WebSocket 連携
+   * - 既定 OFF: 現行 shared/obs-client.js (createManagedObsClient) を無変更維持
+   * - opt-in 有効時 (?obs_hub=1 / OBS_LOCAL_ENV.OBS_HUB_ENABLED / /api/config obs_hub_enabled):
+   *   shared/obs-hub-client.js 経由で Hub SSE を購読する (Issue #192 Phase 1)
+   *   ※ Phase 1 の SSE は localhost / OBS CEF 環境限定（LAN / iPad Safari SSE は Phase 2a/2c へ移管）。
+   *   対象外環境では理由を明示して直接接続へフォールバックする。
    * ======================================================== */
-  if (window.OBSWidgetsClient && typeof window.OBSWidgetsClient.createManagedObsClient === 'function') {
+  let directClientStarted = false;
+  let hubClientStarted = false;
+  let hubSnapshotEpoch = 0;
+  let obsTransportInitEpoch = 0;
+
+  function handleCustomTickerEvent(raw) {
+    if (!raw) return;
+    const data = (raw && raw.eventData) || raw;
+    if (data && (data.type === 'UPDATE_TICKER' || data.realm === 'obs-stream-ticker-v1')) {
+      if (typeof data.text === 'string' && data.text.trim() !== '') {
+        tickerTextEpoch += 1;
+        updateTicker(data.text.trim());
+      }
+      if (typeof data.speed === 'number' && data.speed > 0) {
+        currentSpeed = data.speed;
+        applyConstantSpeed();
+      }
+    }
+  }
+
+  function resolveExplicitObsHubOptIn() {
+    if (typeof location !== 'undefined' && typeof location.search === 'string' && location.search) {
+      try {
+        const params = new URLSearchParams(location.search);
+        if (params.has('obs_hub')) {
+          const raw = String(params.get('obs_hub') || '').trim().toLowerCase();
+          if (raw === '1' || raw === 'true') return true;
+          if (raw === '0' || raw === 'false') return false;
+        }
+      } catch (_) {}
+    }
+    if (
+      typeof window !== 'undefined' &&
+      isPlainObject(window.OBS_LOCAL_ENV) &&
+      typeof window.OBS_LOCAL_ENV.OBS_HUB_ENABLED === 'boolean'
+    ) {
+      return window.OBS_LOCAL_ENV.OBS_HUB_ENABLED;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      isPlainObject(window.OBS_SERVER_CONFIG) &&
+      typeof window.OBS_SERVER_CONFIG.obs_hub_enabled === 'boolean'
+    ) {
+      return window.OBS_SERVER_CONFIG.obs_hub_enabled;
+    }
+    return null;
+  }
+
+  function startDirectObsClient() {
+    if (directClientStarted) return;
+    if (!window.OBSWidgetsClient || typeof window.OBSWidgetsClient.createManagedObsClient !== 'function') {
+      return;
+    }
+    directClientStarted = true;
     const client = window.OBSWidgetsClient.createManagedObsClient({
       addresses: CONFIG.wsAddresses,
       password: CONFIG.wsPassword,
@@ -342,18 +398,7 @@
         });
 
         obs.on('CustomEvent', (raw) => {
-          if (!raw) return;
-          const data = (raw && raw.eventData) || raw;
-          if (data && (data.type === 'UPDATE_TICKER' || data.realm === 'obs-stream-ticker-v1')) {
-            if (typeof data.text === 'string' && data.text.trim() !== '') {
-              tickerTextEpoch += 1;
-              updateTicker(data.text.trim());
-            }
-            if (typeof data.speed === 'number' && data.speed > 0) {
-              currentSpeed = data.speed;
-              applyConstantSpeed();
-            }
-          }
+          handleCustomTickerEvent(raw);
         });
       },
       onConnected: async (obs) => {
@@ -378,6 +423,84 @@
     });
 
     client.connect();
+  }
+
+  function startHubObsClient() {
+    if (hubClientStarted) return;
+    if (!window.OBSWidgetsHubClient || typeof window.OBSWidgetsHubClient.createObsHubClient !== 'function') {
+      startDirectObsClient();
+      return;
+    }
+    hubClientStarted = true;
+    const hubClient = window.OBSWidgetsHubClient.createObsHubClient({
+      events: ['scene_changed', 'custom_event'],
+      onSnapshot: async (snap) => {
+        if (!snap || snap.state !== 'connected') return;
+        const sceneName = typeof snap.current_program_scene === 'string' ? snap.current_program_scene : '';
+        if (!sceneName) return;
+        // ST-3: await 開始前に世代番号を採番・記録し、待機中の手動更新や新しい snapshot を上書きしない
+        const mySnapEpoch = ++hubSnapshotEpoch;
+        const baseTextEpoch = tickerTextEpoch;
+        try {
+          if (env.configReady && typeof env.configReady.then === 'function') {
+            await env.configReady.catch(() => {});
+          }
+          if (mySnapEpoch !== hubSnapshotEpoch || baseTextEpoch !== tickerTextEpoch) return;
+          const sceneMsg = getTextForScene(sceneName);
+          if (sceneMsg) {
+            updateTicker(sceneMsg);
+          }
+        } catch (_) {}
+      },
+      onSceneChanged: (data) => {
+        if (data && typeof data.scene_name === 'string' && data.scene_name) {
+          applySceneTicker(data.scene_name);
+        }
+      },
+      onCustomEvent: (eventData) => {
+        handleCustomTickerEvent(eventData);
+      },
+      onFallback: (info) => {
+        const reason = (info && info.reason) || 'unknown';
+        const detail = info && info.message ? `: ${info.message}` : '';
+        try {
+          console.warn(`[Ticker] OBS Hub fallback (${reason})${detail}`);
+        } catch (_) {}
+        if (info && info.recoverable === false) {
+          hubClient.disconnect();
+          startDirectObsClient();
+        }
+      },
+    });
+    hubClient.connect();
+  }
+
+  const explicitHubOptIn = resolveExplicitObsHubOptIn();
+  const hasHubClient = Boolean(
+    window.OBSWidgetsHubClient && typeof window.OBSWidgetsHubClient.createObsHubClient === 'function'
+  );
+
+  if (explicitHubOptIn === true && hasHubClient) {
+    startHubObsClient();
+  } else if (explicitHubOptIn === false || !hasHubClient) {
+    startDirectObsClient();
+  } else if (env.configReady && typeof env.configReady.then === 'function') {
+    const initEpoch = ++obsTransportInitEpoch;
+    env.configReady
+      .then((sData) => {
+        if (initEpoch !== obsTransportInitEpoch) return;
+        if (isPlainObject(sData) && sData.obs_hub_enabled === true) {
+          startHubObsClient();
+        } else {
+          startDirectObsClient();
+        }
+      })
+      .catch(() => {
+        if (initEpoch !== obsTransportInitEpoch) return;
+        startDirectObsClient();
+      });
+  } else {
+    startDirectObsClient();
   }
 
   /* ========================================================

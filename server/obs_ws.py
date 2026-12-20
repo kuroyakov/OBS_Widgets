@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import select
 import socket
 import struct
 import threading
@@ -23,15 +24,38 @@ import time
 
 # obs-websocket v5 EventSubscription ビットマスク定義 (主要なもの)
 EVENT_SUBSCRIPTION_NONE = 0
+EVENT_SUBSCRIPTION_GENERAL = 1 << 0              # CustomEvent / ExitStarted 等
+EVENT_SUBSCRIPTION_CONFIG = 1 << 1               # CurrentSceneCollectionChanged 等
+EVENT_SUBSCRIPTION_SCENES = 1 << 2               # CurrentProgramSceneChanged / SceneListChanged 等
 EVENT_SUBSCRIPTION_INPUTS = 1 << 3               # InputCreated / InputRemoved / InputNameChanged / InputMuteStateChanged 等
+EVENT_SUBSCRIPTION_TRANSITIONS = 1 << 4          # CurrentSceneTransitionChanged 等
+EVENT_SUBSCRIPTION_FILTERS = 1 << 5              # SourceFilterEnableStateChanged 等
+EVENT_SUBSCRIPTION_OUTPUTS = 1 << 6              # StreamStateChanged / RecordStateChanged 等
+EVENT_SUBSCRIPTION_SCENE_ITEMS = 1 << 7          # SceneItemCreated / SceneItemRemoved / SceneItemEnableStateChanged 等
+EVENT_SUBSCRIPTION_MEDIA_INPUTS = 1 << 8         # MediaInputPlaybackStarted / MediaInputPlaybackEnded 等
+EVENT_SUBSCRIPTION_VENDORS = 1 << 9              # VendorEvent
+# 低頻度イベント全種 (bits 0..9 = 1023)。高頻度 InputVolumeMeters (1<<16) 等は意図的に除外する。
+EVENT_SUBSCRIPTION_ALL_LOW_VOLUME = (
+    EVENT_SUBSCRIPTION_GENERAL
+    | EVENT_SUBSCRIPTION_CONFIG
+    | EVENT_SUBSCRIPTION_SCENES
+    | EVENT_SUBSCRIPTION_INPUTS
+    | EVENT_SUBSCRIPTION_TRANSITIONS
+    | EVENT_SUBSCRIPTION_FILTERS
+    | EVENT_SUBSCRIPTION_OUTPUTS
+    | EVENT_SUBSCRIPTION_SCENE_ITEMS
+    | EVENT_SUBSCRIPTION_MEDIA_INPUTS
+    | EVENT_SUBSCRIPTION_VENDORS
+)
 EVENT_SUBSCRIPTION_INPUT_VOLUME_METERS = 1 << 16  # 65536: 高頻度 InputVolumeMeters
 
 
 class ObsWsError(Exception):
-    def __init__(self, message, *, code=None, comment=""):
+    def __init__(self, message, *, code=None, comment="", close_code=None):
         super().__init__(message)
         self.code = code
         self.comment = comment
+        self.close_code = close_code
 
 
 def _obs_auth_response(password, salt, challenge):
@@ -53,9 +77,12 @@ class ObsWebSocketClient:
         self.event_subscriptions = int(event_subscriptions)
         self._sock = None
         self._sock_lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._buf = bytearray()
         self._frag_buf = bytearray()
         self._request_seq = 0
+        self.hello_data = {}
+        self.identified_data = {}
 
     def __enter__(self):
         self.connect()
@@ -71,6 +98,8 @@ class ObsWebSocketClient:
             return
         self._buf = bytearray()
         self._frag_buf = bytearray()
+        self.hello_data = {}
+        self.identified_data = {}
         try:
             sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         except OSError as e:
@@ -83,8 +112,9 @@ class ObsWebSocketClient:
             hello = self._recv_message()
             if hello.get("op") != 0:
                 raise ObsWsError(f"Hello を受信できませんでした: op={hello.get('op')}")
+            self.hello_data = dict(hello.get("d") or {})
             identify = {"rpcVersion": 1, "eventSubscriptions": self.event_subscriptions}
-            auth = (hello.get("d") or {}).get("authentication")
+            auth = self.hello_data.get("authentication")
             if auth:
                 identify["authentication"] = _obs_auth_response(
                     self.password, auth.get("salt", ""), auth.get("challenge", "")
@@ -93,6 +123,7 @@ class ObsWebSocketClient:
             identified = self._recv_message()
             if identified.get("op") != 2:
                 raise ObsWsError(f"Identify が受理されませんでした: op={identified.get('op')}")
+            self.identified_data = dict(identified.get("d") or {})
         except Exception:
             self.close()
             raise
@@ -129,9 +160,6 @@ class ObsWebSocketClient:
 
     # -- フレーム送受信 -------------------------------------------------------
     def _send_frame(self, first_byte, payload):
-        sock = self._sock
-        if sock is None:
-            raise ObsWsError("未接続です")
         mask = os.urandom(4)
         header = bytearray([first_byte])
         length = len(payload)
@@ -145,10 +173,15 @@ class ObsWebSocketClient:
             header.extend(struct.pack(">Q", length))
         header.extend(mask)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        try:
-            sock.sendall(bytes(header) + masked)
-        except OSError as e:
-            raise ObsWsError(f"WebSocket 送信に失敗しました: {e}") from e
+        frame_bytes = bytes(header) + masked
+        with self._send_lock:
+            sock = self._sock
+            if sock is None:
+                raise ObsWsError("未接続です")
+            try:
+                sock.sendall(frame_bytes)
+            except OSError as e:
+                raise ObsWsError(f"WebSocket 送信に失敗しました: {e}") from e
 
     def _send_message(self, obj):
         payload = json.dumps(obj).encode("utf-8")
@@ -200,11 +233,16 @@ class ObsWebSocketClient:
             fin, opcode, chunk = frame
             if opcode == 0x8:  # close
                 detail = ""
+                close_code = None
                 if len(chunk) >= 2:
                     close_code = struct.unpack_from(">H", chunk, 0)[0]
                     reason = chunk[2:].decode("utf-8", "replace").strip()
                     detail = f" (code={close_code}: {reason})" if reason else f" (code={close_code})"
-                raise ObsWsError(f"WebSocket が閉じられました{detail}")
+                raise ObsWsError(
+                    f"WebSocket が閉じられました{detail}",
+                    code=close_code,
+                    close_code=close_code,
+                )
             if opcode == 0x9:  # ping -> pong
                 self._send_pong(chunk)
                 continue
@@ -218,39 +256,42 @@ class ObsWebSocketClient:
             # pong (0xA) 等は読み飛ばす
 
     def poll_message(self, timeout=0.5):
-        """最大 timeout 秒待ち、1件の JSON メッセージを受信して返す。タイムアウト時は None。"""
+        """最大 timeout 秒待ち、1件の JSON メッセージを受信して返す。タイムアウト時は None。
+
+        ソケットの timeout を書き換えず select.select() で待機するため、
+        別スレッドの send_request_async() (sendall) とタイムアウト設定が競合しない。
+        """
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
-        sock = self._sock
-        try:
-            while True:
-                msg = self._drain_buffered_json_message()
-                if msg is not None:
-                    return msg
-                sock = self._sock
-                if sock is None:
-                    raise ObsWsError("WebSocket が切断されました")
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return None
-                    sock.settimeout(remaining)
-                else:
-                    sock.settimeout(self.timeout)
-                try:
-                    chunk = sock.recv(65536)
-                except (socket.timeout, TimeoutError):
+        while True:
+            msg = self._drain_buffered_json_message()
+            if msg is not None:
+                return msg
+            sock = self._sock
+            if sock is None:
+                raise ObsWsError("WebSocket が切断されました")
+            wait_sec = self.timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return None
-                except OSError as e:
-                    raise ObsWsError(f"WebSocket 受信エラー: {e}") from e
-                if not chunk:
-                    raise ObsWsError("WebSocket が切断されました")
-                self._buf.extend(chunk)
-        finally:
-            if sock is not None and self._sock is sock:
-                try:
-                    sock.settimeout(self.timeout)
-                except OSError:
-                    pass
+                wait_sec = remaining
+            try:
+                readable, _, _ = select.select([sock], [], [], wait_sec)
+            except (OSError, ValueError) as e:
+                if self._sock is None:
+                    raise ObsWsError("WebSocket が切断されました") from e
+                raise ObsWsError(f"WebSocket 受信エラー: {e}") from e
+            if not readable:
+                return None
+            try:
+                chunk = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                return None
+            except OSError as e:
+                raise ObsWsError(f"WebSocket 受信エラー: {e}") from e
+            if not chunk:
+                raise ObsWsError("WebSocket が切断されました")
+            self._buf.extend(chunk)
 
     def _recv_message(self):
         """self.timeout 以内に 1 件の JSON メッセージを受信する（未着時は例外）"""
@@ -279,6 +320,24 @@ class ObsWebSocketClient:
                 pass
 
     # -- obs-websocket リクエスト ----------------------------------------------
+    def send_request_async(self, request_type, request_data=None, request_id=None):
+        """op=6 リクエストフレームのみを送信して requestId を返す（応答受信は呼び出し元のリーダースレッドが担う）。"""
+        with self._sock_lock:
+            if self._sock is None:
+                raise ObsWsError("未接続です")
+            if request_id is None:
+                self._request_seq += 1
+                request_id = f"muse-{self._request_seq}"
+        self._send_message({
+            "op": 6,
+            "d": {
+                "requestType": request_type,
+                "requestId": request_id,
+                "requestData": request_data or {},
+            },
+        })
+        return request_id
+
     def request(self, request_type, request_data=None):
         if self._sock is None:
             raise ObsWsError("未接続です")

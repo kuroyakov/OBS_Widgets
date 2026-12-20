@@ -87,6 +87,35 @@ except ImportError as e:
     _ObsWsError = Exception
     _OBS_WS_CLIENT_ENABLED = False
 
+try:
+    from .obs_hub import (
+        OBS_HUB_HEARTBEAT_SEC as _OBS_HUB_HEARTBEAT_SEC,
+        start_obs_hub as _start_obs_hub,
+        stop_obs_hub as _stop_obs_hub,
+        get_obs_hub_snapshot as _get_obs_hub_snapshot,
+        request_obs_hub_reconnect as _request_obs_hub_reconnect,
+        notify_obs_hub_config_changed as _notify_obs_hub_config_changed,
+        open_obs_hub_stream as _open_obs_hub_stream,
+        close_obs_hub_stream as _close_obs_hub_stream,
+    )
+    _OBS_HUB_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "obs_hub.py")):
+        print(
+            f"[handler] 警告: server/obs_hub.py は存在しますが import に失敗しました"
+            f" (OBS Hub API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _OBS_HUB_HEARTBEAT_SEC = 15.0
+    _start_obs_hub = None
+    _stop_obs_hub = None
+    _get_obs_hub_snapshot = None
+    _request_obs_hub_reconnect = None
+    _notify_obs_hub_config_changed = None
+    _open_obs_hub_stream = None
+    _close_obs_hub_stream = None
+    _OBS_HUB_ENABLED = False
+
 # OBS 接続状態プローブ API (GET /api/obs/status, Issue #184) のキャッシュ・singleflight
 _OBS_STATUS_CACHE_TTL_SEC = 20.0
 _OBS_STATUS_PROBE_TIMEOUT_SEC = 1.5
@@ -621,10 +650,24 @@ def start_optional_modules():
                 f" (サーバー起動は継続します): {e}",
                 file=sys.stderr,
             )
+    if _OBS_HUB_ENABLED and callable(_start_obs_hub):
+        try:
+            _start_obs_hub()
+        except Exception as e:
+            print(
+                f"[handler] 警告: obs_hub の起動に失敗しました"
+                f" (サーバー起動は継続します): {e}",
+                file=sys.stderr,
+            )
 
 
 def stop_optional_modules():
     """読み込み済みの常駐型任意モジュールを停止する (Issue #39)。"""
+    if _OBS_HUB_ENABLED and callable(_stop_obs_hub):
+        try:
+            _stop_obs_hub()
+        except Exception:
+            pass
     if _AWAY_REACTORS_ENABLED and callable(_stop_away_reactors):
         try:
             _stop_away_reactors()
@@ -1123,6 +1166,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     or "GET /api/pngtuber/level" in req_line
                     or "GET /api/pngtuber/stream" in req_line
                     or "GET /api/chatcanvas/stream" in req_line
+                    or "GET /api/obs/hub/stream" in req_line
+                    or "GET /api/obs/hub/state" in req_line
                     or "GET /api/tts/status" in req_line
                     or "favicon.ico" in req_line
                     or "apple-touch-icon" in req_line
@@ -1292,6 +1337,15 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return False
         if not self._can_write():
             self.send_json({"error": "unauthorized: API token required"}, 401)
+            return False
+        return True
+
+    def _require_obs_hub_access(self, *, close_on_reject=False):
+        """OBS Hub API 認可境界: localhost または有効 API トークン、不正/多値/null Origin は 403 拒否。"""
+        if self._is_null_origin() or self._is_cross_origin_without_token() or not self._can_write():
+            if close_on_reject:
+                self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
             return False
         return True
 
@@ -1832,6 +1886,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "obs_password": self._visible_obs_password(config),
                 "obs_password_configured": bool(config.get("obs_password") or read_env_local_obs_password()),
                 "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
+                "obs_hub_enabled": bool(config.get("obs_hub_enabled") is True),
                 "streamer_name": config.get("streamer_name", ""),
                 "pngtuber_source_name": config.get("pngtuber_source_name", ""),
                 "current_ticker": config.get("current_ticker", ""),
@@ -2905,6 +2960,70 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self._handle_obs_status(force=force)
             return
 
+        # 14. OBS WebSocket Hub API (Issue #192 Phase 1)
+        #   既存認可境界（localhost または有効 API トークン、不正/多値/null Origin は 403）を踏襲する。
+        #   ※ Phase 1 のブラウザ SSE (EventSource) はカスタムヘッダを付与できないため localhost / OBS CEF 限定とし、
+        #     LAN / iPad Safari からの SSE 認証は Phase 2a/2c へ移管する。
+        if parsed.path == "/api/obs/hub/state":
+            if not self._require_obs_hub_access():
+                return
+            if not _OBS_HUB_ENABLED or _get_obs_hub_snapshot is None:
+                self.send_json({"ok": False, "error": "OBS Hub is unavailable"}, 503)
+                return
+            self.send_json(_get_obs_hub_snapshot())
+            return
+
+        if parsed.path == "/api/obs/hub/stream":
+            if not self._require_obs_hub_access(close_on_reject=True):
+                return
+            if not _OBS_HUB_ENABLED or _open_obs_hub_stream is None or _close_obs_hub_stream is None:
+                self.close_connection = True
+                self.send_json({"error": "OBS Hub is unavailable"}, 503)
+                return
+            self.close_connection = True
+            event_filter = query.get("events", None)
+            sub = _open_obs_hub_stream(event_filter=event_filter)
+            if sub is None:
+                try:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Retry-After", "2")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "too many sse streams"}).encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+            try:
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+
+                while True:
+                    item = sub.pop_event(timeout=_OBS_HUB_HEARTBEAT_SEC)
+                    if item is False:
+                        break
+                    if item is None:
+                        chunk = b": heartbeat\n\n"
+                    else:
+                        ev_name, ev_payload = item
+                        data_json = json.dumps(ev_payload, ensure_ascii=False, separators=(",", ":"))
+                        chunk = f"event: {ev_name}\ndata: {data_json}\n\n".encode("utf-8")
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                _close_obs_hub_stream(sub)
+            return
+
         static_unquoted_path = urllib.parse.unquote(parsed.path)
         if not self._is_static_request_allowed(static_unquoted_path):
             self.send_json({"error": "Forbidden"}, 403)
@@ -3404,6 +3523,18 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Invalid JSON body"}, 400)
                 return
             self._handle_obs_test(req_data)
+            return
+
+        # 0-OBS-HUB. OBS WebSocket Hub 手動再接続 API (Issue #192 Phase 1):
+        #   localhost または有効な API トークンのみ許可。LAN 未認証や不正/多値/null Origin は 403（副作用なし）。
+        if parsed.path == "/api/obs/hub/reconnect":
+            if not self._require_obs_hub_access():
+                return
+            if not _OBS_HUB_ENABLED or _request_obs_hub_reconnect is None:
+                self.send_json({"ok": False, "error": "OBS Hub is unavailable"}, 503)
+                return
+            res = _request_obs_hub_reconnect(reason="api_reconnect")
+            self.send_json(res)
             return
 
         # 0-EXT. 外部連携の認証情報保存・疎通確認 API (Issue #155):
@@ -3956,6 +4087,14 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     _viewer_settings_seq += 1
             if "obs_ws_port" in req_data or "obs_password" in req_data:
                 _invalidate_obs_status_cache()
+                if _OBS_HUB_ENABLED and callable(_notify_obs_hub_config_changed):
+                    try:
+                        _notify_obs_hub_config_changed()
+                    except Exception as e:
+                        print(
+                            f"[handler] 警告: obs_hub の設定変更通知に失敗しました: {e}",
+                            file=sys.stderr,
+                        )
             b_id = config.get("broadcaster_id")
             token_info = validate_twitch_token(config)
             if token_info.get("valid") and token_info.get("user_id"):
