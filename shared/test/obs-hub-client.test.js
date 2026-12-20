@@ -308,56 +308,292 @@ test('file:// origin emits non-recoverable fallback without opening EventSource'
   assert.equal(fallbacks[0].recoverable, false);
 });
 
-test('Phase 1 Plan B: non-localhost (LAN / iPad Safari) emits non-recoverable fallback with explicit reason and no reconnect loop', () => {
-  const { createObsHubClient, timers } = loadHubClient({
-    protocol: 'https:',
-    host: '198.51.100.10:8443',
-    hostname: '198.51.100.10',
-  });
-  const errors = [];
-  const fallbacks = [];
-  const client = createObsHubClient({
-    onError: (err) => errors.push(err),
-    onFallback: (info) => fallbacks.push(info),
+test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream + AbortController without token in URL', async () => {
+  const { AbortController, TextDecoder, ReadableStream } = globalThis;
+  const fetchCalls = [];
+  const encoder = new TextEncoder();
+
+  // UTF-8 マルチバイト文字（「日本語」）と \r\n をチャンク境界で意図的に分断して送信
+  const part1 = encoder.encode('event: snapshot\r');
+  const part2 = encoder.encode('\ndata: {"ok":true,"state":"connected","epoch":1,"seq":1,"current_program_scene":"');
+  const jpBytes = encoder.encode('日本語テスト');
+  const jpHalf1 = jpBytes.slice(0, 4);
+  const jpHalf2 = jpBytes.slice(4);
+  const part3 = encoder.encode('","last_error":null}\r\n: heartbeat\r\n\r\n');
+  const part4 = encoder.encode('event: custom_event\ndata: {"epoch":1,"seq":2,\ndata: "event_data":{"type":"TEST"}}\n\n');
+  const part5 = encoder.encode('event: scene_changed\ndata: {"incomplete":true'); // EOFで未完了イベントは破棄される
+  const chunks = [part1, part2, jpHalf1, jpHalf2, part3, part4, part5];
+
+  let readerClosed = false;
+  let streamSignal = null;
+
+  const sandbox = {
+    console,
+    Promise,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    AbortController,
+    TextDecoder,
+    ReadableStream,
+    location: { protocol: 'https:', host: '198.51.100.10:8443', hostname: '198.51.100.10', origin: 'https://198.51.100.10:8443', search: '' },
+    OBSWidgetsEnv: {},
+    OBS_LOCAL_ENV: {},
+    authFetch: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      streamSignal = opts.signal;
+      let idx = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (idx < chunks.length) {
+            controller.enqueue(chunks[idx++]);
+            return;
+          }
+          // ストリームを開いたまま待機させ、disconnect() による AbortController.abort() を検証する
+          return new Promise(() => {});
+        },
+        cancel() {
+          readerClosed = true;
+        },
+      });
+      return { ok: true, status: 200, body, headers: { get: () => 'text/event-stream' } };
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
+
+  const snapshots = [];
+  const customs = [];
+  const scenes = [];
+  const client = sandbox.OBSWidgetsHubClient.createObsHubClient({
+    onSnapshot: (s) => snapshots.push(s),
+    onCustomEvent: (d) => customs.push(d),
+    onSceneChanged: (d) => scenes.push(d),
   });
   client.connect();
 
-  // EventSource を開かず、無限再接続タイマーも積まない
-  assert.equal(MockEventSource.instances.length, 0);
-  assert.equal(timers.length, 0);
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0].category, 'non_localhost_unsupported');
-  assert.equal(errors[0].retryable, false);
-  assert.match(errors[0].message, /localhost/);
-  assert.match(errors[0].message, /Phase 2a\/2c/);
-  assert.equal(fallbacks.length, 1);
-  assert.equal(fallbacks[0].reason, 'non_localhost_unsupported');
-  assert.equal(fallbacks[0].recoverable, false);
-  assert.equal(fallbacks[0].message, errors[0].message);
-  assert.equal(client.getUiState().lastError.category, 'non_localhost_unsupported');
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, '/api/obs/hub/stream');
+  assert.ok(!fetchCalls[0].url.includes('token'), 'token must never appear in SSE query URL');
+  assert.equal(fetchCalls[0].opts.headers.Accept, 'text/event-stream');
+  assert.equal(fetchCalls[0].opts.cache, 'no-store');
+  assert.ok(streamSignal, 'AbortController signal must be passed');
+
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].current_program_scene, '日本語テスト');
+  assert.equal(customs.length, 1);
+  assert.equal(customs[0].type, 'TEST');
+  assert.equal(scenes.length, 0, 'incomplete trailing SSE event must not be dispatched');
+
+  client.disconnect();
+  assert.equal(streamSignal.aborted, true, 'disconnect must abort fetch stream');
+  assert.equal(typeof readerClosed, 'boolean');
 });
 
-test('Phase 1 Plan B: loopback hosts (127.0.0.1 / [::1]) are allowed while non-localhost apiBase is rejected', () => {
-  const h127 = loadHubClient({ protocol: 'http:', host: '127.0.0.1:8080', hostname: '127.0.0.1' });
-  const c127 = h127.createObsHubClient();
-  c127.connect();
-  assert.equal(MockEventSource.instances.length, 1);
+test('Phase 2a: fetch SSE 401/403 emits non-recoverable unauthorized fallback without reconnect loop', async () => {
+  const { AbortController, TextDecoder, ReadableStream } = globalThis;
+  for (const status of [401, 403]) {
+    const timers = [];
+    const errors = [];
+    const fallbacks = [];
+    const sandbox = {
+      console,
+      Promise,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      AbortController,
+      TextDecoder,
+      ReadableStream,
+      location: { protocol: 'https:', host: '198.51.100.10:8443', hostname: '198.51.100.10', origin: 'https://198.51.100.10:8443', search: '' },
+      OBSWidgetsEnv: {},
+      OBS_LOCAL_ENV: {},
+      authFetch: async () => ({ ok: false, status, headers: { get: () => null } }),
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearTimeout: () => {},
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
 
-  const hv6 = loadHubClient({ protocol: 'http:', host: '[::1]:8080', hostname: '::1' });
-  const cv6 = hv6.createObsHubClient();
-  cv6.connect();
-  assert.equal(MockEventSource.instances.length, 1);
+    const client = sandbox.OBSWidgetsHubClient.createObsHubClient({
+      onError: (e) => errors.push(e),
+      onFallback: (f) => fallbacks.push(f),
+    });
+    client.connect();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
 
-  // localhost ページから非 localhost の apiBase へ SSE を張ろうとした場合も対象外として明示拒否
-  const hRemoteBase = loadHubClient({ protocol: 'http:', host: 'localhost:8080', hostname: 'localhost' });
+    assert.equal(timers.length, 0, `status=${status} must not schedule reconnect`);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].category, 'unauthorized');
+    assert.equal(errors[0].retryable, false);
+    assert.equal(fallbacks.length, 1);
+    assert.equal(fallbacks[0].reason, 'unauthorized');
+    assert.equal(fallbacks[0].recoverable, false);
+    assert.equal(fallbacks[0].status, status);
+  }
+});
+
+test('Phase 2a: fetch SSE 503 respects Retry-After and clears error on recovery (ST-1)', async () => {
+  const { AbortController, TextDecoder, ReadableStream } = globalThis;
+  const timers = [];
   const fallbacks = [];
-  const cRemoteBase = hRemoteBase.createObsHubClient({
-    apiBase: 'https://203.0.113.25:8443',
-    onFallback: (info) => fallbacks.push(info),
+  let attempt = 0;
+  const encoder = new TextEncoder();
+
+  const sandbox = {
+    console,
+    Promise,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    AbortController,
+    TextDecoder,
+    ReadableStream,
+    location: { protocol: 'https:', host: '198.51.100.10:8443', hostname: '198.51.100.10', origin: 'https://198.51.100.10:8443', search: '' },
+    OBSWidgetsEnv: {},
+    OBS_LOCAL_ENV: {},
+    authFetch: async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return { ok: false, status: 503, headers: { get: (k) => (k === 'Retry-After' ? '3' : null) } };
+      }
+      let sent = false;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/event-stream' },
+        body: new ReadableStream({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(encoder.encode('event: snapshot\ndata: {"ok":true,"state":"connected","epoch":2,"seq":1,"last_error":null}\n\n'));
+            }
+          },
+        }),
+      };
+    },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
+
+  const client = sandbox.OBSWidgetsHubClient.createObsHubClient({
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 5000,
+    fallbackThreshold: 1,
+    onFallback: (f) => fallbacks.push(f),
   });
-  cRemoteBase.connect();
-  assert.equal(MockEventSource.instances.length, 0);
+  client.connect();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 3000);
   assert.equal(fallbacks.length, 1);
-  assert.equal(fallbacks[0].reason, 'non_localhost_unsupported');
-  assert.equal(fallbacks[0].recoverable, false);
+  assert.equal(fallbacks[0].recoverable, true);
+  assert.equal(client.getUiState().lastError.category, 'sse_busy');
+
+  timers[0].fn();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(client.connected, true);
+  assert.equal(client.getUiState().lastError, null);
+  client.disconnect();
+});
+
+test('Phase 2a: sendCommand handles success, errors, stale epoch discard, and inFlightCount cleanup (ST-3)', async () => {
+  const pending = [];
+  const fetchImpl = (url, opts) => new Promise((resolve) => pending.push({ url, opts, resolve }));
+  const { createObsHubClient } = loadHubClient();
+
+  const client = createObsHubClient({ fetchImpl });
+  client.connect();
+
+  const pOk = client.sendCommand('GetStats', {}, { timeoutMs: 1200 });
+  assert.equal(client.getUiState().inFlightCount, 1);
+  assert.equal(pending[0].url, '/api/obs/hub/command');
+  assert.deepEqual(JSON.parse(pending[0].opts.body), {
+    request_type: 'GetStats',
+    request_data: {},
+    timeout_ms: 1200,
+  });
+  pending[0].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, epoch: 3, data: { outputTotalFrames: 10 } }),
+  });
+  const okRes = await pOk;
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.epoch, 3);
+  assert.equal(okRes.data.outputTotalFrames, 10);
+  assert.equal(okRes.error, null);
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.stale, false);
+  assert.equal(client.getUiState().inFlightCount, 0);
+
+  // OBS 応答エラー (HTTP 200, ok: false)
+  const pErr = client.sendCommand('SetCurrentProgramScene', { sceneName: 'Missing' });
+  pending[1].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: false, epoch: 3, error: { category: 'obs_permanent', retryable: false, obs_code: 600, message: 'ng' } }),
+  });
+  const errRes = await pErr;
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.error.category, 'obs_permanent');
+  assert.equal(errRes.error.obs_code, 600);
+  assert.equal(client.getUiState().inFlightCount, 0);
+
+  // disconnect で connectionEpoch が進んだ後の遅延応答は stale: true として破棄
+  const pStale = client.sendCommand('GetStats');
+  client.disconnect();
+  pending[2].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, epoch: 3, data: { late: true } }),
+  });
+  const staleRes = await pStale;
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.stale, true);
+  assert.equal(client.getUiState().inFlightCount, 0);
+});
+
+test('Phase 2a: resolveObsHubEnabled precedence and strict boolean handling (T3)', () => {
+  const { createObsHubClient: _unused, ...rest } = loadHubClient();
+  const sandbox = {
+    URLSearchParams,
+    location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', search: '' },
+    OBSWidgetsEnv: {},
+    OBS_LOCAL_ENV: {},
+    EventSource: MockEventSource,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
+  const resolve = sandbox.OBSWidgetsHubClient.resolveObsHubEnabled;
+
+  assert.equal(resolve({ search: '?obs_hub=0', localEnv: { OBS_HUB_ENABLED: true }, serverConfig: { obs_hub_enabled: true } }), false);
+  assert.equal(resolve({ search: '?obs_hub=1', localEnv: { OBS_HUB_ENABLED: false }, serverConfig: { obs_hub_enabled: false } }), true);
+  assert.equal(resolve({ search: '', localEnv: { OBS_HUB_ENABLED: false }, serverConfig: { obs_hub_enabled: true } }), false);
+  assert.equal(resolve({ search: '', localEnv: { OBS_HUB_ENABLED: true }, serverConfig: { obs_hub_enabled: false } }), true);
+  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: false } }), false);
+  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: 'true' } }), false);
+  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: 'false' } }), false);
+  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: {} }), true);
+  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: null, defaultEnabled: null }), null);
+  void _unused;
+  void rest;
 });

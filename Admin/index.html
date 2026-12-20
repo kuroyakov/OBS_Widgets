@@ -433,6 +433,14 @@
           <a class="btn btn-ghost" href="/Ticker/info.html" target="_blank" rel="noopener">表示画面を開く</a>
         </div>
 
+        <div class="ticker-live-status" aria-live="polite">
+          <div class="ticker-live-status-head">
+            <span class="ticker-live-status-label">現在の表示（サーバー最新）</span>
+            <span class="pill pill-muted">速度: <strong id="ticker-live-current-speed">80</strong> px/秒</span>
+          </div>
+          <p id="ticker-live-current-text" class="ticker-live-current-text">（読込中...）</p>
+        </div>
+
         <div class="field">
           <label for="ticker-text-input">現在表示するテキスト</label>
           <textarea id="ticker-text-input" rows="2" maxlength="500" placeholder="配信へようこそ！コメントはお気軽にどうぞ"></textarea>

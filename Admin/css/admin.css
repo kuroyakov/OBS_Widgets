@@ -1021,6 +1021,36 @@ textarea {
   line-height: 1.55;
 }
 
+.ticker-live-status {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card-soft);
+}
+
+.ticker-live-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.ticker-live-status-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.ticker-live-current-text {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text);
+  word-break: break-word;
+}
+
 @media (max-width: 900px) {
   .scene-slot-row {
     grid-template-columns: 1fr;

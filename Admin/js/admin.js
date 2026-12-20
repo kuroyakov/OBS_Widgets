@@ -282,6 +282,10 @@
     tickerPresetSelectEls: [],
     tickerSceneSlotControls: [],
     tickerSaving: false,
+    tickerDraftDirty: false,
+    tickerDraftRev: 0,
+    tickerSyncEpoch: 0,
+    tickerPollTimer: null,
     activeTab: 'dashboard',
     activeStyleWidget: 'clock',
     configBlockedReason: '',
@@ -843,6 +847,7 @@
 
   // --- Tabs ---
   function switchTab(tabName) {
+    const prevTab = state.activeTab;
     state.activeTab = tabName;
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       const isTarget = btn.dataset.tab === tabName;
@@ -854,6 +859,11 @@
       pane.hidden = !isTarget;
       pane.classList.toggle('active', isTarget);
     });
+    if (tabName === 'ticker') {
+      startTickerLivePolling({ immediate: prevTab !== 'ticker' || !state.tickerPollTimer });
+    } else {
+      stopTickerLivePolling();
+    }
   }
 
   // --- Dashboard & Feature List ---
@@ -976,6 +986,7 @@
       return false;
     }
     const myEpoch = ++state.dashboardRefreshEpoch;
+    const myTickerEpoch = ++state.tickerSyncEpoch;
     try {
       const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
       const res = await doFetch('/api/config', { cache: 'no-store' });
@@ -1000,6 +1011,15 @@
       applyConfigStatusBanner(cfg);
       renderDashboard();
       syncOnboardingGuideVisibility();
+      if (myTickerEpoch === state.tickerSyncEpoch) {
+        if (typeof cfg.current_ticker === 'string') {
+          state.config.current_ticker = cfg.current_ticker;
+        }
+        if (cfg.ticker_speed !== undefined) {
+          state.config.ticker_speed = cfg.ticker_speed;
+        }
+        syncTickerDisplayFromConfig(cfg);
+      }
       return true;
     } catch (e) {
       return false;
@@ -1541,6 +1561,92 @@
   }
 
   // --- Ticker Editor ---
+  const TICKER_LIVE_POLL_INTERVAL_MS = 3000;
+
+  function syncTickerDisplayFromConfig(cfg, { forceInputs = false, emptyInputFallback = '' } = {}) {
+    if (!cfg || typeof cfg !== 'object') return;
+    const hasText = typeof cfg.current_ticker === 'string';
+    const rawText = hasText ? cfg.current_ticker : '';
+    const hasSpeed = cfg.ticker_speed !== undefined && cfg.ticker_speed !== null && Number.isFinite(Number(cfg.ticker_speed)) && Number(cfg.ticker_speed) > 0;
+    const spd = hasSpeed ? Number(cfg.ticker_speed) : 80;
+
+    if (hasText) {
+      const liveTextEl = document.getElementById('ticker-live-current-text');
+      if (liveTextEl) {
+        liveTextEl.textContent = rawText || '（未設定）';
+      }
+      const textEl = document.getElementById('ticker-text-input');
+      if (textEl && (forceInputs || (!state.tickerDraftDirty && document.activeElement !== textEl))) {
+        textEl.value = rawText || emptyInputFallback;
+      }
+    }
+
+    if (hasSpeed) {
+      const liveSpeedEl = document.getElementById('ticker-live-current-speed');
+      if (liveSpeedEl) {
+        liveSpeedEl.textContent = String(spd);
+      }
+      const speedEl = document.getElementById('ticker-speed-range');
+      const speedLabelEl = document.getElementById('ticker-speed-label');
+      if (speedEl && (forceInputs || (!state.tickerDraftDirty && document.activeElement !== speedEl))) {
+        speedEl.value = String(spd);
+        if (speedLabelEl) speedLabelEl.textContent = String(spd);
+      }
+    }
+  }
+
+  async function refreshTickerDisplay() {
+    const myEpoch = ++state.tickerSyncEpoch;
+    try {
+      const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+      const res = await doFetch('/api/config', { cache: 'no-store' });
+      if (!res || !res.ok) return false;
+      const cfg = await res.json();
+      if (myEpoch !== state.tickerSyncEpoch) return false;
+      if (state.config && typeof state.config === 'object') {
+        if (typeof cfg.current_ticker === 'string') {
+          state.config.current_ticker = cfg.current_ticker;
+        }
+        if (cfg.ticker_speed !== undefined) {
+          state.config.ticker_speed = cfg.ticker_speed;
+        }
+      }
+      syncTickerDisplayFromConfig(cfg);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function stopTickerLivePolling() {
+    if (state.tickerPollTimer !== null) {
+      if (typeof clearInterval === 'function') {
+        clearInterval(state.tickerPollTimer);
+      }
+      state.tickerPollTimer = null;
+    }
+  }
+
+  function startTickerLivePolling({ immediate = true } = {}) {
+    stopTickerLivePolling();
+    if (state.activeTab !== 'ticker' || (typeof document !== 'undefined' && document.hidden)) {
+      return;
+    }
+    if (immediate) {
+      refreshTickerDisplay();
+    }
+    if (typeof setInterval !== 'function') {
+      return;
+    }
+    state.tickerPollTimer = setInterval(() => {
+      if (state.activeTab !== 'ticker' || (typeof document !== 'undefined' && document.hidden)) {
+        stopTickerLivePolling();
+        return;
+      }
+      refreshTickerDisplay();
+    }, TICKER_LIVE_POLL_INTERVAL_MS);
+  }
+
   function broadcastTicker(text, speed) {
     try {
       const ch = new BroadcastChannel('stream_ticker_broadcast_v1');
@@ -2189,10 +2295,24 @@
         if (!txt) return;
         const textEl = document.getElementById('ticker-text-input');
         const speedEl = document.getElementById('ticker-speed-range');
+        const revAtSave = state.tickerDraftRev;
         if (textEl) textEl.value = txt;
         const speed = Number(speedEl ? speedEl.value : 80);
         try {
           await apiSaveConfig({ current_ticker: txt, ticker_speed: speed });
+          if (state.config && typeof state.config === 'object') {
+            state.config.current_ticker = txt;
+            state.config.ticker_speed = speed;
+          }
+          state.tickerSyncEpoch += 1;
+          const draftUnchanged = state.tickerDraftRev === revAtSave;
+          if (draftUnchanged) {
+            state.tickerDraftDirty = false;
+          }
+          syncTickerDisplayFromConfig(
+            { current_ticker: txt, ticker_speed: speed },
+            { forceInputs: draftUnchanged }
+          );
           broadcastTicker(txt, speed);
           showToast(`「${state.tickerPresets[idx].label || '定型文'}」をお知らせバーへ反映しました`);
           refreshDashboardConfig();
@@ -2269,10 +2389,17 @@
       syncCommonInputsFromConfig(cfg);
 
       // Ticker editor
-      document.getElementById('ticker-text-input').value = cfg.current_ticker || DEFAULT_TICKER_PRESETS[1].msg;
-      const spd = Number(cfg.ticker_speed) || 80;
-      document.getElementById('ticker-speed-range').value = String(spd);
-      document.getElementById('ticker-speed-label').textContent = String(spd);
+      state.tickerSyncEpoch += 1;
+      syncTickerDisplayFromConfig(
+        {
+          current_ticker: typeof cfg.current_ticker === 'string' ? cfg.current_ticker : '',
+          ticker_speed: Number(cfg.ticker_speed) || 80,
+        },
+        {
+          forceInputs: !state.tickerDraftDirty,
+          emptyInputFallback: DEFAULT_TICKER_PRESETS[1].msg,
+        }
+      );
 
       const configuredCount = getConfiguredCount();
       state.guideOpen = (
@@ -2413,16 +2540,38 @@
     });
 
     // Ticker Editor events
+    const tickerTextInput = document.getElementById('ticker-text-input');
+    tickerTextInput.addEventListener('input', () => {
+      state.tickerDraftDirty = true;
+      state.tickerDraftRev += 1;
+    });
+
     const speedRange = document.getElementById('ticker-speed-range');
     speedRange.addEventListener('input', () => {
+      state.tickerDraftDirty = true;
+      state.tickerDraftRev += 1;
       document.getElementById('ticker-speed-label').textContent = speedRange.value;
     });
 
     document.getElementById('btn-ticker-apply').addEventListener('click', async () => {
-      const text = document.getElementById('ticker-text-input').value.trim();
+      const text = tickerTextInput.value.trim();
       const speed = Number(speedRange.value) || 80;
+      const revAtSave = state.tickerDraftRev;
       try {
         await apiSaveConfig({ current_ticker: text, ticker_speed: speed });
+        if (state.config && typeof state.config === 'object') {
+          state.config.current_ticker = text;
+          state.config.ticker_speed = speed;
+        }
+        state.tickerSyncEpoch += 1;
+        const draftUnchanged = state.tickerDraftRev === revAtSave;
+        if (draftUnchanged) {
+          state.tickerDraftDirty = false;
+        }
+        syncTickerDisplayFromConfig(
+          { current_ticker: text, ticker_speed: speed },
+          { forceInputs: draftUnchanged }
+        );
         broadcastTicker(text, speed);
         showToast('お知らせバーを即時反映して保存しました');
         refreshDashboardConfig();
@@ -2904,6 +3053,28 @@
       };
     } catch (e) {}
 
+    try {
+      const tickerBc = new BroadcastChannel('stream_ticker_broadcast_v1');
+      tickerBc.onmessage = (ev) => {
+        const d = ev && ev.data;
+        if (!d || typeof d !== 'object') return;
+        const patch = {};
+        if ((d.type === 'UPDATE_TICKER' || d.type === 'UPDATE_TEXT') && typeof d.text === 'string') {
+          patch.current_ticker = d.text;
+        }
+        if ((d.type === 'UPDATE_TICKER' || d.type === 'UPDATE_SPEED') && typeof d.speed === 'number' && Number.isFinite(d.speed) && d.speed > 0) {
+          patch.ticker_speed = d.speed;
+        }
+        if (Object.prototype.hasOwnProperty.call(patch, 'current_ticker') || Object.prototype.hasOwnProperty.call(patch, 'ticker_speed')) {
+          state.tickerSyncEpoch += 1;
+          if (state.config && typeof state.config === 'object') {
+            Object.assign(state.config, patch);
+          }
+          syncTickerDisplayFromConfig(patch);
+        }
+      };
+    } catch (e) {}
+
     window.addEventListener('focus', () => {
       refreshDashboardConfig().then((refreshed) => {
         if (refreshed) refreshObsStatus({ force: false });
@@ -2918,7 +3089,16 @@
         refreshDashboardConfig().then((refreshed) => {
           if (refreshed) refreshObsStatus({ force: false });
         });
+        if (state.activeTab === 'ticker') {
+          startTickerLivePolling({ immediate: false });
+        }
+      } else {
+        stopTickerLivePolling();
       }
+    });
+
+    window.addEventListener('beforeunload', () => {
+      stopTickerLivePolling();
     });
   }
 

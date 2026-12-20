@@ -20,7 +20,9 @@ Issue #192 Phase 1: サーバー側 OBS WebSocket Hub 基盤と HTTP/SSE API 結
   - SSE 初期 snapshot 配信、シーン切替・CustomEvent (UPDATE_TICKER)・配信状態・シーン一覧配信、
     ?events=... フィルタ、遅いクライアントの resync_required + snapshot、同時接続上限 503
   - POST /api/twitch/save-config での obs_ws_port / obs_password 保存時 Hub 再接続通知 (400/409 時は非発火)
-  - obs_hub_enabled の GET /api/config 既定値 False・非 bool 拒否 (T3)
+  - obs_hub_enabled の GET /api/config 既定値 True（Phase 2a）・明示 False 保持・非 bool 拒否／破損時 False 正規化 (T3)
+  - POST /api/obs/hub/command ホワイトリスト 9 コマンド許可・未許可 403・不正入力 400・非 JSON 415・未認証/Origin 403（副作用なし）・config_corrupt 503・timeout 504・OBS 207/600 分類
+  - 初回 partial 同期の欠損項目軽量リトライ（同一 epoch・T1/T2 維持）
 """
 
 import base64
@@ -1051,6 +1053,7 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
             mock.patch.object(server_handler, "_OBS_HUB_ENABLED", True),
             mock.patch.object(server_handler, "_OBS_HUB_HEARTBEAT_SEC", 0.5),
             mock.patch.object(server_handler, "_get_obs_hub_snapshot", self.hub.get_snapshot),
+            mock.patch.object(server_handler, "_send_obs_hub_command", self.hub.send_command),
             mock.patch.object(server_handler, "_request_obs_hub_reconnect", self.hub.request_reconnect),
             mock.patch.object(server_handler, "_notify_obs_hub_config_changed", self.hub.notify_config_changed),
             mock.patch.object(server_handler, "_open_obs_hub_stream", self.hub.open_sse_stream),
@@ -1214,10 +1217,28 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
         self.hub.start()
         self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected"))
 
-        # GET /api/config の obs_hub_enabled は既定 False
+        # GET /api/config の obs_hub_enabled は Phase 2a で未設定時 True (既定 ON)
         st_cfg, _, raw_cfg = _http_request(self.port, "GET", "/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertIs(json.loads(raw_cfg.decode("utf-8"))["obs_hub_enabled"], False)
+        self.assertIs(json.loads(raw_cfg.decode("utf-8"))["obs_hub_enabled"], True)
+
+        # 明示的 false は切り戻しとして保持され、非 bool 破損値は読込時に安全側 False へ正規化される
+        with open(self.cfg_path, "r", encoding="utf-8") as f:
+            base_cfg = json.load(f)
+        for disk_val, expected in ((False, False), ("false", False), ("true", False), (1, False), (True, True)):
+            with open(self.cfg_path, "w", encoding="utf-8") as f:
+                json.dump(dict(base_cfg, obs_hub_enabled=disk_val), f)
+            server_config._CONFIG_CACHE["key"] = None
+            server_config._CONFIG_CACHE["value"] = None
+            server_config._CONFIG_CACHE["status"] = None
+            st_c, _, raw_c = _http_request(self.port, "GET", "/api/config")
+            self.assertEqual(st_c, 200)
+            self.assertIs(json.loads(raw_c.decode("utf-8"))["obs_hub_enabled"], expected, f"disk_val={disk_val!r}")
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(base_cfg, f)
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+        server_config._CONFIG_CACHE["status"] = None
 
         # T3: 非 bool の obs_hub_enabled は 400 で拒否され副作用なし
         epoch_before = self.hub.get_snapshot()["epoch"]
@@ -1354,6 +1375,400 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
                 self.assertIn(b": heartbeat\n\n", buf)
             finally:
                 conn.close()
+
+    def test_hub_command_whitelist_validation_auth_and_error_classification(self):
+        # Phase 2a: POST /api/obs/hub/command 結合テスト (T3 / T6 / T7 / ST-2)
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
+
+        # ホワイトリスト 9 コマンド完全一致検証
+        expected_whitelist = {
+            "GetStreamStatus",
+            "GetCurrentProgramScene",
+            "GetSceneList",
+            "GetOutputList",
+            "GetStats",
+            "SetCurrentProgramScene",
+            "StopOutput",
+            "StopStream",
+            "BroadcastCustomEvent",
+        }
+        self.assertEqual(set(obs_hub.ALLOWED_HUB_COMMANDS), expected_whitelist)
+
+        def cmd_handler(req_type, req_data, _conn, _srv):
+            if req_type == "GetStats":
+                return True, 100, {"outputTotalFrames": 120, "outputSkippedFrames": 3}
+            if req_type == "GetOutputList":
+                return True, 100, {"outputs": [{"outputName": "adv_stream", "outputActive": True}]}
+            if req_type == "SetCurrentProgramScene":
+                if req_data.get("sceneName") == "TRANSIENT":
+                    return False, 207, {}
+                if req_data.get("sceneName") == "MISSING":
+                    return False, 600, {}
+                return True, 100, {"switched": req_data.get("sceneName")}
+            if req_type == "StopOutput":
+                return True, 100, {"stopped": req_data.get("outputName")}
+            if req_type == "StopStream":
+                return True, 100, {"streamStopped": True}
+            if req_type == "BroadcastCustomEvent":
+                return True, 100, {"broadcasted": True}
+            if req_type == "GetSceneList":
+                # タイムアウト検証用: request_data.slow=True の場合は応答しない
+                if req_data.get("slow"):
+                    time.sleep(0.8)
+                    return True, 100, {"scenes": []}
+            return None
+
+        self.fake_obs.request_handler = cmd_handler
+        self.fake_obs.received_requests.clear()
+
+        # 1. ホワイトリスト 9 コマンドすべてが 200 OK で実行できること
+        for req_type, req_data in (
+            ("GetStreamStatus", {}),
+            ("GetCurrentProgramScene", {}),
+            ("GetSceneList", {}),
+            ("GetOutputList", {}),
+            ("GetStats", {}),
+            ("SetCurrentProgramScene", {"sceneName": "Live Main"}),
+            ("StopOutput", {"outputName": "vertical_stream"}),
+            ("StopStream", {}),
+            ("BroadcastCustomEvent", {"eventData": {"type": "KEYBOARD_DISPLAY_STATE"}}),
+        ):
+            st, _, raw = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/command",
+                body={"request_type": req_type, "request_data": req_data},
+            )
+            self.assertEqual(st, 200, f"expected 200 for {req_type}, got {st}: {raw}")
+            payload = json.loads(raw.decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            self.assertIsInstance(payload["epoch"], int)
+            self.assertIsInstance(payload["data"], dict)
+
+        # 前後空白トリムは許可、request_data 省略可、timeout_ms クランプ境界も成功
+        st_trim, _, raw_trim = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body={"request_type": "  GetStats  ", "timeout_ms": 100},
+        )
+        self.assertEqual(st_trim, 200)
+        self.assertTrue(json.loads(raw_trim.decode("utf-8"))["ok"])
+
+        # 2. 拒否系（副作用なしアサート = OBS へ一切送信されないこと）
+        self.fake_obs.received_requests.clear()
+
+        # 非 JSON Content-Type -> 415
+        st_415, _, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body=b'{"request_type":"GetStats"}',
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(st_415, 415)
+
+        # JSON 構文不正・非 dict ボディ -> 400
+        for bad_body in (b"{not json", b'["GetStats"]', b'"GetStats"', b"123"):
+            st_bad, _, raw_bad = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/command",
+                body=bad_body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_bad, 400)
+            err = json.loads(raw_bad.decode("utf-8"))["error"]
+            self.assertEqual(err["category"], "invalid_request")
+            self.assertFalse(err["retryable"])
+
+        # request_type / request_data / timeout_ms の不正型 -> 400
+        for bad_payload in (
+            {},
+            {"request_type": ""},
+            {"request_type": "   "},
+            {"request_type": 123},
+            {"request_type": "GetStats", "request_data": None},
+            {"request_type": "GetStats", "request_data": ["a"]},
+            {"request_type": "GetStats", "request_data": "bad"},
+            {"request_type": "GetStats", "timeout_ms": True},
+            {"request_type": "GetStats", "timeout_ms": False},
+            {"request_type": "GetStats", "timeout_ms": None},
+            {"request_type": "GetStats", "timeout_ms": "1000"},
+        ):
+            st_bad, _, raw_bad = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/command",
+                body=bad_payload,
+            )
+            self.assertEqual(st_bad, 400, f"payload={bad_payload!r}")
+            self.assertEqual(json.loads(raw_bad.decode("utf-8"))["error"]["category"], "invalid_request")
+
+        # NaN / Inf は raw JSON / Python 直接呼び出し双方で拒否されること
+        with self.assertRaises(obs_hub.ObsHubCommandError) as ctx_nan:
+            self.hub.send_command("GetStats", {}, timeout=float("nan"))
+        self.assertEqual(ctx_nan.exception.category, "invalid_request")
+        with self.assertRaises(obs_hub.ObsHubCommandError) as ctx_inf:
+            self.hub.send_command("GetStats", {}, timeout=float("inf"))
+        self.assertEqual(ctx_inf.exception.category, "invalid_request")
+        st_nan, _, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body=b'{"request_type":"GetStats","timeout_ms":NaN}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_nan, 400)
+
+        # ホワイトリスト外 -> 403 forbidden_command
+        for forbidden in ("GetSourceScreenshot", "SetInputMute", "GetVersion", "getstats"):
+            st_403, hdrs_403, raw_403 = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/command",
+                body={"request_type": forbidden},
+            )
+            self.assertEqual(st_403, 403, f"expected 403 for {forbidden}")
+            self.assertEqual(hdrs_403.get("connection", "").lower(), "close")
+            err = json.loads(raw_403.decode("utf-8"))["error"]
+            self.assertEqual(err["category"], "forbidden_command")
+            self.assertFalse(err["retryable"])
+
+        # 未認証 LAN・不正トークン・Origin: null (トークン付きでも拒否)・越境 Origin・多値 Origin -> 403 (Connection: close)
+        with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+            for hdrs in (
+                [],
+                [("X-Widget-Token", "wrong-token")],
+                [("Origin", "null"), ("X-Widget-Token", self.api_token)],
+                [("Origin", "https://evil.example")],
+                [("Origin", f"http://127.0.0.1:{self.port}"), ("Origin", "https://evil.example")],
+                [("Origin", f"http://127.0.0.1:{self.port}, https://evil.example")],
+            ):
+                st_rej, hdrs_rej, _ = _http_request(
+                    self.port,
+                    "POST",
+                    "/api/obs/hub/command",
+                    body={"request_type": "GetStats"},
+                    headers=hdrs,
+                )
+                self.assertEqual(st_rej, 403, f"expected 403 for headers={hdrs!r}")
+                self.assertEqual(hdrs_rej.get("connection", "").lower(), "close")
+
+        # 拒否された全リクエストが OBS へ一切送信されていないこと (T7)
+        self.assertEqual(self.fake_obs.received_requests, [])
+
+        # LAN でも有効な X-Widget-Token + 同一オリジンなら 200 OK
+        with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+            st_lan, _, raw_lan = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/command",
+                body={"request_type": "GetStats"},
+                headers=[
+                    ("X-Widget-Token", self.api_token),
+                    ("Origin", f"http://127.0.0.1:{self.port}"),
+                ],
+            )
+            self.assertEqual(st_lan, 200)
+            self.assertTrue(json.loads(raw_lan.decode("utf-8"))["ok"])
+
+        # 3. OBS 応答エラー分類 (207 一時 vs 600 恒久 -> HTTP 200, ok=False)
+        st_207, _, raw_207 = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body={"request_type": "SetCurrentProgramScene", "request_data": {"sceneName": "TRANSIENT"}},
+        )
+        self.assertEqual(st_207, 200)
+        d207 = json.loads(raw_207.decode("utf-8"))
+        self.assertFalse(d207["ok"])
+        self.assertEqual(d207["error"]["category"], "obs_transient")
+        self.assertTrue(d207["error"]["retryable"])
+        self.assertEqual(d207["error"]["obs_code"], 207)
+
+        st_600, _, raw_600 = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body={"request_type": "SetCurrentProgramScene", "request_data": {"sceneName": "MISSING"}},
+        )
+        self.assertEqual(st_600, 200)
+        d600 = json.loads(raw_600.decode("utf-8"))
+        self.assertFalse(d600["ok"])
+        self.assertEqual(d600["error"]["category"], "obs_permanent")
+        self.assertFalse(d600["error"]["retryable"])
+        self.assertEqual(d600["error"]["obs_code"], 600)
+
+        # 4. タイムアウト -> HTTP 504 (retryable: True)
+        st_504, _, raw_504 = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body={"request_type": "GetSceneList", "request_data": {"slow": True}, "timeout_ms": 500},
+        )
+        self.assertEqual(st_504, 504)
+        d504 = json.loads(raw_504.decode("utf-8"))
+        self.assertFalse(d504["ok"])
+        self.assertEqual(d504["error"]["category"], "timeout")
+        self.assertTrue(d504["error"]["retryable"])
+
+        # 5. ST-2: config_corrupt 中は 503 config_corrupt、修復後は 200 へ復帰
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt json")
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+        server_config._CONFIG_CACHE["status"] = None
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "config_corrupt", timeout=3.0))
+        st_corrupt, _, raw_corrupt = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body={"request_type": "GetStats"},
+        )
+        self.assertEqual(st_corrupt, 503)
+        dc = json.loads(raw_corrupt.decode("utf-8"))
+        self.assertEqual(dc["error"]["category"], "config_corrupt")
+        self.assertFalse(dc["error"]["retryable"])
+
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "api_token": self.api_token,
+                    "obs_ws_port": self.obs_port,
+                    "obs_password": "obs-pw-secret-value",
+                },
+                f,
+            )
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+        server_config._CONFIG_CACHE["status"] = None
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
+        st_rec, _, raw_rec = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body={"request_type": "GetStats"},
+        )
+        self.assertEqual(st_rec, 200)
+        self.assertTrue(json.loads(raw_rec.decode("utf-8"))["ok"])
+
+        # 秘密情報が診断ログや応答へ一切漏れていないこと
+        self.assertNotIn("obs-pw-secret-value", self.log_buf.getvalue())
+        self.assertNotIn("obs-pw-secret-value", raw_207.decode("utf-8"))
+
+        # 6. Hub 停止 / 未接続時は 503 hub_disconnected
+        self.hub.stop()
+        st_503, _, raw_503 = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/command",
+            body={"request_type": "GetStats"},
+        )
+        self.assertEqual(st_503, 503)
+        self.assertEqual(json.loads(raw_503.decode("utf-8"))["error"]["category"], "hub_disconnected")
+
+    def test_partial_initial_sync_lightweight_retry_recovers_to_synced(self):
+        # Phase 2a: 初回 GetSceneList 一時失敗 (207) -> partial -> 軽量リトライで synced + snapshot 再配信
+        self.assertEqual(obs_hub.DEFAULT_PARTIAL_RETRY_DELAYS_SEC, (1.0, 2.0))
+        scene_list_calls = {"n": 0}
+
+        def flaky_scene_list(req_type, _req_data, _conn, _srv):
+            if req_type == "GetSceneList":
+                scene_list_calls["n"] += 1
+                if scene_list_calls["n"] == 1:
+                    return False, 207, {}
+            return None
+
+        self.fake_obs.request_handler = flaky_scene_list
+        fast_hub = obs_hub.ObsHub(
+            config_loader=lambda: {
+                "obs_ws_port": self.obs_port,
+                "obs_password": "obs-pw-secret-value",
+            },
+            config_status_getter=lambda: {"status": "ok"},
+            password_fallback_loader=lambda: "",
+            connect_timeout=1.5,
+            request_timeout=2.0,
+            poll_interval=0.05,
+            partial_retry_delays=(0.05, 0.1),
+            backoff_jitter=0.0,
+            log_stream=io.StringIO(),
+        )
+        received_snapshots = []
+        fast_hub.subscribe(
+            lambda ev, payload: received_snapshots.append(dict(payload)) if ev == "snapshot" else None,
+            event_types={"snapshot"},
+        )
+        try:
+            fast_hub.start()
+            self.assertTrue(
+                _wait_until(
+                    lambda: fast_hub.get_snapshot()["state"] == "connected"
+                    and fast_hub.get_snapshot()["sync_status"] == "synced",
+                    timeout=3.0,
+                )
+            )
+            snap = fast_hub.get_snapshot()
+            self.assertEqual(snap["scenes"], ["Starting", "Live Main", "Ending"])
+            self.assertEqual(scene_list_calls["n"], 2)
+            # 初回 partial と回復後 synced の両 snapshot が配信されていること
+            statuses = [s.get("sync_status") for s in received_snapshots if s.get("state") == "connected"]
+            self.assertIn("partial", statuses)
+            self.assertIn("synced", statuses)
+            self.assertTrue(
+                any(d.get("event") == "partial_sync_recovered" for d in fast_hub.get_diagnostics())
+            )
+        finally:
+            fast_hub.stop()
+
+    def test_partial_retry_skips_when_live_scene_list_event_arrived(self):
+        # T1/T2: partial リトライ待機中に SceneListChanged が届いた場合、古い再取得で潰さず synced へ収束
+        scene_list_calls = {"n": 0}
+        first_failed = threading.Event()
+
+        def flaky_once(req_type, _req_data, _conn, _srv):
+            if req_type == "GetSceneList":
+                scene_list_calls["n"] += 1
+                if scene_list_calls["n"] == 1:
+                    first_failed.set()
+                    return False, 207, {}
+            return None
+
+        self.fake_obs.request_handler = flaky_once
+        fast_hub = obs_hub.ObsHub(
+            config_loader=lambda: {
+                "obs_ws_port": self.obs_port,
+                "obs_password": "obs-pw-secret-value",
+            },
+            config_status_getter=lambda: {"status": "ok"},
+            password_fallback_loader=lambda: "",
+            connect_timeout=1.5,
+            request_timeout=2.0,
+            poll_interval=0.05,
+            partial_retry_delays=(0.25, 0.5),
+            backoff_jitter=0.0,
+            log_stream=io.StringIO(),
+        )
+        try:
+            fast_hub.start()
+            self.assertTrue(first_failed.wait(timeout=2.0))
+            self.assertTrue(_wait_until(lambda: fast_hub.get_snapshot()["state"] == "connected", timeout=2.0))
+            self.fake_obs.emit_event(
+                "SceneListChanged",
+                {"scenes": [{"sceneName": "LiveEventScene"}]},
+            )
+            self.assertTrue(
+                _wait_until(lambda: fast_hub.get_snapshot()["scenes"] == ["LiveEventScene"], timeout=2.0)
+            )
+            self.assertTrue(
+                _wait_until(lambda: fast_hub.get_snapshot()["sync_status"] == "synced", timeout=2.0)
+            )
+            self.assertEqual(fast_hub.get_snapshot()["scenes"], ["LiveEventScene"])
+            self.assertEqual(scene_list_calls["n"], 1)
+        finally:
+            fast_hub.stop()
 
 
 if __name__ == "__main__":

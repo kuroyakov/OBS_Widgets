@@ -10,7 +10,7 @@ server/
 ├── __init__.py             # パッケージ初期化・構成概要
 ├── config.py               # 定数 (PORT, TLS_PORT, BASE_DIR, DATA_DIR, SSL_CONTEXT)・パス解決/初回移行・data/twitch_config.json 読み書き
 ├── obs_ws.py               # 最小 OBS WebSocket (v5) クライアント
-├── obs_hub.py              # サーバー側 OBS WebSocket Hub 基盤（単一常時接続・スナップショット・SSE 配信、Phase 1）
+├── obs_hub.py              # サーバー側 OBS WebSocket Hub 基盤（単一常時接続・スナップショット・SSE 配信・コマンド API、Phase 1/2a）
 ├── twitch_api.py           # Twitch OAuth トークン検証・自動リフレッシュ・Helix API 呼び出し・カテゴリ検索・EventSub 登録
 ├── translator.py           # 日本語判定・Google翻訳/MyMemory翻訳
 ├── subtitle_lang.py        # 音声認識字幕ちゃん (jimakuChan) 連動用タイマーステート
@@ -44,7 +44,7 @@ server/
 ## モジュール別詳細
 
 * **[config.py](config.py)**: `PORT`（既定 `8080`、環境変数 `OBS_WIDGETS_PORT` で変更可）、`TLS_PORT`（既定 `8443`、環境変数 `OBS_WIDGETS_TLS_PORT` で変更可。`1〜65535` 範囲外・非数値・TLS 有効時の HTTP との重複時は起動失敗）、`DATA_DIR`（既定 `BASE_DIR/data`、環境変数 `OBS_WIDGETS_DATA_DIR` で上書き可）、`resolve_data_file()` / `resolve_log_dir()` / 旧パスからの初回一本化移行、`CONFIG_FILE` (`data/twitch_config.json`)、`TLS_CERT_FILE` / `TLS_KEY_FILE` (`data/certs/`)、OBS 共通設定（`obs_ws_port`・`obs_scene_names`・`obs_media_sources`・`obs_filter_names`・`obs_audio_sources`・`streamer_name`・`obs_password`）およびお知らせバーのシーン連動割り当て（`ticker_scene_map`）の検証・読み書きを管理（`obs_scene_names` は保存時にキー単位マージと公開 8 スロット間の重複検証を行い、非公開キーを保全します。他 OBS 名マップは対象外）。また `build_outbound_ssl_context()` でサーバー発 HTTPS 用 `SSL_CONTEXT` を構築します（既定ストア → `certifi` → OS 候補パスの順でフォールバックし、証明書検証は常時有効）。カテゴリプリセットはコードに組み込まず、`data/twitch_config.json` の `category_presets` キーで定義します（サーバー起動時に読み込み）。
-* **[obs_hub.py](obs_hub.py)**: Issue #192 Phase 1 のサーバー側 OBS WebSocket Hub 基盤。OBS WebSocket v5 への単一常時接続・単一リーダースレッドでの `op=5`/`op=7` 振り分け・`epoch`/`seq` 世代管理・正規化スナップショット保持・有界キュー付き SSE 配信（`GET /api/obs/hub/state`, `GET /api/obs/hub/stream`, `POST /api/obs/hub/reconnect`）を提供します。Phase 1 のブラウザ SSE (`EventSource`) は `localhost` / OBS CEF 環境限定とし、LAN / iPad Safari からの SSE 認証・利用は Phase 2a/2c へ移管しています（対象外環境では無限再接続を行わず理由を明示してフォールバックします）。
+* **[obs_hub.py](obs_hub.py)**: Issue #192 Phase 1 / #194 Phase 2a のサーバー側 OBS WebSocket Hub 基盤。OBS WebSocket v5 への単一常時接続・単一リーダースレッドでの `op=5`/`op=7` 振り分け・`epoch`/`seq` 世代管理・正規化スナップショット保持・初回 `partial` 同期の欠損項目軽量リトライ（1.0s→2.0s、最大 2 回）・有界キュー付き SSE 配信（`GET /api/obs/hub/state`, `GET /api/obs/hub/stream`, `POST /api/obs/hub/reconnect`）およびホワイトリスト 9 コマンド限定の送信 API（`POST /api/obs/hub/command`：`GetStreamStatus`, `GetCurrentProgramScene`, `GetSceneList`, `GetOutputList`, `GetStats`, `SetCurrentProgramScene`, `StopOutput`, `StopStream`, `BroadcastCustomEvent`）を提供します。Phase 2a では `shared/obs-hub-client.js` の `window.authFetch`（`X-Widget-Token` ヘッダ付与）＋ `ReadableStream` ＋ `AbortController` により、`localhost` / OBS CEF に加えて LAN / iPad Safari からの認証付き SSE 購読・コマンド実行に対応しています（URL クエリへトークンは出しません。401/403 時は無限再接続せず非回復フォールバックを通知します）。
 * **[twitch_api.py](twitch_api.py)**: OAuth トークン検証・自動リフレッシュ、Helix API 呼び出し、カテゴリ検索（`search_twitch_categories`）、EventSub イベント購読登録。
 * **[translator.py](translator.py)**: 外国語コメントの日本語翻訳（LRUキャッシュ・429クールダウン制御付き）。
 * **[subtitle_lang.py](subtitle_lang.py)**: 音声認識字幕ちゃん (jimakuChan) 連動用の翻訳言語ステート管理（5分無発言で英語へ自動復帰）。

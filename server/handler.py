@@ -10,6 +10,7 @@ import html
 import hmac
 import ipaddress
 import json
+import math
 import os
 import posixpath
 import re
@@ -89,10 +90,17 @@ except ImportError as e:
 
 try:
     from .obs_hub import (
+        ALLOWED_HUB_COMMANDS as _ALLOWED_HUB_COMMANDS,
+        DEFAULT_COMMAND_TIMEOUT_MS as _DEFAULT_HUB_COMMAND_TIMEOUT_MS,
+        MAX_COMMAND_TIMEOUT_MS as _MAX_HUB_COMMAND_TIMEOUT_MS,
+        MIN_COMMAND_TIMEOUT_MS as _MIN_HUB_COMMAND_TIMEOUT_MS,
         OBS_HUB_HEARTBEAT_SEC as _OBS_HUB_HEARTBEAT_SEC,
+        ObsHubCommandError as _ObsHubCommandError,
+        make_hub_error as _make_hub_error,
         start_obs_hub as _start_obs_hub,
         stop_obs_hub as _stop_obs_hub,
         get_obs_hub_snapshot as _get_obs_hub_snapshot,
+        send_obs_hub_command as _send_obs_hub_command,
         request_obs_hub_reconnect as _request_obs_hub_reconnect,
         notify_obs_hub_config_changed as _notify_obs_hub_config_changed,
         open_obs_hub_stream as _open_obs_hub_stream,
@@ -106,10 +114,17 @@ except ImportError as e:
             f" (OBS Hub API は無効化されます): {e}",
             file=sys.stderr,
         )
+    _ALLOWED_HUB_COMMANDS = frozenset()
+    _DEFAULT_HUB_COMMAND_TIMEOUT_MS = 4000
+    _MAX_HUB_COMMAND_TIMEOUT_MS = 15000
+    _MIN_HUB_COMMAND_TIMEOUT_MS = 500
     _OBS_HUB_HEARTBEAT_SEC = 15.0
+    _ObsHubCommandError = Exception
+    _make_hub_error = None
     _start_obs_hub = None
     _stop_obs_hub = None
     _get_obs_hub_snapshot = None
+    _send_obs_hub_command = None
     _request_obs_hub_reconnect = None
     _notify_obs_hub_config_changed = None
     _open_obs_hub_stream = None
@@ -1886,7 +1901,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "obs_password": self._visible_obs_password(config),
                 "obs_password_configured": bool(config.get("obs_password") or read_env_local_obs_password()),
                 "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
-                "obs_hub_enabled": bool(config.get("obs_hub_enabled") is True),
+                "obs_hub_enabled": (
+                    config["obs_hub_enabled"]
+                    if isinstance(config.get("obs_hub_enabled"), bool)
+                    else (False if "obs_hub_enabled" in config else True)
+                ),
                 "streamer_name": config.get("streamer_name", ""),
                 "pngtuber_source_name": config.get("pngtuber_source_name", ""),
                 "current_ticker": config.get("current_ticker", ""),
@@ -2960,10 +2979,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self._handle_obs_status(force=force)
             return
 
-        # 14. OBS WebSocket Hub API (Issue #192 Phase 1)
+        # 14. OBS WebSocket Hub API (Issue #192 Phase 1 / Issue #194 Phase 2a)
         #   既存認可境界（localhost または有効 API トークン、不正/多値/null Origin は 403）を踏襲する。
-        #   ※ Phase 1 のブラウザ SSE (EventSource) はカスタムヘッダを付与できないため localhost / OBS CEF 限定とし、
-        #     LAN / iPad Safari からの SSE 認証は Phase 2a/2c へ移管する。
+        #   Phase 2a では authFetch (X-Widget-Token) + ReadableStream により LAN / iPad Safari からも利用可能。
         if parsed.path == "/api/obs/hub/state":
             if not self._require_obs_hub_access():
                 return
@@ -3535,6 +3553,171 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 return
             res = _request_obs_hub_reconnect(reason="api_reconnect")
             self.send_json(res)
+            return
+
+        # 0-OBS-HUB-CMD. OBS WebSocket Hub コマンド API (Issue #194 Phase 2a):
+        #   ホワイトリスト完全一致・厳密入力検証・統一エラー応答（副作用なし拒否）。
+        if parsed.path == "/api/obs/hub/command":
+            if not self._require_obs_hub_access(close_on_reject=True):
+                return
+            cur_epoch = 0
+            if _OBS_HUB_ENABLED and _get_obs_hub_snapshot is not None:
+                try:
+                    snap = _get_obs_hub_snapshot()
+                    if isinstance(snap, dict) and isinstance(snap.get("epoch"), int):
+                        cur_epoch = snap["epoch"]
+                except Exception:
+                    cur_epoch = 0
+
+            def _hub_err(category, retryable=False, obs_code=None, message=None):
+                if _make_hub_error is not None:
+                    return _make_hub_error(
+                        category,
+                        retryable=retryable,
+                        obs_code=obs_code,
+                        message=message,
+                    )
+                return {
+                    "category": category,
+                    "retryable": bool(retryable),
+                    "obs_code": obs_code,
+                    "close_code": None,
+                    "message": message or category,
+                }
+
+            if not json_valid or not isinstance(req_data, dict):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": _hub_err(
+                            "invalid_request",
+                            retryable=False,
+                            message="リクエストボディは有効な JSON オブジェクトである必要があります。",
+                        ),
+                    },
+                    400,
+                )
+                return
+
+            raw_type = req_data.get("request_type")
+            if not isinstance(raw_type, str) or not raw_type.strip():
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": _hub_err(
+                            "invalid_request",
+                            retryable=False,
+                            message="request_type は空でない文字列で指定してください。",
+                        ),
+                    },
+                    400,
+                )
+                return
+            req_type = raw_type.strip()
+            if req_type not in _ALLOWED_HUB_COMMANDS:
+                self.close_connection = True
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": _hub_err("forbidden_command", retryable=False),
+                    },
+                    403,
+                )
+                return
+
+            if "request_data" in req_data:
+                cmd_data = req_data["request_data"]
+                if not isinstance(cmd_data, dict):
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "epoch": cur_epoch,
+                            "error": _hub_err(
+                                "invalid_request",
+                                retryable=False,
+                                message="request_data は JSON オブジェクトで指定してください。",
+                            ),
+                        },
+                        400,
+                    )
+                    return
+            else:
+                cmd_data = {}
+
+            timeout_ms = _DEFAULT_HUB_COMMAND_TIMEOUT_MS
+            if "timeout_ms" in req_data:
+                raw_timeout = req_data["timeout_ms"]
+                if (
+                    isinstance(raw_timeout, bool)
+                    or not isinstance(raw_timeout, (int, float))
+                    or not math.isfinite(raw_timeout)
+                ):
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "epoch": cur_epoch,
+                            "error": _hub_err(
+                                "invalid_request",
+                                retryable=False,
+                                message="timeout_ms は有限な数値で指定してください。",
+                            ),
+                        },
+                        400,
+                    )
+                    return
+                timeout_ms = max(
+                    _MIN_HUB_COMMAND_TIMEOUT_MS,
+                    min(_MAX_HUB_COMMAND_TIMEOUT_MS, float(raw_timeout)),
+                )
+
+            if not _OBS_HUB_ENABLED or _send_obs_hub_command is None:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": _hub_err("hub_disconnected", retryable=True),
+                    },
+                    503,
+                )
+                return
+
+            try:
+                cmd_epoch, cmd_result = _send_obs_hub_command(
+                    req_type,
+                    cmd_data,
+                    timeout=timeout_ms / 1000.0,
+                )
+                self.send_json({"ok": True, "epoch": cmd_epoch, "data": cmd_result}, 200)
+            except _ObsHubCommandError as exc:
+                err_epoch = exc.epoch if isinstance(getattr(exc, "epoch", None), int) else cur_epoch
+                cat = exc.category
+                if cat == "invalid_request":
+                    status_code = 400
+                elif cat == "forbidden_command":
+                    self.close_connection = True
+                    status_code = 403
+                elif cat == "timeout":
+                    status_code = 504
+                elif cat in ("obs_transient", "obs_permanent"):
+                    status_code = 200
+                else:
+                    status_code = 503
+                self.send_json(
+                    {"ok": False, "epoch": err_epoch, "error": exc.error_info},
+                    status_code,
+                )
+            except Exception:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "epoch": cur_epoch,
+                        "error": _hub_err("hub_disconnected", retryable=True),
+                    },
+                    503,
+                )
             return
 
         # 0-EXT. 外部連携の認証情報保存・疎通確認 API (Issue #155):
