@@ -646,9 +646,9 @@ test('?mode=streamer suppresses all forbidden side-effect endpoints, OBS broadca
   assert.equal(h.localStorageWrites.length, 0);
   assert.equal(h.broadcastChannelsCreated.includes('obs_widgets_comment_viewer_v1'), false);
   assert.equal(h.broadcastMessages.length, 0);
-  // pagehide / beforeunload TTS unload listeners not registered
+  // pagehide TTS unload listener not registered; beforeunload only registers StreamerMode.destroy
   assert.equal((h.windowListeners.get('pagehide') || []).length, 0);
-  assert.equal((h.windowListeners.get('beforeunload') || []).length, 0);
+  assert.deepEqual(h.windowListeners.get('beforeunload') || [], [h.ctx.StreamerMode.destroy]);
   // clear_feed remote command did NOT clear streamer timeline
   assert.ok(h.stage.querySelectorAll('.feed-item').length >= 3);
 
@@ -1134,9 +1134,13 @@ function createHubStreamerHarness({
     sandbox.TextDecoder = globalThis.TextDecoder;
     sandbox.ReadableStream = globalThis.ReadableStream;
   }
+  const windowListeners = new Map();
   sandbox.window = sandbox;
   sandbox.location = { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', origin: 'http://localhost:8080', search };
-  sandbox.addEventListener = () => {};
+  sandbox.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, []);
+    windowListeners.get(type).push(fn);
+  };
   sandbox.OBS_LOCAL_ENV = { TWITCH_CHANNEL: 'testchannel', OBS_SCENE_NAMES: { intermission: 'Break' } };
   sandbox.OBSWidgetsEnv = {
     API_BASE: '',
@@ -1162,7 +1166,10 @@ function createHubStreamerHarness({
     vm.runInContext(code, ctx, { filename: name });
   }
   return {
-    ctx, doc, body, stage, cmdCalls, sharedObsCalls, intervals,
+    ctx, doc, body, stage, cmdCalls, sharedObsCalls, intervals, windowListeners,
+    dispatchWindowEvent(type) {
+      for (const fn of (windowListeners.get(type) || [])) fn();
+    },
     triggerSharedConnect() {
       sharedObsConnected = true;
       if (sharedObsCallbacks && sharedObsCallbacks.setupListeners) sharedObsCallbacks.setupListeners(sharedObsInstance);
@@ -1334,6 +1341,133 @@ test('Phase 2a ST-3: failed Hub command releases intermissionInFlight and stopIn
   h.doc.getElementById('sm-stop-confirm-exec').click();
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
+  assert.equal(h.ctx.StreamerMode.getState().stopInFlight, false);
+  assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, false);
+
+  h.ctx.StreamerMode.destroy();
+});
+
+test('Phase 2a: beforeunload invokes destroy(), closing Hub SSE and stopping timers', async () => {
+  const h = createHubStreamerHarness();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(MockHubEventSource.instances.length, 1);
+  const es = MockHubEventSource.instances[0];
+  es.triggerOpen();
+  es.emit('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 1,
+    seq: 1,
+    current_program_scene: 'Live Main',
+    scenes: ['Live Main', 'Break'],
+    stream: { active: true, duration_ms: 5000 },
+    last_error: null,
+  });
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(es.closed, false);
+  const stBefore = h.ctx.StreamerMode.getState();
+  const timersBefore = [stBefore.awayPollTimer, stBefore.elapsedTimer, stBefore.obsResyncTimer].filter(Boolean);
+  assert.ok(timersBefore.length > 0);
+  assert.ok(timersBefore.every(t => !t.cleared));
+
+  h.dispatchWindowEvent('beforeunload');
+
+  const stAfter = h.ctx.StreamerMode.getState();
+  assert.equal(es.closed, true);
+  assert.equal(stAfter.hubClient, null);
+  assert.equal(stAfter.awayPollTimer, null);
+  assert.equal(stAfter.elapsedTimer, null);
+  assert.equal(stAfter.obsResyncTimer, null);
+  assert.equal(timersBefore.every(t => t.cleared), true);
+});
+
+test('Phase 2a ST-3: disconnect/generation bump while awaiting GetOutputList aborts StopOutput/StopStream and releases stopInFlight', async () => {
+  let resolveGetOutputList;
+  let deferNextGetOutputList = false;
+  let currentEpoch = 1;
+  const h = createHubStreamerHarness({
+    commandHandler: async (parsed) => {
+      if (parsed.request_type === 'GetStreamStatus') {
+        return { ok: true, status: 200, async json() { return { ok: true, epoch: currentEpoch, data: { outputActive: true, outputDuration: 1000, outputTotalFrames: 100, outputSkippedFrames: 0, outputCongestion: 0 } }; } };
+      }
+      if (parsed.request_type === 'GetOutputList') {
+        if (deferNextGetOutputList) {
+          deferNextGetOutputList = false;
+          return new Promise((resolve) => {
+            resolveGetOutputList = () => resolve({
+              ok: true,
+              status: 200,
+              async json() {
+                return { ok: true, epoch: 1, data: { outputs: [{ outputName: 'Vertical Canvas Output', outputActive: true, outputFlags: { OBS_OUTPUT_SERVICE: true } }] } };
+              },
+            });
+          });
+        }
+        return { ok: true, status: 200, async json() { return { ok: true, epoch: currentEpoch, data: { outputs: [] } }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, epoch: currentEpoch, data: {} }; } };
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const es = MockHubEventSource.instances[0];
+  es.triggerOpen();
+  es.emit('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 1,
+    seq: 1,
+    current_program_scene: 'Live Main',
+    scenes: ['Live Main', 'Break'],
+    stream: { active: true, duration_ms: 1000 },
+    last_error: null,
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  h.cmdCalls.length = 0;
+  deferNextGetOutputList = true;
+  h.doc.getElementById('sm-btn-stop-stream').click();
+  const chk = h.doc.getElementById('sm-stop-confirm-chk');
+  chk.checked = true;
+  chk.dispatchEvent('change');
+  h.doc.getElementById('sm-stop-confirm-exec').click();
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(h.ctx.StreamerMode.getState().stopInFlight, true);
+  assert.equal(typeof resolveGetOutputList, 'function');
+
+  // Disconnect and reconnect (bumping obsGen) while GetOutputList is in flight
+  currentEpoch = 2;
+  es.emit('snapshot', {
+    ok: true,
+    state: 'disconnected',
+    epoch: 2,
+    seq: 1,
+    last_error: { category: 'disconnected', retryable: true, message: 'lost' },
+  });
+  currentEpoch = 3;
+  es.emit('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 3,
+    seq: 1,
+    current_program_scene: 'Live Main',
+    scenes: ['Live Main', 'Break'],
+    stream: { active: true, duration_ms: 2000 },
+    last_error: null,
+  });
+
+  resolveGetOutputList();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const stopCmds = h.cmdCalls.filter(c => c.request_type === 'StopOutput' || c.request_type === 'StopStream');
+  assert.equal(stopCmds.length, 0);
   assert.equal(h.ctx.StreamerMode.getState().stopInFlight, false);
   assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, false);
 

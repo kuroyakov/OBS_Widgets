@@ -1007,17 +1007,17 @@
       state.config.configured_widgets = cfg.configured_widgets;
       state.config.config_status = cfg.config_status;
       state.config.wizard_completed = Boolean(cfg.wizard_completed);
-      if (typeof cfg.current_ticker === 'string') {
-        state.config.current_ticker = cfg.current_ticker;
-      }
-      if (cfg.ticker_speed !== undefined) {
-        state.config.ticker_speed = cfg.ticker_speed;
-      }
       state.configuredWidgets = Object.assign({}, (cfg && cfg.configured_widgets) || {});
       applyConfigStatusBanner(cfg);
       renderDashboard();
       syncOnboardingGuideVisibility();
       if (myTickerEpoch === state.tickerSyncEpoch) {
+        if (typeof cfg.current_ticker === 'string') {
+          state.config.current_ticker = cfg.current_ticker;
+        }
+        if (cfg.ticker_speed !== undefined) {
+          state.config.ticker_speed = cfg.ticker_speed;
+        }
         syncTickerDisplayFromConfig(cfg);
       }
       return true;

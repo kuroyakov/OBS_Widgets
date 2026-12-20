@@ -1118,25 +1118,29 @@
     }
     if (!dom.modalCheck || !dom.modalCheck.checked) return;
 
+    const expectedGen = state.obsGen;
     state.stopInFlight = true;
     updateStopStreamUi();
     closeStopModal();
     try {
       const outputRes = await callObsCommand('GetOutputList').catch(() => null);
+      if (expectedGen !== state.obsGen || !state.obsConnected) return;
       const outputs = (outputRes && Array.isArray(outputRes.outputs)) ? outputRes.outputs : [];
       const activeExtra = outputs.filter(o => isExtraStreamOutput(o) && o.outputActive);
       for (const out of activeExtra) {
+        if (expectedGen !== state.obsGen || !state.obsConnected) return;
         try {
           await callObsCommand('StopOutput', { outputName: out.outputName });
         } catch (e) {}
       }
+      if (expectedGen !== state.obsGen || !state.obsConnected) return;
       try {
         await callObsCommand('StopStream');
       } catch (e) {}
     } finally {
       state.stopInFlight = false;
       updateStopStreamUi();
-      syncObsStatus(state.obsGen);
+      if (state.obsConnected) syncObsStatus(state.obsGen);
     }
   }
 
@@ -1407,4 +1411,8 @@
   probeControllerLink();
   pollAwayState();
   state.awayPollTimer = setInterval(pollAwayState, AWAY_POLL_INTERVAL_MS);
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', destroy);
+  }
 })();
