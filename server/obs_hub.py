@@ -1794,6 +1794,21 @@ def send_obs_hub_command(request_type, request_data=None, *, timeout=None):
     return get_obs_hub().send_command(request_type, request_data=request_data, timeout=timeout)
 
 
+def send_obs_hub_request(request_type, request_data=None, *, timeout=None):
+    """内部サーバーモジュール向け: Hub の単一接続経由で op=6 リクエストを送信し responseData を返す。"""
+    return get_obs_hub().send_request(request_type, request_data=request_data, timeout=timeout)
+
+
+def subscribe_obs_hub(callback, event_types=None):
+    """内部サーバーモジュール向け: Hub イベント購読を登録し sub_id を返す。"""
+    return get_obs_hub().subscribe(callback, event_types=event_types)
+
+
+def unsubscribe_obs_hub(sub_id):
+    """内部サーバーモジュール向け: subscribe_obs_hub で登録した購読を解除する。"""
+    return get_obs_hub().unsubscribe(sub_id)
+
+
 def request_obs_hub_reconnect(reason="manual"):
     return get_obs_hub().request_reconnect(reason=reason)
 
@@ -1818,9 +1833,97 @@ def close_obs_hub_ws_stream(sub):
     get_obs_hub().close_ws_stream(sub)
 
 
+def is_obs_hub_running():
+    with _HUB_LOCK:
+        hub = _HUB_INSTANCE
+    if hub is None:
+        return False
+    return hub.is_running()
+
+
 def is_obs_hub_stopped():
     with _HUB_LOCK:
         hub = _HUB_INSTANCE
     if hub is None:
         return True
     return hub.is_stopped()
+
+
+class HubObsClientAdapter:
+    """ObsWebSocketClient 互換インタフェースを Hub send_obs_hub_request へ委譲する軽量アダプタ。
+
+    ソケットやスレッドを一切持たず、close() / __exit__() は共有 Hub を閉じない no-op とする。
+    """
+
+    def __init__(self, *, request_fn=None, timeout=None):
+        self._request_fn = request_fn or send_obs_hub_request
+        self._timeout = timeout
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def close(self):
+        return None
+
+    def request(self, request_type, request_data=None):
+        data = self._request_fn(request_type, request_data=request_data, timeout=self._timeout)
+        return data if isinstance(data, dict) else {}
+
+    def get_input_list(self, input_kind=None):
+        req = {"inputKind": input_kind} if input_kind else {}
+        return self.request("GetInputList", req).get("inputs", [])
+
+    def get_canvas_list(self):
+        return self.request("GetCanvasList").get("canvases", [])
+
+    def get_scene_list(self, canvas_uuid=None):
+        req = {"canvasUuid": canvas_uuid} if canvas_uuid else {}
+        return self.request("GetSceneList", req).get("scenes", [])
+
+    def get_input_volume(self, input_name):
+        return self.request("GetInputVolume", {"inputName": input_name})
+
+    def set_input_volume(self, input_name, volume_db=None, volume_mul=None):
+        req = {"inputName": input_name}
+        if volume_db is not None:
+            req["inputVolumeDb"] = float(volume_db)
+        elif volume_mul is not None:
+            req["inputVolumeMul"] = float(volume_mul)
+        else:
+            raise ValueError("volume_db または volume_mul の指定が必要です")
+        self.request("SetInputVolume", req)
+
+    def get_input_mute(self, input_name):
+        data = self.request("GetInputMute", {"inputName": input_name})
+        return bool(data.get("inputMuted", False))
+
+    def set_input_mute(self, input_name, muted):
+        self.request("SetInputMute", {
+            "inputName": input_name,
+            "inputMuted": bool(muted),
+        })
+
+    def get_source_filter_list(self, source_name):
+        return self.request("GetSourceFilterList", {"sourceName": source_name}).get("filters", [])
+
+    def set_source_filter_enabled(self, source_name, filter_name, enabled):
+        self.request("SetSourceFilterEnabled", {
+            "sourceName": source_name,
+            "filterName": filter_name,
+            "filterEnabled": bool(enabled),
+        })
+
+    def get_hotkey_list(self):
+        return self.request("GetHotkeyList").get("hotkeys", [])
+
+    def trigger_hotkey_by_name(self, hotkey_name, context_name=None):
+        req = {"hotkeyName": hotkey_name}
+        if context_name:
+            req["contextName"] = context_name
+        self.request("TriggerHotkeyByName", req)
+
+    def broadcast_custom_event(self, event_data):
+        self.request("BroadcastCustomEvent", {"eventData": event_data})

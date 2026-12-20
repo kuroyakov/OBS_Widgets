@@ -30,6 +30,16 @@ from server.config import (
     migrate_legacy_file,
     read_env_local_obs_password,
 )
+from server.obs_hub import (
+    HUB_STATE_CONNECTED,
+    HubObsClientAdapter,
+    ObsHubCommandError,
+    classify_obs_error,
+    get_obs_hub_snapshot,
+    send_obs_hub_request,
+    subscribe_obs_hub,
+    unsubscribe_obs_hub,
+)
 from server.obs_ws import (
     EVENT_SUBSCRIPTION_INPUTS,
     ObsWebSocketClient,
@@ -133,6 +143,8 @@ def is_link_config_active(link_cfg):
 
 def extract_obs_error_code(exc):
     """例外から OBS WebSocket の RequestStatus code を取り出す。取得できなければ None。"""
+    if isinstance(exc, ObsHubCommandError):
+        return exc.obs_code
     code = getattr(exc, "code", None)
     if isinstance(code, int) and not isinstance(code, bool):
         return code
@@ -147,14 +159,17 @@ def extract_obs_error_code(exc):
 
 def is_permanent_obs_error(exc):
     """対象不存在など再試行しても解決しない恒久的な拒否かどうかを判定する。"""
+    if isinstance(exc, ObsHubCommandError):
+        return exc.category == "obs_permanent"
     if not isinstance(exc, ObsWsError):
         return False
-    code = extract_obs_error_code(exc)
-    return code in _PERMANENT_OBS_ERROR_CODES
+    return classify_obs_error(exc, is_request=True)["category"] == "obs_permanent"
 
 
 def is_transport_error(exc):
     """ソケット切断・タイムアウトなど WebSocket 接続自体の異常かどうかを判定する。"""
+    if isinstance(exc, ObsHubCommandError):
+        return exc.category in ("hub_disconnected", "timeout", "not_running")
     if isinstance(exc, OSError):
         return True
     if isinstance(exc, ObsWsError):
@@ -289,7 +304,7 @@ def _enumerate_canvases_safe(client):
             return canvases, False
         # 空リストの場合はメインキャンバス（None）扱い
         return [None], False
-    except ObsWsError as exc:
+    except (ObsWsError, ObsHubCommandError) as exc:
         if is_transport_error(exc):
             raise
         code = extract_obs_error_code(exc)
@@ -343,7 +358,7 @@ def _hide_visible_targets(client, source_names, state_path, stop_event=None):
                 scenes_req = {"canvasUuid": canvas_uuid} if canvas_uuid else {}
                 resp = client.request("GetSceneList", scenes_req)
                 scenes = resp.get("scenes", []) if isinstance(resp, dict) else []
-            except ObsWsError as exc:
+            except (ObsWsError, ObsHubCommandError) as exc:
                 if is_transport_error(exc):
                     raise
                 if is_permanent_obs_error(exc):
@@ -358,7 +373,7 @@ def _hide_visible_targets(client, source_names, state_path, stop_event=None):
                 )
                 had_transient = True
                 continue
-        except ObsWsError as exc:
+        except (ObsWsError, ObsHubCommandError) as exc:
             if is_transport_error(exc):
                 raise
             if is_permanent_obs_error(exc):
@@ -389,7 +404,7 @@ def _hide_visible_targets(client, source_names, state_path, stop_event=None):
                     item_req["canvasUuid"] = canvas_uuid
                 resp = client.request("GetSceneItemList", item_req)
                 scene_items = resp.get("sceneItems", []) if isinstance(resp, dict) else []
-            except ObsWsError as exc:
+            except (ObsWsError, ObsHubCommandError) as exc:
                 if is_transport_error(exc):
                     raise
                 if is_permanent_obs_error(exc):
@@ -461,7 +476,7 @@ def _hide_visible_targets(client, source_names, state_path, stop_event=None):
             req_payload["canvasUuid"] = entry["canvas_uuid"]
         try:
             client.request("SetSceneItemEnabled", req_payload)
-        except ObsWsError as exc:
+        except (ObsWsError, ObsHubCommandError) as exc:
             if is_transport_error(exc):
                 raise
             if is_permanent_obs_error(exc):
@@ -525,7 +540,7 @@ def _restore_hidden_items(client, state_path, stop_event=None):
                 resp = client.request("GetSceneItemList", item_req)
                 items = resp.get("sceneItems", []) if isinstance(resp, dict) else []
                 scene_items_cache[cache_key] = ("ok", items)
-            except ObsWsError as exc:
+            except (ObsWsError, ObsHubCommandError) as exc:
                 if is_transport_error(exc):
                     remaining.extend(recorded[idx:])
                     if changed:
@@ -576,7 +591,7 @@ def _restore_hidden_items(client, state_path, stop_event=None):
                 restore_req["canvasUuid"] = canvas_uuid
             client.request("SetSceneItemEnabled", restore_req)
             changed = True
-        except ObsWsError as exc:
+        except (ObsWsError, ObsHubCommandError) as exc:
             if is_transport_error(exc):
                 remaining.extend(recorded[idx:])
                 if changed:
@@ -640,7 +655,7 @@ def apply_mute_state(
 
         try:
             after_muted = bool(client.get_input_mute(input_name))
-        except ObsWsError as exc:
+        except (ObsWsError, ObsHubCommandError) as exc:
             if is_transport_error(exc):
                 raise
             if is_permanent_obs_error(exc):
@@ -673,7 +688,7 @@ def reconcile(
     """
     try:
         current_muted = bool(client.get_input_mute(input_name))
-    except ObsWsError as exc:
+    except (ObsWsError, ObsHubCommandError) as exc:
         if is_transport_error(exc):
             raise
         if is_permanent_obs_error(exc):
@@ -711,18 +726,27 @@ class SubtitleMuteLinkService:
         reconnect_interval=DEFAULT_RECONNECT_INTERVAL_SEC,
         poll_slice=DEFAULT_POLL_SLICE_SEC,
         retry_reconcile_interval=DEFAULT_RETRY_RECONCILE_SEC,
+        hub_subscribe=None,
+        hub_unsubscribe=None,
+        hub_get_snapshot=None,
+        hub_send_request=None,
     ):
         self._config_loader = config_loader or load_voice_command_config
-        self._client_factory = client_factory or _default_obs_client_factory
+        self._client_factory = client_factory
         self._state_path = state_path or STATE_FILE
         self._reconnect_interval = float(reconnect_interval)
         self._poll_slice = float(poll_slice)
         self._retry_reconcile_interval = float(retry_reconcile_interval)
+        self._hub_subscribe = hub_subscribe
+        self._hub_unsubscribe = hub_unsubscribe
+        self._hub_get_snapshot = hub_get_snapshot
+        self._hub_send_request = hub_send_request
 
         self._ctrl_lock = threading.Lock()
         self._client_lock = threading.Lock()
         self._thread = None
         self._stop_event = None
+        self._wake_event = None
         self._active_client = None
         self._active_signature = None
 
@@ -749,12 +773,16 @@ class SubtitleMuteLinkService:
     def _stop_worker_locked(self, join_timeout=3.0):
         thread = self._thread
         stop_event = self._stop_event
+        wake_event = self._wake_event
         self._thread = None
         self._stop_event = None
+        self._wake_event = None
         self._active_signature = None
 
         if stop_event is not None:
             stop_event.set()
+        if wake_event is not None:
+            wake_event.set()
 
         with self._client_lock:
             client = self._active_client
@@ -789,13 +817,16 @@ class SubtitleMuteLinkService:
                 return False
 
             stop_event = threading.Event()
+            wake_event = threading.Event()
+            target = self._run_direct_loop if self._client_factory is not None else self._run_hub_loop
             thread = threading.Thread(
-                target=self._run_loop,
-                args=(link_cfg, stop_event),
+                target=target,
+                args=(link_cfg, stop_event, wake_event),
                 name="subtitle-mute-link",
                 daemon=True,
             )
             self._stop_event = stop_event
+            self._wake_event = wake_event
             self._thread = thread
             self._active_signature = new_sig
             thread.start()
@@ -810,7 +841,189 @@ class SubtitleMuteLinkService:
         with self._ctrl_lock:
             return self._thread is not None and self._thread.is_alive()
 
-    def _run_loop(self, link_cfg, stop_event):
+    def _run_hub_loop(self, link_cfg, stop_event, wake_event):
+        """OBS Hub のイベント購読・send_obs_hub_request を共有して監視するループ (Phase 2b-Public)。"""
+        input_name = link_cfg["input_name"]
+        source_names = tuple(link_cfg["source_names"])
+        subscribe_fn = self._hub_subscribe or subscribe_obs_hub
+        unsubscribe_fn = self._hub_unsubscribe or unsubscribe_obs_hub
+        get_snapshot_fn = self._hub_get_snapshot or get_obs_hub_snapshot
+        send_request_fn = self._hub_send_request or send_obs_hub_request
+        adapter = HubObsClientAdapter(request_fn=send_request_fn)
+
+        while not stop_event.is_set():
+            sub_id = None
+            event_lock = threading.Lock()
+            state_box = {
+                "hub_connected": False,
+                "current_epoch": -1,
+                "pending_reconcile": False,
+                "pending_mute": None,
+            }
+
+            def _on_hub_event(event_name, payload):
+                if stop_event.is_set() or not isinstance(payload, dict):
+                    return
+                ev_epoch_raw = payload.get("epoch")
+                ev_epoch = (
+                    ev_epoch_raw
+                    if isinstance(ev_epoch_raw, int) and not isinstance(ev_epoch_raw, bool)
+                    else -1
+                )
+                wake = False
+                with event_lock:
+                    if event_name == "connection_state":
+                        if state_box["current_epoch"] >= 0 and ev_epoch >= 0 and ev_epoch < state_box["current_epoch"]:
+                            return
+                        if payload.get("state") == HUB_STATE_CONNECTED:
+                            state_box["hub_connected"] = True
+                            if ev_epoch >= 0:
+                                state_box["current_epoch"] = ev_epoch
+                            state_box["pending_reconcile"] = True
+                            state_box["pending_mute"] = None
+                        else:
+                            state_box["hub_connected"] = False
+                            if ev_epoch >= 0:
+                                state_box["current_epoch"] = ev_epoch
+                            state_box["pending_reconcile"] = False
+                            state_box["pending_mute"] = None
+                        wake = True
+                    elif event_name == "obs_event":
+                        if payload.get("event_type") != "InputMuteStateChanged":
+                            return
+                        ev = payload.get("event_data")
+                        if not isinstance(ev, dict) or ev.get("inputName") != input_name or "inputMuted" not in ev:
+                            return
+                        if state_box["current_epoch"] >= 0 and ev_epoch >= 0 and ev_epoch < state_box["current_epoch"]:
+                            return
+                        state_box["pending_mute"] = (ev_epoch, bool(ev.get("inputMuted")))
+                        wake = True
+                if wake:
+                    wake_event.set()
+
+            try:
+                # 登録を先に完了してからスナップショットを参照し、初回接続イベントの取りこぼしを防ぐ
+                sub_id = subscribe_fn(_on_hub_event, event_types=("connection_state", "obs_event"))
+                snap = get_snapshot_fn()
+                if isinstance(snap, dict) and snap.get("state") == HUB_STATE_CONNECTED:
+                    snap_epoch_raw = snap.get("epoch")
+                    snap_epoch = (
+                        snap_epoch_raw
+                        if isinstance(snap_epoch_raw, int) and not isinstance(snap_epoch_raw, bool)
+                        else -1
+                    )
+                    with event_lock:
+                        if state_box["current_epoch"] < 0 or snap_epoch >= state_box["current_epoch"]:
+                            state_box["hub_connected"] = True
+                            if snap_epoch >= 0:
+                                state_box["current_epoch"] = snap_epoch
+                            state_box["pending_reconcile"] = True
+                            wake_event.set()
+
+                next_retry_at = None
+                while not stop_event.is_set():
+                    with event_lock:
+                        is_conn = state_box["hub_connected"]
+                    if next_retry_at is not None and is_conn:
+                        wait_timeout = min(self._poll_slice, max(0.005, next_retry_at - time.monotonic()))
+                    else:
+                        wait_timeout = self._poll_slice
+                    if wake_event.wait(timeout=wait_timeout):
+                        wake_event.clear()
+                    if stop_event.is_set():
+                        break
+
+                    with event_lock:
+                        do_reconcile = state_box["pending_reconcile"]
+                        mute_ev = state_box["pending_mute"]
+                        is_conn = state_box["hub_connected"]
+                        cur_epoch = state_box["current_epoch"]
+                        state_box["pending_reconcile"] = False
+                        state_box["pending_mute"] = None
+
+                    if not is_conn:
+                        next_retry_at = None
+                        continue
+
+                    try:
+                        if do_reconcile:
+                            needs_retry = reconcile(
+                                adapter,
+                                input_name,
+                                source_names,
+                                self._state_path,
+                                stop_event=stop_event,
+                            )
+                            next_retry_at = (
+                                time.monotonic() + self._retry_reconcile_interval
+                                if needs_retry
+                                else None
+                            )
+                        elif mute_ev is not None:
+                            ev_epoch, muted = mute_ev
+                            if cur_epoch < 0 or ev_epoch < 0 or ev_epoch >= cur_epoch:
+                                needs_retry = apply_mute_state(
+                                    adapter,
+                                    input_name,
+                                    source_names,
+                                    self._state_path,
+                                    muted,
+                                    stop_event=stop_event,
+                                )
+                                next_retry_at = (
+                                    time.monotonic() + self._retry_reconcile_interval
+                                    if needs_retry
+                                    else None
+                                )
+                        elif next_retry_at is not None and time.monotonic() >= next_retry_at:
+                            needs_retry = reconcile(
+                                adapter,
+                                input_name,
+                                source_names,
+                                self._state_path,
+                                stop_event=stop_event,
+                            )
+                            next_retry_at = (
+                                time.monotonic() + self._retry_reconcile_interval
+                                if needs_retry
+                                else None
+                            )
+                    except ObsHubCommandError as exc:
+                        if not stop_event.is_set():
+                            print(
+                                f"[subtitle_mute_link] Hub 経由の同期で一時エラー (category={exc.category}): {exc}",
+                                file=sys.stderr,
+                            )
+                        if exc.category == "timeout":
+                            next_retry_at = time.monotonic() + self._retry_reconcile_interval
+                        else:
+                            # hub_disconnected / config_corrupt 等は次の connection_state=connected で reconcile する
+                            next_retry_at = None
+                    except Exception as exc:
+                        if not stop_event.is_set():
+                            print(
+                                f"[subtitle_mute_link] OBS 監視エラー (再試行します): {exc}",
+                                file=sys.stderr,
+                            )
+                        next_retry_at = time.monotonic() + self._retry_reconcile_interval
+            except Exception as exc:
+                if not stop_event.is_set():
+                    print(
+                        f"[subtitle_mute_link] Hub 購読エラー (再登録します): {exc}",
+                        file=sys.stderr,
+                    )
+            finally:
+                if sub_id is not None:
+                    try:
+                        unsubscribe_fn(sub_id)
+                    except Exception:
+                        pass
+
+            if not stop_event.is_set():
+                stop_event.wait(timeout=self._reconnect_interval)
+
+    def _run_direct_loop(self, link_cfg, stop_event, wake_event=None):
+        """明示的に client_factory が注入された場合の直接接続ループ（テスト互換用）。"""
         input_name = link_cfg["input_name"]
         source_names = tuple(link_cfg["source_names"])
 

@@ -42,6 +42,12 @@ from server.config import (
     read_env_local_obs_password,
     save_twitch_config,
 )
+from server.obs_hub import (
+    HubObsClientAdapter,
+    ObsHubCommandError,
+    is_obs_hub_running,
+    send_obs_hub_request,
+)
 from server.obs_ws import ObsWebSocketClient, ObsWsError
 from server.voice_command import (
     DEFAULT_AWAY_MESSAGE,
@@ -109,6 +115,8 @@ def _extract_obs_error_code(exc):
 
 
 def _is_permanent_obs_error(exc):
+    if isinstance(exc, ObsHubCommandError):
+        return exc.category == "obs_permanent"
     if not isinstance(exc, ObsWsError):
         return False
     return _extract_obs_error_code(exc) in _PERMANENT_OBS_ERROR_CODES
@@ -124,6 +132,15 @@ def _default_obs_client_factory():
         port = OBS_WS_UPSTREAM_PORT
     obs_pw = str(t_cfg.get("obs_password") or "") or read_env_local_obs_password()
     return ObsWebSocketClient(host=host, port=port, password=obs_pw, timeout=4.0)
+
+
+def _resolve_obs_client_factory(obs_client_factory=None):
+    """明示注入があれば優先し、Hub 稼働中は共有 Hub アダプタ、停止時のみ直接接続を返す。"""
+    if obs_client_factory is not None:
+        return obs_client_factory
+    if is_obs_hub_running():
+        return lambda: HubObsClientAdapter(request_fn=send_obs_hub_request)
+    return _default_obs_client_factory
 
 
 def resolve_away_mic_mute_config(vc_cfg):
@@ -269,7 +286,7 @@ class TickerAwayReactor:
         )
 
     def _broadcast_ticker(self, text):
-        factory = self._obs_client_factory or _default_obs_client_factory
+        factory = _resolve_obs_client_factory(self._obs_client_factory)
         try:
             with factory() as client:
                 client.broadcast_custom_event({
@@ -371,7 +388,7 @@ class MicMuteAwayReactor:
         active = bool(state.get("active"))
         seq = state.get("seq")
         load_vc = self._load_vc_config or load_voice_command_config
-        factory = self._obs_client_factory or _default_obs_client_factory
+        factory = _resolve_obs_client_factory(self._obs_client_factory)
 
         with self._lock:
             if self._is_stale(seq):

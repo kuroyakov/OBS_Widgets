@@ -30,6 +30,12 @@ from server.config import (
     migrate_legacy_file,
     read_env_local_obs_password,
 )
+from server.obs_hub import (
+    HubObsClientAdapter,
+    ObsHubCommandError,
+    is_obs_hub_running,
+    send_obs_hub_request,
+)
 from server.obs_ws import ObsWebSocketClient, ObsWsError
 
 VOICE_COMMAND_CONFIG_FILE = os.path.join(DATA_DIR, "voice_command_config.json")
@@ -506,6 +512,15 @@ def _default_obs_client_factory():
     return ObsWebSocketClient(host=host, port=port, password=obs_pw, timeout=4.0)
 
 
+def _resolve_obs_client_factory(obs_client_factory=None):
+    """明示注入があれば優先し、Hub 稼働中は共有 Hub アダプタ、停止時のみ直接接続を返す。"""
+    if obs_client_factory is not None:
+        return obs_client_factory
+    if is_obs_hub_running():
+        return lambda: HubObsClientAdapter(request_fn=send_obs_hub_request)
+    return _default_obs_client_factory
+
+
 def _record_history(entry):
     _HISTORY.appendleft(entry)
 
@@ -516,7 +531,7 @@ def get_history():
 
 
 def get_obs_resources(obs_client_factory=None):
-    factory = obs_client_factory or _default_obs_client_factory
+    factory = _resolve_obs_client_factory(obs_client_factory)
     try:
         with factory() as client:
             inputs = [
@@ -547,6 +562,9 @@ def get_obs_resources(obs_client_factory=None):
                             for f in flts
                             if f.get("filterName")
                         ]
+                except ObsHubCommandError as exc:
+                    if exc.category in ("hub_disconnected", "timeout", "not_running", "config_corrupt"):
+                        raise
                 except ObsWsError:
                     pass
             hotkeys = client.get_hotkey_list()
@@ -600,7 +618,7 @@ def process_utterance(
         if not is_test:
             _LAST_EXEC_TS = now
 
-    factory = obs_client_factory or _default_obs_client_factory
+    factory = _resolve_obs_client_factory(obs_client_factory)
     ok = True
     summary = ""
     error_msg = ""

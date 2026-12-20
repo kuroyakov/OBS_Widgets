@@ -118,6 +118,7 @@ try:
         close_obs_hub_stream as _close_obs_hub_stream,
         open_obs_hub_ws_stream as _open_obs_hub_ws_stream,
         close_obs_hub_ws_stream as _close_obs_hub_ws_stream,
+        is_obs_hub_running as _is_obs_hub_running,
         is_obs_hub_stopped as _is_obs_hub_stopped,
     )
     _OBS_HUB_ENABLED = True
@@ -145,6 +146,7 @@ except ImportError as e:
     _close_obs_hub_stream = None
     _open_obs_hub_ws_stream = None
     _close_obs_hub_ws_stream = None
+    _is_obs_hub_running = None
     _is_obs_hub_stopped = None
     _OBS_HUB_ENABLED = False
 
@@ -664,6 +666,15 @@ def start_optional_modules():
 
     起動に失敗した場合も標準エラーへ警告を出すのみで、サーバー全体の起動を妨げない。
     """
+    if _OBS_HUB_ENABLED and callable(_start_obs_hub):
+        try:
+            _start_obs_hub()
+        except Exception as e:
+            print(
+                f"[handler] 警告: obs_hub の起動に失敗しました"
+                f" (サーバー起動は継続します): {e}",
+                file=sys.stderr,
+            )
     if _AWAY_REACTORS_ENABLED and callable(_start_away_reactors):
         try:
             _start_away_reactors()
@@ -682,22 +693,13 @@ def start_optional_modules():
                 f" (サーバー起動は継続します): {e}",
                 file=sys.stderr,
             )
-    if _OBS_HUB_ENABLED and callable(_start_obs_hub):
-        try:
-            _start_obs_hub()
-        except Exception as e:
-            print(
-                f"[handler] 警告: obs_hub の起動に失敗しました"
-                f" (サーバー起動は継続します): {e}",
-                file=sys.stderr,
-            )
 
 
 def stop_optional_modules():
     """読み込み済みの常駐型任意モジュールを停止する (Issue #39)。"""
-    if _OBS_HUB_ENABLED and callable(_stop_obs_hub):
+    if _SUBTITLE_MUTE_LINK_ENABLED and callable(_stop_subtitle_mute_link):
         try:
-            _stop_obs_hub()
+            _stop_subtitle_mute_link()
         except Exception:
             pass
     if _AWAY_REACTORS_ENABLED and callable(_stop_away_reactors):
@@ -710,9 +712,9 @@ def stop_optional_modules():
             _shutdown_away_reactors()
         except Exception:
             pass
-    if _SUBTITLE_MUTE_LINK_ENABLED and callable(_stop_subtitle_mute_link):
+    if _OBS_HUB_ENABLED and callable(_stop_obs_hub):
         try:
-            _stop_subtitle_mute_link()
+            _stop_obs_hub()
         except Exception:
             pass
     if _CHATCANVAS_ENABLED and callable(_stop_chatcanvas):
@@ -3471,6 +3473,20 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         password = config.get("obs_password", "") or read_env_local_obs_password()
         key = _obs_status_cache_key(port, password)
 
+        # Phase 2b-Public (#205): force=False かつ Hub 稼働中で確定状態なら
+        # スナップショットから即応答し、都度 TCP プローブ接続を避ける。
+        if (
+            not force
+            and _OBS_HUB_ENABLED
+            and callable(_is_obs_hub_running)
+            and _is_obs_hub_running()
+            and callable(_get_obs_hub_snapshot)
+        ):
+            hub_result = self._obs_status_from_hub_snapshot(port)
+            if hub_result is not None:
+                self.send_json(hub_result)
+                return
+
         global _obs_status_inflight
         wait_inflight = None
         my_inflight = None
@@ -3655,6 +3671,77 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "scenes": scenes,
             "sources": sources,
         })
+
+    @classmethod
+    def _obs_status_from_hub_snapshot(cls, expected_port):
+        """稼働中 OBS Hub のスナップショットが確定状態なら /api/obs/status 応答辞書を返す。"""
+        try:
+            snap = _get_obs_hub_snapshot()
+        except Exception:
+            return None
+        if not isinstance(snap, dict):
+            return None
+
+        state = snap.get("state")
+        checked_at = snap.get("updated_at")
+        if not isinstance(checked_at, (int, float)) or isinstance(checked_at, bool):
+            checked_at = time.time()
+
+        if state == "config_corrupt":
+            return {
+                "ok": False,
+                "reason": "config_corrupt",
+                "message": "設定ファイルが破損しているため OBS 接続確認を停止しています。",
+                "port": None,
+                "checked_at": checked_at,
+                "cached": True,
+            }
+
+        obs_info = snap.get("obs") if isinstance(snap.get("obs"), dict) else {}
+        if obs_info.get("port") != expected_port:
+            return None
+
+        if state == "connected":
+            return {
+                "ok": True,
+                "reason": "ok",
+                "message": "OBS WebSocket に接続できています。",
+                "port": expected_port,
+                "checked_at": checked_at,
+                "cached": True,
+            }
+
+        reason_messages = {
+            "auth_failed": "OBS WebSocket のパスワードが一致しません。OBS の「ツール → WebSocket サーバー設定」のパスワードを確認してください。",
+            "not_running": "OBS に接続できませんでした。OBS が起動していることと、「ツール → WebSocket サーバー設定」で WebSocket サーバーが有効になっていることを確認してください。",
+            "timeout": "OBS への接続がタイムアウトしました。OBS が応答しているか、ポート番号を確認してください。",
+            "protocol_error": "OBS WebSocket のプロトコルエラーです。OBS Studio 28 以降（WebSocket v5）を使用しているか確認してください。",
+        }
+
+        if state == "auth_failed":
+            return {
+                "ok": False,
+                "reason": "auth_failed",
+                "message": reason_messages["auth_failed"],
+                "port": expected_port,
+                "checked_at": checked_at,
+                "cached": True,
+            }
+
+        if state == "reconnecting":
+            last_error = snap.get("last_error") if isinstance(snap.get("last_error"), dict) else None
+            category = last_error.get("category") if last_error else None
+            if category in reason_messages:
+                return {
+                    "ok": False,
+                    "reason": category,
+                    "message": reason_messages[category],
+                    "port": expected_port,
+                    "checked_at": checked_at,
+                    "cached": True,
+                }
+
+        return None
 
     @staticmethod
     def _classify_obs_test_error(exc):
