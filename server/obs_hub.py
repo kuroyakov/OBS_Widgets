@@ -522,6 +522,7 @@ class ObsHub:
         self._next_sub_id = 0
         self._internal_subscribers = {}  # sub_id -> (callback, event_types_set_or_None)
         self._sse_subscribers = {}       # sub_id -> HubSseSubscription
+        self._sse_rejected_count = 0
 
     # -- 公開ライフサイクル API ------------------------------------------------
     def start(self):
@@ -586,7 +587,17 @@ class ObsHub:
     # -- スナップショット・診断ログ --------------------------------------------
     def get_snapshot(self):
         with self._state_lock:
-            return self._build_snapshot_locked()
+            snap = self._build_snapshot_locked()
+            with self._sub_lock:
+                snap["sse"] = self._build_sse_metrics_locked()
+            return snap
+
+    def _build_sse_metrics_locked(self):
+        return {
+            "active": len(self._sse_subscribers),
+            "limit": self._max_streams,
+            "rejected": self._sse_rejected_count,
+        }
 
     def get_diagnostics(self):
         with self._state_lock:
@@ -683,6 +694,7 @@ class ObsHub:
         with self._state_lock:
             with self._sub_lock:
                 if len(self._sse_subscribers) >= self._max_streams:
+                    self._sse_rejected_count += 1
                     return None
                 self._next_sub_id += 1
                 sub_id = self._next_sub_id
@@ -693,8 +705,9 @@ class ObsHub:
                     event_filter=event_filter,
                 )
                 snap = self._build_snapshot_locked()
-                sub.enqueue("snapshot", snap)
                 self._sse_subscribers[sub_id] = sub
+                snap["sse"] = self._build_sse_metrics_locked()
+                sub.enqueue("snapshot", snap)
                 return sub
 
     def close_sse_stream(self, sub):

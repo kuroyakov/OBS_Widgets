@@ -4,15 +4,30 @@
 const wsHost = (location.hostname && location.hostname !== '') ? location.hostname : 'localhost';
 const OBS_CONFIG = {
   // HTTPS ページでは env-config が返すトンネル経由のアドレスを使う (Issue #115)
-  address: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_DEFAULT_ADDRESS) || `ws://${wsHost}:4455`,
-  password: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_DEFAULT_PASSWORD) || '',
-  bgmSource: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_MEDIA_SOURCES && window.OBSWidgetsEnv.OBS_MEDIA_SOURCES.bgm) || 'BGM',
-  filterFadeOut: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_FILTER_NAMES && window.OBSWidgetsEnv.OBS_FILTER_NAMES.bgmFadeOut) || 'Fade Out',
-  filterFadeIn: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_FILTER_NAMES && window.OBSWidgetsEnv.OBS_FILTER_NAMES.bgmFadeIn) || 'Fade In',
-  monitorAudioSource: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_AUDIO_SOURCES && window.OBSWidgetsEnv.OBS_AUDIO_SOURCES.desktop) || 'Desktop Audio',
+  address: `ws://${wsHost}:4455`,
+  password: '',
+  bgmSource: 'BGM',
+  filterFadeOut: 'Fade Out',
+  filterFadeIn: 'Fade In',
+  monitorAudioSource: 'Desktop Audio',
   silenceDbThreshold: -45, // 無音判定しきい値 (dB)
   silenceDuration: 5000    // 無音継続時間 (ms)
 };
+
+function syncObsConfigFromEnv() {
+  const env = window.OBSWidgetsEnv || {};
+  const media = env.OBS_MEDIA_SOURCES || {};
+  const filters = env.OBS_FILTER_NAMES || {};
+  const audio = env.OBS_AUDIO_SOURCES || {};
+  OBS_CONFIG.address = env.OBS_DEFAULT_ADDRESS || `ws://${wsHost}:4455`;
+  OBS_CONFIG.password = env.OBS_DEFAULT_PASSWORD || '';
+  OBS_CONFIG.bgmSource = media.bgm || 'BGM';
+  OBS_CONFIG.filterFadeOut = filters.bgmFadeOut || 'Fade Out';
+  OBS_CONFIG.filterFadeIn = filters.bgmFadeIn || 'Fade In';
+  OBS_CONFIG.monitorAudioSource = audio.desktop || 'Desktop Audio';
+  return OBS_CONFIG;
+}
+syncObsConfigFromEnv();
 
 (() => {
   'use strict';
@@ -164,32 +179,39 @@ const OBS_CONFIG = {
   const EVENT_SUBSCRIPTIONS_FULL = (1023 | 65536);
   const EVENT_SUBSCRIPTIONS_NO_METERS = 1023;
 
-  const obsClient = window.OBSWidgetsClient.createManagedObsClient({
-    addresses: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_FALLBACK_ADDRESSES) || [OBS_CONFIG.address],
-    password: OBS_CONFIG.password,
-    eventSubscriptions: EVENT_SUBSCRIPTIONS_FULL,
-    reconnectDelayMs: 3500,
-    setupListeners: (instance) => {
-      instance.on('InputVolumeMeters', handleVolumeMeters);
-      instance.on('CustomEvent', (raw) => {
-        const data = (raw && raw.eventData) || raw;
-        handleRemoteKeyboardControl(data);
-      });
-    },
-    onConnected: (instance) => {
-      obs = instance;
-      isObsConnected = true;
-      obsInfo.textContent = '接続完了 (音量監視中)';
-      obsInfo.className = 'status-ok';
-      broadcastKeyboardState();
-      syncMeterSubscription();
-    },
-    onDisconnected: (err) => {
-      isObsConnected = false;
-      obsInfo.textContent = err && err.message ? `切断/再接続中 (${err.message})` : '切断 (再接続中...)';
-      obsInfo.className = 'status-err';
-    }
-  });
+  let obsClient = null;
+
+  function initAndConnectObs() {
+    // configReady 解決後 (または失敗時フォールバック) に最新値を再同期して接続 (Issue #198)
+    syncObsConfigFromEnv();
+    obsClient = window.OBSWidgetsClient.createManagedObsClient({
+      addresses: (window.OBSWidgetsEnv && window.OBSWidgetsEnv.OBS_FALLBACK_ADDRESSES) || [OBS_CONFIG.address],
+      password: OBS_CONFIG.password,
+      eventSubscriptions: EVENT_SUBSCRIPTIONS_FULL,
+      reconnectDelayMs: 3500,
+      setupListeners: (instance) => {
+        instance.on('InputVolumeMeters', handleVolumeMeters);
+        instance.on('CustomEvent', (raw) => {
+          const data = (raw && raw.eventData) || raw;
+          handleRemoteKeyboardControl(data);
+        });
+      },
+      onConnected: (instance) => {
+        obs = instance;
+        isObsConnected = true;
+        obsInfo.textContent = '接続完了 (音量監視中)';
+        obsInfo.className = 'status-ok';
+        broadcastKeyboardState();
+        syncMeterSubscription();
+      },
+      onDisconnected: (err) => {
+        isObsConnected = false;
+        obsInfo.textContent = err && err.message ? `切断/再接続中 (${err.message})` : '切断 (再接続中...)';
+        obsInfo.className = 'status-err';
+      }
+    });
+    obsClient.connect();
+  }
 
   // 停止/稼働状態に合わせて InputVolumeMeters の購読を付け替える (Issue #143 / P-05)。
   // 停止中はメーターを使う処理が存在せず、OBS 側の毎秒約20回の送信も止まる。
@@ -203,7 +225,18 @@ const OBS_CONFIG = {
   }
 
   function connectOBS() {
-    obsClient.connect();
+    const env = window.OBSWidgetsEnv;
+    if (env && env.configReady && typeof env.configReady.then === 'function') {
+      env.configReady
+        .then(() => {
+          initAndConnectObs();
+        })
+        .catch(() => {
+          initAndConnectObs();
+        });
+      return;
+    }
+    initAndConnectObs();
   }
 
   async function setObsFilter(filterToEnable, filterToDisable) {

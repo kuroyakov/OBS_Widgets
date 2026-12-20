@@ -1904,7 +1904,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "obs_hub_enabled": (
                     config["obs_hub_enabled"]
                     if isinstance(config.get("obs_hub_enabled"), bool)
-                    else (False if "obs_hub_enabled" in config else True)
+                    else False
                 ),
                 "streamer_name": config.get("streamer_name", ""),
                 "pngtuber_source_name": config.get("pngtuber_source_name", ""),
