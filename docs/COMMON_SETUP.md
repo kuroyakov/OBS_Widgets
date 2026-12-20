@@ -92,7 +92,7 @@ OBS と連携するウィジェット（シーン連動・BGM 自動ダッキン
 OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`、`BGM`、`Fade In` / `Fade Out`、`Desktop Audio` 等）と異なる場合は、サーバー設定 API（`POST /api/twitch/save-config`）または統合管理画面（`http://localhost:8080/Admin/`）から `obs_scene_names` / `obs_media_sources` / `obs_filter_names` / `obs_audio_sources` を保存して上書きできます（各マップはキー単位でマージされるため、未指定のキーは保持されます。`shared/env-config.local.js` の手動編集は不要です。なお `shared/env-config.local.js` に明示定義されたキーがある場合は引き続きローカル設定が優先されます）。
 
 - **ソース名・フィルタ名設定（「共通設定」タブ）**: `obs_audio_sources.desktop`（監視対象オーディオソース名）・`obs_media_sources.bgm`（BGM メディアソース名）・`obs_filter_names.bgmFadeIn` / `bgmFadeOut`（BGM フェードフィルタ名）を「OBS ソース・フィルタ名設定」カードから編集・保存できます。空欄のまま保存すると各ウィジェットの既定値が使われ、変更の反映には対象ウィジェット（OBS ブラウザソース等）の再読込が必要です。
-- **OBS Hub 共有接続（「共通設定」タブ）**: 「OBS WebSocket 接続設定」カード内の「OBS Hub 共有接続を有効にする（実験的 / 既定 OFF）」トグルから `obs_hub_enabled` を切り替えられます。OBS CEF ブラウザソースの同一オリジン同時接続枠（HTTP/1.1 上限 6 本）を SSE が消費するため、通常は OFF（直接接続）を推奨します（切替後は OBS ブラウザソースの再読込で反映。URL クエリ `?obs_hub=1` / `?obs_hub=0` が優先されます）。
+- **OBS Hub 共有接続（「共通設定」タブ）**: 「OBS WebSocket 接続設定」カード内の「OBS Hub 共有接続を有効にする（既定 ON）」トグルから `obs_hub_enabled` を切り替えられます。既定でサーバー側 OBS Hub（WebSocket `/api/obs/hub/ws`）経由で各ウィジェットと状態を共有します。切り戻しが必要な場合は OFF にするか、個別ウィジェットの URL クエリ `?obs_hub=0` を指定してください（切替後は OBS ブラウザソースの再読込で反映されます）。
 - **お知らせバーのシーン連動設定（「お知らせバー」タブ）**: 横配信側 OBS のシーン一覧を取得し、**Starting（1件）・Live（1〜5件可変・初期2件: `liveMain`/`liveChat`/`live3`〜`live5`）・Intermission（1件: `intermission`）・Ending（1件: `ending`）** ごとのシーン名と割り当てプリセット（`ticker_scene_map`）を設定・保存できます（Aitum Vertical 側のシーンは対象外。Private 版 Controller は当面 Live 1・2 のみ参照します）。
 
 ---

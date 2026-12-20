@@ -338,7 +338,7 @@
         env.configReady
           .then((sData) => {
             if (initEpoch !== obsTransportInitEpoch) return;
-            if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: false })) {
+            if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
               startHubObsClient();
             } else {
               startDirectObsClient();
@@ -346,10 +346,10 @@
           })
           .catch(() => {
             if (initEpoch !== obsTransportInitEpoch) return;
-            startDirectObsClient();
+            startHubObsClient();
           });
       } else {
-        startDirectObsClient();
+        startHubObsClient();
       }
     } catch (_) {
       // 注記レイヤー初期化失敗時は共有画像レイヤーへ影響させず黙って無効化する

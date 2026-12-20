@@ -195,20 +195,18 @@ function createTickerEnv({
   };
 }
 
-test('Issue #196: default OFF uses direct client when obs_hub_enabled is omitted or configReady fails, explicit true enables Hub', async () => {
+test('Issue #204: default ON connects via Hub when obs_hub_enabled is omitted or configReady fails, explicit false stays direct', async () => {
   const hDefault = createTickerEnv();
   hDefault.resolveConfigReady({});
   await new Promise((r) => setImmediate(r));
-  assert.equal(hDefault.getDirectClientCount(), 1);
-  assert.equal(hDefault.getDirectConnectedCount(), 1);
-  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(hDefault.getDirectClientCount(), 0);
+  assert.equal(MockEventSource.instances.length, 1);
 
   const hReject = createTickerEnv();
   hReject.rejectConfigReady(new Error('network error'));
   await new Promise((r) => setImmediate(r));
-  assert.equal(hReject.getDirectClientCount(), 1);
-  assert.equal(hReject.getDirectConnectedCount(), 1);
-  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(hReject.getDirectClientCount(), 0);
+  assert.equal(MockEventSource.instances.length, 1);
 
   const hOn = createTickerEnv();
   hOn.resolveConfigReady({ obs_hub_enabled: true });

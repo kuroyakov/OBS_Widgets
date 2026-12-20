@@ -326,8 +326,8 @@
 
   /* ========================================================
    * 1. OBS WebSocket 連携 (Issue #192 Phase 1 / #194 Phase 2a 既定 ON)
-   * - 解決順: ?obs_hub=0/1 > OBS_LOCAL_ENV.OBS_HUB_ENABLED > /api/config obs_hub_enabled > 既定 false (opt-in, Issue #196)
-   * - ?obs_hub=1 または data/twitch_config.json の obs_hub_enabled: true で Hub を有効化可能
+   * - 解決順: ?obs_hub=0/1 > OBS_LOCAL_ENV.OBS_HUB_ENABLED > /api/config obs_hub_enabled > 既定 true (Issue #204)
+   * - ?obs_hub=0 または data/twitch_config.json の obs_hub_enabled: false で即時直接接続へ切り戻し可能
    * - file://・unauthorized・obs-hub-client.js 未読込時は旧 createManagedObsClient へ自動フォールバック
    * ======================================================== */
   let directClientStarted = false;
@@ -467,7 +467,7 @@
         if (initEpoch !== obsTransportInitEpoch) return;
         const enabled = hubApi.resolveObsHubEnabled({
           serverConfig: sData,
-          defaultEnabled: false,
+          defaultEnabled: true,
         });
         if (enabled) {
           startHubObsClient();
@@ -477,10 +477,10 @@
       })
       .catch(() => {
         if (initEpoch !== obsTransportInitEpoch) return;
-        startDirectObsClient();
+        startHubObsClient();
       });
   } else {
-    startDirectObsClient();
+    startHubObsClient();
   }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

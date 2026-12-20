@@ -20,7 +20,7 @@ Issue #192 Phase 1: サーバー側 OBS WebSocket Hub 基盤と HTTP/SSE API 結
   - SSE 初期 snapshot 配信、シーン切替・CustomEvent (UPDATE_TICKER)・配信状態・シーン一覧配信、
     ?events=... フィルタ、遅いクライアントの resync_required + snapshot、同時接続上限 503
   - POST /api/twitch/save-config での obs_ws_port / obs_password 保存時 Hub 再接続通知 (400/409 時は非発火)
-  - obs_hub_enabled の GET /api/config 既定値 False（opt-in, Issue #196）・明示 True/False 保持・非 bool 拒否／破損時 False 正規化 (T3)
+  - obs_hub_enabled の GET /api/config 既定値 True（Issue #204）・明示 True/False 保持・非 bool 拒否／破損時 False 正規化 (T3)
   - POST /api/obs/hub/command ホワイトリスト 9 コマンド許可・未許可 403・不正入力 400・非 JSON 415・未認証/Origin 403（副作用なし）・config_corrupt 503・timeout 504・OBS 207/600 分類
   - 初回 partial 同期の欠損項目軽量リトライ（同一 epoch・T1/T2 維持）
 """
@@ -1228,10 +1228,10 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
         self.hub.start()
         self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected"))
 
-        # GET /api/config の obs_hub_enabled は未設定時 False (opt-in 既定 OFF, Issue #196)
+        # GET /api/config の obs_hub_enabled は未設定時 True (既定 ON, Issue #204)
         st_cfg, _, raw_cfg = _http_request(self.port, "GET", "/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertIs(json.loads(raw_cfg.decode("utf-8"))["obs_hub_enabled"], False)
+        self.assertIs(json.loads(raw_cfg.decode("utf-8"))["obs_hub_enabled"], True)
 
         # 明示的 false は切り戻しとして保持され、非 bool 破損値は読込時に安全側 False へ正規化される
         with open(self.cfg_path, "r", encoding="utf-8") as f:
@@ -2402,12 +2402,12 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
             tls_httpd.server_close()
             tls_thread.join(timeout=3.0)
 
-    def test_observability_four_streams_integrated_in_hub_state_and_default_off(self):
-        # 1. obs_hub_enabled 既定 OFF 維持を GET /api/config で確認
+    def test_observability_four_streams_integrated_in_hub_state_and_default_on(self):
+        # 1. obs_hub_enabled 既定 ON を GET /api/config で確認 (Issue #204)
         st_cfg, _h, body_cfg = _http_request(self.port, "GET", "/api/config")
         self.assertEqual(st_cfg, 200)
         cfg_json = json.loads(body_cfg.decode("utf-8"))
-        self.assertIs(cfg_json["obs_hub_enabled"], False)
+        self.assertIs(cfg_json["obs_hub_enabled"], True)
 
         # 2. /api/config の遅延・エラーカウントが実際に加算されることを確認 (監査観点 5: 死蔵経路禁止)
         before_state = json.loads(_http_request(self.port, "GET", "/api/obs/hub/state")[2].decode("utf-8"))
