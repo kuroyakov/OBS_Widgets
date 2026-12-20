@@ -153,6 +153,7 @@ class FakeObsWsServer:
         self.identified_event = threading.Event()
         self.identify_payloads = []
         self.received_requests = []
+        self.received_batches = []
         self.request_handler = None  # optional callable(req_type, req_data, conn, server) -> (ok, code, resp_data)
         self.connect_count = 0
 
@@ -316,6 +317,47 @@ class FakeObsWsServer:
                         self._authed_conns.append(conn)
                     self._send_json(conn, {"op": 2, "d": {"negotiatedRpcVersion": 1}})
                     self.identified_event.set()
+                elif op == 8 and authed:
+                    req_id = d.get("requestId", "")
+                    halt_on_failure = bool(d.get("haltOnFailure", False))
+                    execution_type = d.get("executionType", 0)
+                    reqs = d.get("requests") or []
+                    with self._lock:
+                        self.received_batches.append({
+                            "requestId": req_id,
+                            "haltOnFailure": halt_on_failure,
+                            "executionType": execution_type,
+                            "requests": [dict(r) for r in reqs if isinstance(r, dict)],
+                        })
+                    results = []
+                    for r in reqs:
+                        if not isinstance(r, dict):
+                            continue
+                        sub_type = r.get("requestType", "")
+                        sub_id = r.get("requestId", "")
+                        sub_data = r.get("requestData") or {}
+                        with self._lock:
+                            self.received_requests.append((sub_type, dict(sub_data)))
+                        ok, code, resp_data = True, 100, self._default_response(sub_type)
+                        if callable(self.request_handler):
+                            handled = self.request_handler(sub_type, sub_data, conn, self)
+                            if handled is not None:
+                                ok, code, resp_data = handled
+                        results.append({
+                            "requestType": sub_type,
+                            "requestId": sub_id,
+                            "requestStatus": {"result": bool(ok), "code": int(code)},
+                            "responseData": resp_data or {},
+                        })
+                        if halt_on_failure and not ok:
+                            break
+                    self._send_json(conn, {
+                        "op": 9,
+                        "d": {
+                            "requestId": req_id,
+                            "results": results,
+                        },
+                    })
                 elif op == 6 and authed:
                     req_type = d.get("requestType", "")
                     req_id = d.get("requestId", "")
@@ -1392,8 +1434,9 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
         self.hub.start()
         self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
 
-        # ホワイトリスト 9 コマンド完全一致検証
+        # ホワイトリスト 23 コマンド完全一致検証 (Phase 2a 9 + Phase 2c 14)
         expected_whitelist = {
+            # Phase 2a
             "GetStreamStatus",
             "GetCurrentProgramScene",
             "GetSceneList",
@@ -1403,6 +1446,21 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
             "StopOutput",
             "StopStream",
             "BroadcastCustomEvent",
+            # Phase 2c Private Controller 所要
+            "GetInputList",
+            "GetCanvasList",
+            "GetSceneItemList",
+            "GetGroupSceneItemList",
+            "GetSceneItemEnabled",
+            "GetSceneItemTransform",
+            "GetMediaInputStatus",
+            "GetSourceFilter",
+            "SetInputVolume",
+            "SetInputMute",
+            "SetSourceFilterEnabled",
+            "TriggerMediaInputAction",
+            "SetSceneItemEnabled",
+            "SetSceneItemTransform",
         }
         self.assertEqual(set(obs_hub.ALLOWED_HUB_COMMANDS), expected_whitelist)
 
@@ -1534,7 +1592,7 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
         self.assertEqual(st_nan, 400)
 
         # ホワイトリスト外 -> 403 forbidden_command
-        for forbidden in ("GetSourceScreenshot", "SetInputMute", "GetVersion", "getstats"):
+        for forbidden in ("GetSourceScreenshot", "SetInputSettings", "GetVersion", "getstats"):
             st_403, hdrs_403, raw_403 = _http_request(
                 self.port,
                 "POST",
@@ -2638,6 +2696,407 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
             finally:
                 cli.close()
         self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+    # -- Phase 2c-Public: RequestBatch / batch API / screenshot API / obs_event --
+    def test_obs_ws_request_batch_op8_op9(self):
+        from server.obs_ws import (
+            ObsWebSocketClient,
+            REQUEST_BATCH_EXECUTION_SERIAL_FRAME,
+        )
+
+        def handler(req_type, req_data, _conn, _srv):
+            if req_type == "GetSceneItemEnabled":
+                if req_data.get("sceneItemId") == 99:
+                    return False, 600, {}
+                return True, 100, {"sceneItemEnabled": True}
+            if req_type == "SetSceneItemEnabled":
+                return True, 100, {"updated": True}
+            return None
+
+        self.fake_obs.request_handler = handler
+        with ObsWebSocketClient(
+            host="127.0.0.1",
+            port=self.fake_obs.port,
+            password=self.fake_obs.password,
+            timeout=3.0,
+        ) as cli:
+            res = cli.request_batch(
+                [
+                    {"requestType": "GetSceneItemEnabled", "requestData": {"sceneName": "Main", "sceneItemId": 1}},
+                    {"requestType": "GetSceneItemEnabled", "requestData": {"sceneName": "Main", "sceneItemId": 99}},
+                    {"requestType": "SetSceneItemEnabled", "requestData": {"sceneName": "Main", "sceneItemId": 1, "sceneItemEnabled": False}},
+                ],
+                halt_on_failure=True,
+                execution_type=REQUEST_BATCH_EXECUTION_SERIAL_FRAME,
+            )
+            self.assertEqual(len(res), 2)
+            self.assertTrue(res[0]["requestStatus"]["result"])
+            self.assertFalse(res[1]["requestStatus"]["result"])
+            self.assertEqual(res[1]["requestStatus"]["code"], 600)
+
+            with self.assertRaises(ValueError):
+                cli.request_batch([])
+            with self.assertRaises(ValueError):
+                cli.request_batch([{"requestType": "GetStats"}], execution_type=True)
+            with self.assertRaises(ValueError):
+                cli.request_batch([{"requestType": "GetStats"}], execution_type=99)
+
+        self.assertEqual(len(self.fake_obs.received_batches), 1)
+        self.assertEqual(self.fake_obs.received_batches[0]["executionType"], REQUEST_BATCH_EXECUTION_SERIAL_FRAME)
+        self.assertTrue(self.fake_obs.received_batches[0]["haltOnFailure"])
+
+    def test_hub_batch_api_whitelist_limits_auth_and_error_classification(self):
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
+
+        def cmd_handler(req_type, req_data, _conn, _srv):
+            if req_type == "GetSceneItemEnabled":
+                if req_data.get("fail") == "transient":
+                    return False, 207, {}
+                if req_data.get("fail") == "permanent":
+                    return False, 600, {}
+                return True, 100, {"sceneItemEnabled": True}
+            if req_type == "SetSceneItemEnabled":
+                return True, 100, {"set": req_data.get("sceneItemEnabled")}
+            if req_type == "SetInputVolume":
+                return True, 100, {"db": req_data.get("inputVolumeDb")}
+            if req_type == "SetInputMute":
+                return True, 100, {"muted": req_data.get("inputMuted")}
+            if req_type == "GetInputList":
+                return True, 100, {"inputs": [{"inputName": "Mic"}]}
+            return None
+
+        self.fake_obs.request_handler = cmd_handler
+        self.fake_obs.received_batches.clear()
+        self.fake_obs.received_requests.clear()
+
+        # 1. 正常系: 複数コマンドのバッチ実行 + 個別項目の一時/恒久エラー分類
+        st, _, raw = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/batch",
+            body={
+                "requests": [
+                    {"request_type": "GetInputList"},
+                    {"request_type": "GetSceneItemEnabled", "request_data": {"fail": "transient"}},
+                    {"request_type": "GetSceneItemEnabled", "request_data": {"fail": "permanent"}},
+                    {"request_type": "SetSceneItemEnabled", "request_data": {"sceneItemEnabled": True}},
+                ],
+                "halt_on_failure": False,
+                "execution_type": 0,
+            },
+        )
+        self.assertEqual(st, 200, raw)
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(len(payload["results"]), 4)
+        self.assertTrue(payload["results"][0]["ok"])
+        self.assertEqual(payload["results"][0]["data"], {"inputs": [{"inputName": "Mic"}]})
+        self.assertFalse(payload["results"][1]["ok"])
+        self.assertEqual(payload["results"][1]["error"]["category"], "obs_transient")
+        self.assertTrue(payload["results"][1]["error"]["retryable"])
+        self.assertFalse(payload["results"][2]["ok"])
+        self.assertEqual(payload["results"][2]["error"]["category"], "obs_permanent")
+        self.assertFalse(payload["results"][2]["error"]["retryable"])
+        self.assertTrue(payload["results"][3]["ok"])
+        self.assertEqual(len(self.fake_obs.received_batches), 1)
+
+        # 2. halt_on_failure=True
+        st, _, raw = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/batch",
+            body={
+                "requests": [
+                    {"request_type": "GetSceneItemEnabled", "request_data": {"fail": "permanent"}},
+                    {"request_type": "SetInputMute", "request_data": {"inputMuted": True}},
+                ],
+                "halt_on_failure": True,
+            },
+        )
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(len(json.loads(raw.decode("utf-8"))["results"]), 1)
+
+        # 3. ホワイトリスト外要素が 1 件でも含まれる場合は全体 403・副作用ゼロ (T7)
+        batches_before = len(self.fake_obs.received_batches)
+        reqs_before = len(self.fake_obs.received_requests)
+        for bad_type in ("GetSourceScreenshot", "SetInputSettings", "OpenInputPropertiesDialog"):
+            st, _, raw = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/batch",
+                body={
+                    "requests": [
+                        {"request_type": "GetInputList"},
+                        {"request_type": bad_type},
+                    ],
+                },
+            )
+            self.assertEqual(st, 403, f"expected 403 for {bad_type}, got {st}: {raw}")
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["category"], "forbidden_command")
+        self.assertEqual(len(self.fake_obs.received_batches), batches_before)
+        self.assertEqual(len(self.fake_obs.received_requests), reqs_before)
+
+        # 4. 入力検証 (400 / 415) — すべて副作用ゼロ
+        too_many = [{"request_type": "GetInputList"} for _ in range(obs_hub.MAX_HUB_BATCH_REQUESTS + 1)]
+        for bad_body in (
+            {"requests": []},
+            {"requests": "not-a-list"},
+            {"requests": too_many},
+            {"requests": [{"request_type": "GetInputList"}], "halt_on_failure": "true"},
+            {"requests": [{"request_type": "GetInputList"}], "execution_type": True},
+            {"requests": [{"request_type": "GetInputList"}], "execution_type": 99},
+            {"requests": [{"request_type": "GetInputList", "request_data": ["bad"]}]},
+            {"requests": [{"request_type": "   "}]},
+            {"requests": [{"request_type": "GetInputList"}], "timeout_ms": False},
+        ):
+            st, _, _ = _http_request(self.port, "POST", "/api/obs/hub/batch", body=bad_body)
+            self.assertEqual(st, 400, f"expected 400 for {bad_body}")
+        st, _, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/batch",
+            body=b"requests=x",
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(st, 415)
+        self.assertEqual(len(self.fake_obs.received_batches), batches_before)
+
+        # 5. 認可 / 多値 Origin / null Origin 境界 (403, 副作用ゼロ)
+        with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+            st, _, _ = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/batch",
+                body={"requests": [{"request_type": "GetInputList"}]},
+            )
+            self.assertEqual(st, 403)
+        st, _, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/batch",
+            body={"requests": [{"request_type": "GetInputList"}]},
+            headers={"Origin": "null"},
+        )
+        self.assertEqual(st, 403)
+        st, _, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/obs/hub/batch",
+            body={"requests": [{"request_type": "GetInputList"}]},
+            headers=[
+                ("Origin", f"http://127.0.0.1:{self.port}"),
+                ("Origin", "https://evil.example"),
+            ],
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.fake_obs.received_batches), batches_before)
+
+        # 6. ST-2: config_corrupt 時は 503・副作用ゼロ
+        with mock.patch.object(self.hub, "_config_status_getter", return_value={"status": "corrupt"}):
+            st, _, raw = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/hub/batch",
+                body={"requests": [{"request_type": "GetInputList"}]},
+            )
+            self.assertEqual(st, 503)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["category"], "config_corrupt")
+        self.assertEqual(len(self.fake_obs.received_batches), batches_before)
+
+    def test_obs_screenshot_api_validation_clamp_auth_concurrency_and_isolation(self):
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
+        hub_epoch_before = self.hub.get_snapshot()["epoch"]
+
+        seen_payloads = []
+        hold_event = threading.Event()
+        entered_lock = threading.Lock()
+        entered_count = [0]
+
+        def ss_handler(req_type, req_data, _conn, _srv):
+            if req_type == "GetSourceScreenshot":
+                seen_payloads.append(dict(req_data))
+                src = req_data.get("sourceName")
+                if src == "SLOW":
+                    with entered_lock:
+                        entered_count[0] += 1
+                    hold_event.wait(timeout=3.0)
+                    return True, 100, {"imageData": "data:image/jpeg;base64,SLOW"}
+                if src == "TRANSIENT":
+                    return False, 207, {}
+                if src == "MISSING":
+                    return False, 600, {}
+                return True, 100, {"imageData": "data:image/jpeg;base64,OK=="}
+            return None
+
+        self.fake_obs.request_handler = ss_handler
+        cfg_data = {
+            "obs_ws_port": self.obs_port,
+            "obs_password": self.obs_password,
+        }
+        cfg_status = {"status": "ok"}
+        orig_load = server_handler.load_twitch_config
+        orig_status = server_handler.get_twitch_config_status
+        server_handler.load_twitch_config = lambda: dict(cfg_data)
+        server_handler.get_twitch_config_status = lambda: dict(cfg_status)
+        try:
+            # 1. 正常系 + 上限クランプ (Hub セッションを邪魔しない)
+            st, _, raw = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/screenshot",
+                body={
+                    "source_name": " GameCapture ",
+                    "image_format": " PNG ",
+                    "image_width": 9999,
+                    "image_height": 5000,
+                    "image_compression_quality": 250,
+                },
+            )
+            self.assertEqual(st, 200, raw)
+            payload = json.loads(raw.decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["image_format"], "png")
+            self.assertEqual(payload["image_data"], "data:image/jpeg;base64,OK==")
+            self.assertEqual(
+                seen_payloads[-1],
+                {
+                    "sourceName": "GameCapture",
+                    "imageFormat": "png",
+                    "imageWidth": 1920,
+                    "imageHeight": 1080,
+                    "imageCompressionQuality": 100,
+                },
+            )
+            self.assertEqual(self.hub.get_snapshot()["epoch"], hub_epoch_before)
+
+            # 2. OBS 一時/恒久エラー分類 (T6)
+            st, _, raw = _http_request(
+                self.port, "POST", "/api/obs/screenshot", body={"source_name": "TRANSIENT"}
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["category"], "obs_transient")
+
+            st, _, raw = _http_request(
+                self.port, "POST", "/api/obs/screenshot", body={"source_name": "MISSING"}
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["category"], "obs_permanent")
+
+            # 3. 入力境界 (400) / 認可・多値 Origin (403) / config_corrupt (503) — すべて OBS 未接続
+            connects_before = self.fake_obs.connect_count
+            for bad_body in (
+                {},
+                {"source_name": "   "},
+                {"source_name": "Main", "image_format": "webp"},
+                {"source_name": "Main", "image_width": True},
+                {"source_name": "Main", "image_width": 0},
+                {"source_name": "Main", "image_height": -10},
+                {"source_name": "Main", "image_compression_quality": False},
+                {"source_name": "Main", "timeout_ms": "fast"},
+            ):
+                st, _, _ = _http_request(self.port, "POST", "/api/obs/screenshot", body=bad_body)
+                self.assertEqual(st, 400, f"expected 400 for {bad_body}")
+
+            with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+                st, _, _ = _http_request(
+                    self.port, "POST", "/api/obs/screenshot", body={"source_name": "Main"}
+                )
+                self.assertEqual(st, 403)
+            st, _, _ = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/screenshot",
+                body={"source_name": "Main"},
+                headers={"Origin": "null"},
+            )
+            self.assertEqual(st, 403)
+            st, _, _ = _http_request(
+                self.port,
+                "POST",
+                "/api/obs/screenshot",
+                body={"source_name": "Main"},
+                headers=[
+                    ("Origin", f"http://127.0.0.1:{self.port}"),
+                    ("Origin", "https://evil.example"),
+                ],
+            )
+            self.assertEqual(st, 403)
+
+            cfg_status["status"] = "corrupt"
+            st, _, raw = _http_request(
+                self.port, "POST", "/api/obs/screenshot", body={"source_name": "Main"}
+            )
+            self.assertEqual(st, 503)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["category"], "config_corrupt")
+            cfg_status["status"] = "ok"
+            self.assertEqual(self.fake_obs.connect_count, connects_before)
+
+            # 4. 同時実行制限 (最大 2 並列 -> 3 件目は 429 Retry-After: 1)
+            results_slow = []
+
+            def _worker():
+                results_slow.append(
+                    _http_request(self.port, "POST", "/api/obs/screenshot", body={"source_name": "SLOW"})
+                )
+
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            self.assertTrue(_wait_until(lambda: entered_count[0] == 2, timeout=2.0))
+            st3, hdr3, raw3 = _http_request(
+                self.port, "POST", "/api/obs/screenshot", body={"source_name": "Main"}
+            )
+            self.assertEqual(st3, 429, raw3)
+            self.assertEqual(hdr3.get("retry-after"), "1")
+            hold_event.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertEqual([r[0] for r in results_slow], [200, 200])
+        finally:
+            hold_event.set()
+            server_handler.load_twitch_config = orig_load
+            server_handler.get_twitch_config_status = orig_status
+
+    def test_ws_and_sse_events_query_subscribes_obs_event(self):
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
+
+        # WebSocket: events=SceneItemEnableStateChanged
+        st_ws, _h, ws_cli = _RawWsTestClient.connect(
+            self.port, "/api/obs/hub/ws?events=SceneItemEnableStateChanged"
+        )
+        self.assertEqual(st_ws, 101)
+
+        # SSE: events=SceneItemEnableStateChanged
+        sse_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+        sse_conn.request("GET", "/api/obs/hub/stream?events=SceneItemEnableStateChanged")
+        sse_resp = sse_conn.getresponse()
+        self.assertEqual(sse_resp.status, 200)
+        try:
+            self.assertEqual(ws_cli.recv_json_event(timeout=2.0)["event"], "snapshot")
+            # 無関係な obs_event はフィルタされ、対象イベントのみ届くこと
+            self.fake_obs.emit_event("InputMuteStateChanged", {"inputName": "Mic", "inputMuted": True})
+            self.fake_obs.emit_event(
+                "SceneItemEnableStateChanged",
+                {"sceneName": "Main", "sceneItemId": 7, "sceneItemEnabled": False},
+            )
+            ws_ev = ws_cli.recv_json_event(timeout=2.0)
+            self.assertEqual(ws_ev["event"], "obs_event")
+            self.assertEqual(ws_ev["data"]["event_type"], "SceneItemEnableStateChanged")
+            self.assertEqual(ws_ev["data"]["event_data"]["sceneItemId"], 7)
+
+            sse_events = _read_sse_events(sse_conn, sse_resp, count=2, timeout=2.0)
+            self.assertEqual(sse_events[0][0], "snapshot")
+            self.assertEqual(sse_events[1][0], "obs_event")
+            self.assertEqual(sse_events[1][1]["event_type"], "SceneItemEnableStateChanged")
+            self.assertEqual(sse_events[1][1]["event_data"]["sceneItemId"], 7)
+        finally:
+            ws_cli.close()
+            sse_conn.close()
 
 
 if __name__ == "__main__":

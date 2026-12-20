@@ -40,6 +40,8 @@ from server.config import (
 from server.obs_ws import (
     EVENT_SUBSCRIPTION_ALL_LOW_VOLUME,
     EVENT_SUBSCRIPTION_INPUT_VOLUME_METERS,
+    REQUEST_BATCH_EXECUTION_SERIAL_REALTIME,
+    VALID_REQUEST_BATCH_EXECUTION_TYPES,
     ObsWebSocketClient,
     ObsWsError,
 )
@@ -53,8 +55,9 @@ HUB_DEFAULT_EVENT_SUBSCRIPTIONS = (
 EXCLUDED_HUB_EVENTS = frozenset({"InputVolumeMeters"})
 EXCLUDED_HUB_REQUESTS = frozenset({"GetSourceScreenshot"})
 
-# Phase 2a HTTP コマンド API 許可ホワイトリスト（完全一致・最小権限）
+# Phase 2a / 2c HTTP コマンド API 許可ホワイトリスト（完全一致・最小権限）
 ALLOWED_HUB_COMMANDS = frozenset({
+    # Phase 2a (9 commands)
     "GetStreamStatus",
     "GetCurrentProgramScene",
     "GetSceneList",
@@ -64,7 +67,26 @@ ALLOWED_HUB_COMMANDS = frozenset({
     "StopOutput",
     "StopStream",
     "BroadcastCustomEvent",
+    # Phase 2c Private Controller 所要 (14 commands)
+    "GetInputList",
+    "GetCanvasList",
+    "GetSceneItemList",
+    "GetGroupSceneItemList",
+    "GetSceneItemEnabled",
+    "GetSceneItemTransform",
+    "GetMediaInputStatus",
+    "GetSourceFilter",
+    "SetInputVolume",
+    "SetInputMute",
+    "SetSourceFilterEnabled",
+    "TriggerMediaInputAction",
+    "SetSceneItemEnabled",
+    "SetSceneItemTransform",
 })
+
+# HTTP バッチ API (POST /api/obs/hub/batch) 制限・許容 executionType
+MAX_HUB_BATCH_REQUESTS = 32
+ALLOWED_BATCH_EXECUTION_TYPES = VALID_REQUEST_BATCH_EXECUTION_TYPES
 
 # HTTP コマンドタイムアウト設定 (ms)
 DEFAULT_COMMAND_TIMEOUT_MS = 4000
@@ -1059,6 +1081,233 @@ class ObsHub:
             with self._pending_lock:
                 self._pending_requests.pop(request_id, None)
 
+    def _validate_and_normalize_batch_requests(self, requests, halt_on_failure, execution_type):
+        """バッチリクエスト全要素を事前検証し、OBS 送信前に副作用ゼロで拒否する (T3 / T7)。"""
+        if not isinstance(requests, list) or len(requests) == 0:
+            raise ObsHubCommandError(
+                make_hub_error(
+                    "invalid_request",
+                    retryable=False,
+                    message="requests は 1 件以上の配列で指定してください。",
+                ),
+                epoch=self._current_epoch(),
+            )
+        if len(requests) > MAX_HUB_BATCH_REQUESTS:
+            raise ObsHubCommandError(
+                make_hub_error(
+                    "invalid_request",
+                    retryable=False,
+                    message=f"requests は最大 {MAX_HUB_BATCH_REQUESTS} 件までです。",
+                ),
+                epoch=self._current_epoch(),
+            )
+        if not isinstance(halt_on_failure, bool):
+            raise ObsHubCommandError(
+                make_hub_error(
+                    "invalid_request",
+                    retryable=False,
+                    message="halt_on_failure は真偽値で指定してください。",
+                ),
+                epoch=self._current_epoch(),
+            )
+        if isinstance(execution_type, bool) or not isinstance(execution_type, int):
+            raise ObsHubCommandError(
+                make_hub_error(
+                    "invalid_request",
+                    retryable=False,
+                    message="execution_type は整数で指定してください。",
+                ),
+                epoch=self._current_epoch(),
+            )
+        if execution_type not in ALLOWED_BATCH_EXECUTION_TYPES:
+            raise ObsHubCommandError(
+                make_hub_error(
+                    "invalid_request",
+                    retryable=False,
+                    message="サポートされていない execution_type です。",
+                ),
+                epoch=self._current_epoch(),
+            )
+
+        normalized = []
+        forbidden_type = None
+        invalid_msg = None
+        for idx, item in enumerate(requests):
+            if not isinstance(item, dict):
+                if invalid_msg is None:
+                    invalid_msg = f"requests[{idx}] は JSON オブジェクトである必要があります。"
+                continue
+            raw_type = item.get("request_type")
+            if not isinstance(raw_type, str) or not raw_type.strip():
+                if invalid_msg is None:
+                    invalid_msg = f"requests[{idx}].request_type は空でない文字列で指定してください。"
+                continue
+            req_type = raw_type.strip()
+            if req_type in EXCLUDED_HUB_REQUESTS or req_type not in ALLOWED_HUB_COMMANDS:
+                forbidden_type = req_type
+                continue
+            if "request_data" in item:
+                req_data = item["request_data"]
+                if not isinstance(req_data, dict):
+                    if invalid_msg is None:
+                        invalid_msg = f"requests[{idx}].request_data は JSON オブジェクトで指定してください。"
+                    continue
+            else:
+                req_data = {}
+            entry = {
+                "requestType": req_type,
+                "requestData": req_data,
+            }
+            if "request_id" in item and item["request_id"] is not None:
+                raw_id = item["request_id"]
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    if invalid_msg is None:
+                        invalid_msg = f"requests[{idx}].request_id は空でない文字列で指定してください。"
+                    continue
+                entry["requestId"] = raw_id.strip()
+            else:
+                entry["requestId"] = f"batch-{idx}"
+            normalized.append(entry)
+
+        # ホワイトリスト外要素が1件でもあれば全体を forbidden_command で拒否（副作用ゼロ）
+        if forbidden_type is not None:
+            self._record_diag(
+                "command_rejected",
+                category="forbidden_command",
+                request_type=forbidden_type,
+            )
+            raise ObsHubCommandError(
+                make_hub_error("forbidden_command", retryable=False),
+                epoch=self._current_epoch(),
+            )
+        if invalid_msg is not None:
+            raise ObsHubCommandError(
+                make_hub_error("invalid_request", retryable=False, message=invalid_msg),
+                epoch=self._current_epoch(),
+            )
+        return normalized
+
+    def send_batch(
+        self,
+        requests,
+        *,
+        halt_on_failure=False,
+        execution_type=REQUEST_BATCH_EXECUTION_SERIAL_REALTIME,
+        timeout=None,
+    ):
+        """HTTP バッチ API 用: 全要素ホワイトリスト検証後に op=8 RequestBatch を送信し (epoch, results) を返す。"""
+        normalized = self._validate_and_normalize_batch_requests(
+            requests, halt_on_failure, execution_type
+        )
+        if self._is_config_corrupt():
+            raise ObsHubCommandError(
+                make_hub_error("config_corrupt", retryable=False),
+                epoch=self._current_epoch(),
+            )
+        with self._state_lock:
+            if self._state == HUB_STATE_CONFIG_CORRUPT:
+                raise ObsHubCommandError(
+                    make_hub_error("config_corrupt", retryable=False),
+                    epoch=self._epoch,
+                )
+            if self._state != HUB_STATE_CONNECTED:
+                raise ObsHubCommandError(
+                    make_hub_error("hub_disconnected", retryable=True),
+                    epoch=self._epoch,
+                )
+        with self._pending_lock:
+            client = self._active_client
+            session_epoch = self._active_session_epoch
+        if client is None:
+            raise ObsHubCommandError(
+                make_hub_error("hub_disconnected", retryable=True),
+                epoch=self._current_epoch(),
+            )
+
+        effective_timeout = self._request_timeout if timeout is None else float(timeout)
+        waiter = {"event": threading.Event(), "response": None, "error": None, "epoch": session_epoch}
+        with self._pending_lock:
+            if self._active_client is not client or self._active_session_epoch != session_epoch:
+                raise ObsHubCommandError(
+                    make_hub_error("hub_disconnected", retryable=True),
+                    epoch=session_epoch,
+                )
+            self._request_seq += 1
+            request_id = f"hub-batch-{session_epoch}-{self._request_seq}"
+            self._pending_requests[request_id] = waiter
+
+        try:
+            try:
+                client.send_request_batch_async(
+                    normalized,
+                    halt_on_failure=halt_on_failure,
+                    execution_type=execution_type,
+                    request_id=request_id,
+                )
+            except Exception as exc:
+                err_info = classify_obs_error(exc, is_request=True)
+                self._record_diag(
+                    "batch_send_failed",
+                    epoch=session_epoch,
+                    category=err_info["category"],
+                    close_code=err_info.get("close_code"),
+                )
+                raise ObsHubCommandError(err_info, epoch=session_epoch) from exc
+
+            if not waiter["event"].wait(timeout=max(0.05, float(effective_timeout))):
+                err_info = make_hub_error("timeout", retryable=True)
+                self._record_diag(
+                    "batch_timeout",
+                    epoch=session_epoch,
+                    category="timeout",
+                )
+                raise ObsHubCommandError(err_info, epoch=session_epoch)
+
+            if waiter["error"] is not None:
+                raise ObsHubCommandError(waiter["error"], epoch=session_epoch)
+
+            resp = waiter["response"] or {}
+            raw_results = resp.get("results")
+            if not isinstance(raw_results, list):
+                raw_results = []
+            results = []
+            for idx, item in enumerate(raw_results):
+                if not isinstance(item, dict):
+                    item = {}
+                fallback_req = normalized[idx] if idx < len(normalized) else {}
+                req_type = item.get("requestType") or fallback_req.get("requestType", "")
+                res_id = item.get("requestId") or fallback_req.get("requestId")
+                status = item.get("requestStatus") or {}
+                if status.get("result"):
+                    results.append({
+                        "ok": True,
+                        "request_type": str(req_type),
+                        "request_id": res_id,
+                        "data": item.get("responseData") if isinstance(item.get("responseData"), dict) else {},
+                        "error": None,
+                    })
+                else:
+                    obs_code = status.get("code")
+                    err_info = classify_obs_error(obs_code=obs_code, is_request=True)
+                    self._record_diag(
+                        "command_failed",
+                        epoch=session_epoch,
+                        category=err_info["category"],
+                        obs_code=err_info.get("obs_code"),
+                        request_type=str(req_type),
+                    )
+                    results.append({
+                        "ok": False,
+                        "request_type": str(req_type),
+                        "request_id": res_id,
+                        "data": None,
+                        "error": err_info,
+                    })
+            return session_epoch, results
+        finally:
+            with self._pending_lock:
+                self._pending_requests.pop(request_id, None)
+
     def _fail_all_pending_requests(self, error_info):
         """切断・再接続時にすべての保留中リクエスト待機者を即時起床させる (T5 / ST-3)。"""
         to_notify = []
@@ -1295,8 +1544,8 @@ class ObsHub:
                 if not isinstance(msg, dict):
                     continue
                 op = msg.get("op")
-                if op == 7:
-                    # RequestResponse -> 待機中の requestId へ配送
+                if op in (7, 9):
+                    # RequestResponse (op=7) / RequestBatchResponse (op=9) -> 待機中の requestId へ配送
                     data = msg.get("d") or {}
                     req_id = data.get("requestId")
                     if req_id:
@@ -1792,6 +2041,21 @@ def get_obs_hub_snapshot():
 
 def send_obs_hub_command(request_type, request_data=None, *, timeout=None):
     return get_obs_hub().send_command(request_type, request_data=request_data, timeout=timeout)
+
+
+def send_obs_hub_batch(
+    requests,
+    *,
+    halt_on_failure=False,
+    execution_type=REQUEST_BATCH_EXECUTION_SERIAL_REALTIME,
+    timeout=None,
+):
+    return get_obs_hub().send_batch(
+        requests,
+        halt_on_failure=halt_on_failure,
+        execution_type=execution_type,
+        timeout=timeout,
+    )
 
 
 def send_obs_hub_request(request_type, request_data=None, *, timeout=None):
