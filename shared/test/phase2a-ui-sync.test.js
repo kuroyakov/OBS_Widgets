@@ -127,7 +127,7 @@ test('ChatCanvas/overlay: Hub mode works without window.OBSWebSocket, ?obs_hub=0
     ChatCanvasAnnotate: {
       applyCustomEventToCanvas: (_ctx, _w, _h, raw) => appliedEvents.push(raw),
     },
-    OBSWidgetsEnv: { API_BASE: '', configReady: Promise.resolve({}) },
+    OBSWidgetsEnv: { API_BASE: '', configReady: Promise.resolve({ obs_hub_enabled: true }) },
     OBSWidgetsClient: {
       createManagedObsClient: () => ({ connect: () => { directConnected += 1; }, disconnect() {} }),
     },
@@ -190,7 +190,7 @@ test('WebCanvas/overlay: Hub mode handles custom_event (draw_line/clear) and ?ob
     },
     setTimeout: () => 1,
     clearTimeout: () => {},
-    OBSWidgetsEnv: { configReady: Promise.resolve({}) },
+    OBSWidgetsEnv: { configReady: Promise.resolve({ obs_hub_enabled: true }) },
     OBSWidgetsClient: {
       createManagedObsClient: () => ({ connect: () => { directConnected += 1; }, disconnect() {} }),
     },
@@ -258,7 +258,7 @@ test('KeyboardVisualizer/viewer: Hub mode broadcasts display state via command A
       createElement: () => makeEl('div'),
     },
     location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', origin: 'http://localhost:8080', search: '' },
-    OBSWidgetsEnv: { configReady: Promise.resolve({}) },
+    OBSWidgetsEnv: { configReady: Promise.resolve({ obs_hub_enabled: true }) },
     OBSWidgetsClient: {
       createManagedObsClient: () => ({ connect: () => { directConnected += 1; }, disconnect() {} }),
     },
@@ -304,7 +304,7 @@ test('KeyboardVisualizer/viewer: Hub mode broadcasts display state via command A
     addEventListener: () => {},
     document: { getElementById: (id) => makeEl(id), createElement: () => makeEl('div') },
     location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', origin: 'http://localhost:8080', search: '?obs_hub=0' },
-    OBSWidgetsEnv: { configReady: Promise.resolve({}) },
+    OBSWidgetsEnv: { configReady: Promise.resolve({ obs_hub_enabled: true }) },
     OBSWidgetsClient: {
       createManagedObsClient: () => ({ connect: () => { rollbackDirect += 1; }, disconnect() {} }),
     },

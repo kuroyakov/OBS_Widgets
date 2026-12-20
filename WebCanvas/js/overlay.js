@@ -125,7 +125,7 @@
     env.configReady
       .then((sData) => {
         if (initEpoch !== obsTransportInitEpoch) return;
-        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
+        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: false })) {
           startHubObsClient();
         } else {
           startDirectObsClient();
@@ -133,10 +133,10 @@
       })
       .catch(() => {
         if (initEpoch !== obsTransportInitEpoch) return;
-        startHubObsClient();
+        startDirectObsClient();
       });
   } else {
-    startHubObsClient();
+    startDirectObsClient();
   }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

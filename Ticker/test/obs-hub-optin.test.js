@@ -106,10 +106,12 @@ function createTickerEnv({
   const savedPosts = [];
 
   let resolveConfigReady = null;
+  let rejectConfigReady = null;
   const configReady =
     configReadyPromise ||
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       resolveConfigReady = resolve;
+      rejectConfigReady = reject;
     });
 
   const sandbox = {
@@ -186,17 +188,32 @@ function createTickerEnv({
     savedPosts,
     warns,
     resolveConfigReady,
+    rejectConfigReady,
     getDirectClientCount: () => directClientCount,
     getDirectConnectedCount: () => directConnectedCount,
     getDirectListeners: () => directListeners,
   };
 }
 
-test('Phase 2a: default ON connects via Hub SSE when obs_hub_enabled is omitted, explicit false stays OFF', async () => {
+test('Issue #196: default OFF uses direct client when obs_hub_enabled is omitted or configReady fails, explicit true enables Hub', async () => {
   const hDefault = createTickerEnv();
   hDefault.resolveConfigReady({});
   await new Promise((r) => setImmediate(r));
-  assert.equal(hDefault.getDirectClientCount(), 0);
+  assert.equal(hDefault.getDirectClientCount(), 1);
+  assert.equal(hDefault.getDirectConnectedCount(), 1);
+  assert.equal(MockEventSource.instances.length, 0);
+
+  const hReject = createTickerEnv();
+  hReject.rejectConfigReady(new Error('network error'));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hReject.getDirectClientCount(), 1);
+  assert.equal(hReject.getDirectConnectedCount(), 1);
+  assert.equal(MockEventSource.instances.length, 0);
+
+  const hOn = createTickerEnv();
+  hOn.resolveConfigReady({ obs_hub_enabled: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hOn.getDirectClientCount(), 0);
   assert.equal(MockEventSource.instances.length, 1);
 
   const hOff = createTickerEnv();
@@ -359,7 +376,7 @@ test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream SSE and falls 
         OBS_FALLBACK_ADDRESSES: ['ws://198.51.100.10:4455'],
         OBS_DEFAULT_PASSWORD: '',
         OBS_SCENE_NAMES: { starting: 'Starting', liveMain: 'Live Main', ending: 'Ending' },
-        configReady: Promise.resolve({}),
+        configReady: Promise.resolve({ obs_hub_enabled: true }),
       },
       OBSWidgetsClient: {
         createManagedObsClient: (cfg) => {

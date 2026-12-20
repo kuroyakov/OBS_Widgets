@@ -1298,8 +1298,8 @@ def _normalize_loaded_obs_fields(cfg):
     port = cfg.get("obs_ws_port")
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         cfg["obs_ws_port"] = OBS_WS_UPSTREAM_PORT
-    # 未設定時は GET /api/config 側で Phase 2a 既定 ON (True) を返す。
-    # 明示的 false は切り戻しとして保持し、非 bool の破損値は安全側 (False=直接接続) へ倒す。
+    # 未設定時は GET /api/config 側で既定 OFF (False, opt-in) を返す (Issue #196)。
+    # 明示的 true/false は保持し、非 bool の破損値は安全側 (False=直接接続) へ倒す。
     if "obs_hub_enabled" in cfg and not isinstance(cfg.get("obs_hub_enabled"), bool):
         cfg["obs_hub_enabled"] = False
     for field in _OBS_NAME_CONFIG_FIELDS:

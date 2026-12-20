@@ -20,7 +20,7 @@ Issue #192 Phase 1: サーバー側 OBS WebSocket Hub 基盤と HTTP/SSE API 結
   - SSE 初期 snapshot 配信、シーン切替・CustomEvent (UPDATE_TICKER)・配信状態・シーン一覧配信、
     ?events=... フィルタ、遅いクライアントの resync_required + snapshot、同時接続上限 503
   - POST /api/twitch/save-config での obs_ws_port / obs_password 保存時 Hub 再接続通知 (400/409 時は非発火)
-  - obs_hub_enabled の GET /api/config 既定値 True（Phase 2a）・明示 False 保持・非 bool 拒否／破損時 False 正規化 (T3)
+  - obs_hub_enabled の GET /api/config 既定値 False（opt-in, Issue #196）・明示 True/False 保持・非 bool 拒否／破損時 False 正規化 (T3)
   - POST /api/obs/hub/command ホワイトリスト 9 コマンド許可・未許可 403・不正入力 400・非 JSON 415・未認証/Origin 403（副作用なし）・config_corrupt 503・timeout 504・OBS 207/600 分類
   - 初回 partial 同期の欠損項目軽量リトライ（同一 epoch・T1/T2 維持）
 """
@@ -1217,10 +1217,10 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
         self.hub.start()
         self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected"))
 
-        # GET /api/config の obs_hub_enabled は Phase 2a で未設定時 True (既定 ON)
+        # GET /api/config の obs_hub_enabled は未設定時 False (opt-in 既定 OFF, Issue #196)
         st_cfg, _, raw_cfg = _http_request(self.port, "GET", "/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertIs(json.loads(raw_cfg.decode("utf-8"))["obs_hub_enabled"], True)
+        self.assertIs(json.loads(raw_cfg.decode("utf-8"))["obs_hub_enabled"], False)
 
         # 明示的 false は切り戻しとして保持され、非 bool 破損値は読込時に安全側 False へ正規化される
         with open(self.cfg_path, "r", encoding="utf-8") as f:
@@ -1769,6 +1769,44 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
             self.assertEqual(scene_list_calls["n"], 1)
         finally:
             fast_hub.stop()
+
+    def test_sse_metrics_in_snapshot_and_rejected_count(self):
+        # Issue #196: Hub SSE 接続数/上限/拒否数を state API (get_snapshot) で観測可能にする
+        hub = obs_hub.ObsHub(
+            config_loader=lambda: {
+                "obs_ws_port": self.obs_port,
+                "obs_password": "obs-pw-secret-value",
+            },
+            config_status_getter=lambda: {"status": "ok"},
+            password_fallback_loader=lambda: "",
+            max_streams=2,
+            log_stream=io.StringIO(),
+        )
+        try:
+            snap0 = hub.get_snapshot()
+            self.assertEqual(snap0["sse"], {"active": 0, "limit": 2, "rejected": 0})
+
+            sub1 = hub.open_sse_stream()
+            sub2 = hub.open_sse_stream()
+            self.assertIsNotNone(sub1)
+            self.assertIsNotNone(sub2)
+            # 初回 snapshot に自身を含めた SSE メトリクスが入る
+            ev1 = sub1.pop_event(timeout=0.5)
+            ev2 = sub2.pop_event(timeout=0.5)
+            self.assertEqual(ev1[1]["sse"], {"active": 1, "limit": 2, "rejected": 0})
+            self.assertEqual(ev2[1]["sse"], {"active": 2, "limit": 2, "rejected": 0})
+
+            # 上限超過時は拒否され rejected が加算される
+            self.assertIsNone(hub.open_sse_stream())
+            snap_full = hub.get_snapshot()
+            self.assertEqual(snap_full["sse"], {"active": 2, "limit": 2, "rejected": 1})
+
+            hub.close_sse_stream(sub1)
+            snap_after = hub.get_snapshot()
+            self.assertEqual(snap_after["sse"], {"active": 1, "limit": 2, "rejected": 1})
+            hub.close_sse_stream(sub2)
+        finally:
+            hub.stop()
 
 
 if __name__ == "__main__":

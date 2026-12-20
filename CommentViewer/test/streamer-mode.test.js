@@ -1183,7 +1183,7 @@ function createHubStreamerHarness({
 }
 
 test('Phase 2a: Hub mode ignores shared CommentViewerObsClient events (no double-firing) and routes commands via Hub API', async () => {
-  const h = createHubStreamerHarness();
+  const h = createHubStreamerHarness({ configReadyData: { obs_hub_enabled: true } });
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
 
@@ -1301,6 +1301,7 @@ test('Phase 2a: ?obs_hub=0 rolls back immediately and 401 unauthorized falls bac
 
 test('Phase 2a ST-3: failed Hub command releases intermissionInFlight and stopInFlight cleanly', async () => {
   const h = createHubStreamerHarness({
+    configReadyData: { obs_hub_enabled: true },
     commandHandler: async (parsed) => {
       if (parsed.request_type === 'GetStreamStatus') {
         return { ok: true, status: 200, async json() { return { ok: true, epoch: 1, data: { outputActive: true, outputDuration: 1000, outputTotalFrames: 100, outputSkippedFrames: 0, outputCongestion: 0 } }; } };
@@ -1348,7 +1349,7 @@ test('Phase 2a ST-3: failed Hub command releases intermissionInFlight and stopIn
 });
 
 test('Phase 2a: beforeunload invokes destroy(), closing Hub SSE and stopping timers', async () => {
-  const h = createHubStreamerHarness();
+  const h = createHubStreamerHarness({ configReadyData: { obs_hub_enabled: true } });
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
 
@@ -1389,6 +1390,7 @@ test('Phase 2a ST-3: disconnect/generation bump while awaiting GetOutputList abo
   let deferNextGetOutputList = false;
   let currentEpoch = 1;
   const h = createHubStreamerHarness({
+    configReadyData: { obs_hub_enabled: true },
     commandHandler: async (parsed) => {
       if (parsed.request_type === 'GetStreamStatus') {
         return { ok: true, status: 200, async json() { return { ok: true, epoch: currentEpoch, data: { outputActive: true, outputDuration: 1000, outputTotalFrames: 100, outputSkippedFrames: 0, outputCongestion: 0 } }; } };
