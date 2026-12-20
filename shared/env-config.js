@@ -131,6 +131,27 @@
     }
   }
 
+  const CONFIG_FETCH_TIMEOUT_MS = (
+    typeof localEnv.CONFIG_FETCH_TIMEOUT_MS === 'number' &&
+    Number.isFinite(localEnv.CONFIG_FETCH_TIMEOUT_MS) &&
+    localEnv.CONFIG_FETCH_TIMEOUT_MS > 0
+  ) ? localEnv.CONFIG_FETCH_TIMEOUT_MS : 5000;
+
+  const configMetrics = (typeof window !== 'undefined' && isPlainObject(window.__obsWidgetsConfigMetrics))
+    ? window.__obsWidgetsConfigMetrics
+    : {
+        attempts: 0,
+        failures: 0,
+        timeouts: 0,
+        lastStatus: null,
+        lastError: null,
+        lastDurationMs: null,
+        lastAttemptAt: null,
+      };
+  if (typeof window !== 'undefined') {
+    window.__obsWidgetsConfigMetrics = configMetrics;
+  }
+
   let resolveConfigReady = () => {};
   const configReady = new Promise((resolve) => {
     resolveConfigReady = resolve;
@@ -154,32 +175,85 @@
     BROADCAST_CHANNELS,
     isSafeHttpUrl,
     configReady,
-    configStatus: null
+    configStatus: null,
+    configError: null,
+    configMetrics
   };
 
   // 非同期で /api/config からサーバー設定・LAN IP一覧を補完（CEFメインスレッドを一切ブロックしない）
+  // タイムアウト (既定 5000ms) と失敗理由を記録し、ハングを防止・可視化する (Issue #197)
   if (typeof window !== 'undefined' && typeof fetch === 'function') {
     const apiUrl = `${API_BASE}/api/config`;
     const doFetch = (typeof window.authFetch === 'function') ? window.authFetch : fetch;
-    doFetch(apiUrl, { cache: 'no-store' })
+    const startedAt = Date.now();
+    configMetrics.attempts += 1;
+    configMetrics.lastAttemptAt = startedAt;
+
+    const ac = (typeof AbortController === 'function') ? new AbortController() : null;
+    let didTimeout = false;
+    let timeoutId = null;
+    if (ac && typeof setTimeout === 'function') {
+      timeoutId = setTimeout(() => {
+        didTimeout = true;
+        try { ac.abort(); } catch (_) {}
+      }, CONFIG_FETCH_TIMEOUT_MS);
+    }
+
+    const recordFailure = (statusName, detail) => {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const errObj = Object.assign({ durationMs }, detail || {});
+      window.OBSWidgetsEnv.configStatus = statusName;
+      window.OBSWidgetsEnv.configError = errObj;
+      configMetrics.failures += 1;
+      if (statusName === 'timeout') {
+        configMetrics.timeouts += 1;
+      }
+      configMetrics.lastStatus = statusName;
+      configMetrics.lastDurationMs = durationMs;
+      configMetrics.lastError = errObj;
+      try {
+        console.warn(`[env-config] /api/config ${statusName}: ${errObj.message || errObj.reason || 'failed'}`);
+      } catch (_) {}
+    };
+
+    const fetchOpts = { cache: 'no-store' };
+    if (ac) fetchOpts.signal = ac.signal;
+
+    doFetch(apiUrl, fetchOpts)
       .then(res => {
         if (res && (res.status === 401 || res.status === 403)) {
-          window.OBSWidgetsEnv.configStatus = 'unauthorized';
+          recordFailure('unauthorized', {
+            reason: 'unauthorized',
+            status: res.status,
+            message: `HTTP ${res.status}`,
+          });
           return null;
         }
         if (!res || !res.ok) {
-          window.OBSWidgetsEnv.configStatus = 'error';
+          const status = res ? Number(res.status || 0) : 0;
+          recordFailure('error', {
+            reason: 'http_error',
+            status,
+            message: status ? `HTTP ${status}` : 'empty response',
+          });
           return null;
         }
         return res.json().catch(() => {
-          window.OBSWidgetsEnv.configStatus = 'error';
+          recordFailure('error', {
+            reason: 'invalid_json',
+            status: res.status,
+            message: 'failed to parse JSON response',
+          });
           return null;
         });
       })
       .then(sData => {
         if (!sData || typeof sData !== 'object') {
           if (window.OBSWidgetsEnv.configStatus === null) {
-            window.OBSWidgetsEnv.configStatus = 'error';
+            recordFailure('error', {
+              reason: 'invalid_payload',
+              message: 'empty or non-object config payload',
+            });
           }
           return;
         }
@@ -189,6 +263,10 @@
           isPlainObject(sData.obs_filter_names) ||
           isPlainObject(sData.obs_audio_sources);
         window.OBSWidgetsEnv.configStatus = hasAuthObsNames ? 'ok' : 'unauthorized';
+        window.OBSWidgetsEnv.configError = null;
+        configMetrics.lastStatus = window.OBSWidgetsEnv.configStatus;
+        configMetrics.lastDurationMs = Math.max(0, Date.now() - startedAt);
+        configMetrics.lastError = null;
 
         window.OBS_SERVER_CONFIG = sData;
         window.OBS_LOCAL_ENV = window.OBS_LOCAL_ENV || {};
@@ -261,10 +339,27 @@
           }
         }
       })
-      .catch(() => {
-        window.OBSWidgetsEnv.configStatus = 'error';
+      .catch((err) => {
+        if (didTimeout || (err && err.name === 'AbortError')) {
+          recordFailure('timeout', {
+            reason: 'timeout',
+            timeoutMs: CONFIG_FETCH_TIMEOUT_MS,
+            message: `timed out after ${CONFIG_FETCH_TIMEOUT_MS}ms`,
+          });
+        } else {
+          recordFailure('error', {
+            reason: 'network_error',
+            message: (err && err.message) ? String(err.message) : 'network error',
+          });
+        }
       })
-      .finally(() => resolveConfigReady(window.OBS_SERVER_CONFIG || null));
+      .finally(() => {
+        if (timeoutId !== null && typeof clearTimeout === 'function') {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        resolveConfigReady(window.OBS_SERVER_CONFIG || null);
+      });
   } else {
     resolveConfigReady(null);
   }

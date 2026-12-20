@@ -313,7 +313,21 @@ class ResilientThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, *args, **kwargs):
         self._request_slots = threading.Semaphore(self.MAX_CONCURRENT_REQUESTS)
+        self._slot_metrics_lock = threading.Lock()
+        self._http_slots_active = 0
+        self._http_slots_rejected = 0
         super().__init__(*args, **kwargs)
+
+    def get_http_slot_metrics(self):
+        lock = getattr(self, "_slot_metrics_lock", None)
+        if lock is None:
+            return {"active": 0, "limit": self.MAX_CONCURRENT_REQUESTS, "rejected": 0}
+        with lock:
+            return {
+                "active": self._http_slots_active,
+                "limit": self.MAX_CONCURRENT_REQUESTS,
+                "rejected": self._http_slots_rejected,
+            }
 
     def server_bind(self):
         if os.name == "nt":
@@ -327,12 +341,22 @@ class ResilientThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
     def process_request(self, request, client_address):
+        lock = getattr(self, "_slot_metrics_lock", None)
         if not self._request_slots.acquire(blocking=False):
+            if lock is not None:
+                with lock:
+                    self._http_slots_rejected += 1
             self.shutdown_request(request)
             return
+        if lock is not None:
+            with lock:
+                self._http_slots_active += 1
         try:
             super().process_request(request, client_address)
         except Exception:
+            if lock is not None:
+                with lock:
+                    self._http_slots_active = max(0, self._http_slots_active - 1)
             self._request_slots.release()
             raise
 
@@ -357,6 +381,10 @@ class ResilientThreadingHTTPServer(ThreadingHTTPServer):
                         pass
             super().process_request_thread(request, client_address)
         finally:
+            lock = getattr(self, "_slot_metrics_lock", None)
+            if lock is not None:
+                with lock:
+                    self._http_slots_active = max(0, self._http_slots_active - 1)
             self._request_slots.release()
 
 
@@ -841,6 +869,24 @@ def run():
 
     # TLS (Issue #94 フェーズ1)。証明書が置かれている場合のみ HTTPS を併用する
     httpd_tls = _start_tls_server_if_configured()
+
+    all_listeners = list(http_servers) + ([httpd_tls] if httpd_tls is not None else [])
+
+    def _get_all_http_slot_metrics():
+        active = 0
+        limit = 0
+        rejected = 0
+        for listener in all_listeners:
+            fn = getattr(listener, "get_http_slot_metrics", None)
+            if callable(fn):
+                m = fn()
+                active += int(m.get("active", 0))
+                limit += int(m.get("limit", 0))
+                rejected += int(m.get("rejected", 0))
+        return {"active": active, "limit": limit, "rejected": rejected}
+
+    for listener in all_listeners:
+        listener.get_all_http_slot_metrics = _get_all_http_slot_metrics
 
     # 認証付きシャットダウン API (POST /api/server/shutdown, Issue #156) および
     # _owner_watchdog で共有する冪等な停止コールバックを生成・登録する。

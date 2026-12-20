@@ -337,10 +337,18 @@ def _parse_event_filter(raw_events):
     return frozenset(sse_names), frozenset(obs_types) if obs_types else None
 
 
-class HubSseSubscription:
-    """SSE クライアント 1 接続分の有界キュー付き購読ハンドル。"""
+class HubStreamSubscription:
+    """WS / SSE クライアント 1 接続分のトランスポート非依存・有界キュー付き購読ハンドル。"""
 
-    def __init__(self, hub, sub_id, *, max_queue_size=OBS_HUB_SSE_QUEUE_MAX, event_filter=None):
+    def __init__(
+        self,
+        hub,
+        sub_id,
+        *,
+        max_queue_size=OBS_HUB_SSE_QUEUE_MAX,
+        event_filter=None,
+        on_notify=None,
+    ):
         self._hub = hub
         self.sub_id = sub_id
         self._max_queue_size = max(4, int(max_queue_size))
@@ -349,6 +357,22 @@ class HubSseSubscription:
         self._queue = deque()
         self._needs_resync = False
         self._closed = False
+        self._on_notify = on_notify if callable(on_notify) else None
+
+    def set_on_notify(self, callback):
+        with self._cond:
+            self._on_notify = callback if callable(callback) else None
+
+    def _fire_notify(self, cb):
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def has_pending(self):
+        with self._cond:
+            return bool(self._closed or self._needs_resync or self._queue or self._hub.is_stopped())
 
     def matches(self, event_name, payload):
         if event_name in ALWAYS_SSE_EVENTS:
@@ -365,23 +389,29 @@ class HubSseSubscription:
     def enqueue(self, event_name, payload):
         if not self.matches(event_name, payload):
             return
+        cb = None
         with self._cond:
             if self._closed:
                 return
+            cb = self._on_notify
             if len(self._queue) >= self._max_queue_size:
                 # 遅いクライアントは古い非重要差分を間引き、再同期を要求する
                 self._queue.clear()
                 self._needs_resync = True
                 self._cond.notify_all()
-                return
-            self._queue.append((event_name, payload))
-            self._cond.notify_all()
+            else:
+                self._queue.append((event_name, payload))
+                self._cond.notify_all()
+        self._fire_notify(cb)
 
     def close(self):
+        cb = None
         with self._cond:
             self._closed = True
             self._queue.clear()
+            cb = self._on_notify
             self._cond.notify_all()
+        self._fire_notify(cb)
 
     def pop_event(self, timeout=OBS_HUB_HEARTBEAT_SEC):
         """次の (event_name, payload) を返す。タイムアウト時は None、終了時は False を返す。"""
@@ -409,10 +439,13 @@ class HubSseSubscription:
         # ロック順序統一: _cond を解放してから get_snapshot() (_state_lock) を取得する
         if needs_resync:
             snap = self._hub.get_snapshot()
+            cb = None
             with self._cond:
                 if self._closed or self._hub.is_stopped():
                     return False
                 self._queue.appendleft(("snapshot", snap))
+                cb = self._on_notify
+            self._fire_notify(cb)
             return (
                 "resync_required",
                 {
@@ -422,6 +455,10 @@ class HubSseSubscription:
                     "ts": time.time(),
                 },
             )
+
+
+# 後方互換エイリアス (Issue #197)
+HubSseSubscription = HubStreamSubscription
 
 
 class ObsHub:
@@ -507,6 +544,7 @@ class ObsHub:
         self._last_error = None
         self._updated_at = time.time()
         self._has_attempted = False
+        self._reconnect_attempts = 0
 
         # 初期同期中の op=5 競合保護 (T1): 同一 epoch でイベント受信済みなら古い応答で上書きしない
         self._scene_event_epoch = -1
@@ -518,11 +556,13 @@ class ObsHub:
         # 診断ログリングバッファ (秘密情報を含めない構造化エントリのみ)
         self._diagnostics = deque(maxlen=max(10, int(diag_max_entries)))
 
-        # 購読者管理 (内部コールバック & SSE ストリーム)
+        # 購読者管理 (内部コールバック & SSE / WS ストリーム)
         self._next_sub_id = 0
         self._internal_subscribers = {}  # sub_id -> (callback, event_types_set_or_None)
-        self._sse_subscribers = {}       # sub_id -> HubSseSubscription
+        self._sse_subscribers = {}       # sub_id -> HubStreamSubscription
         self._sse_rejected_count = 0
+        self._ws_subscribers = {}        # sub_id -> HubStreamSubscription
+        self._ws_rejected_count = 0
 
     # -- 公開ライフサイクル API ------------------------------------------------
     def start(self):
@@ -545,7 +585,7 @@ class ObsHub:
             self._wake_event.set()
             worker = self._worker_thread
         self._abort_active_session(reason="hub_stopped")
-        self._close_all_sse_streams()
+        self._close_all_streams()
         if worker is not None and worker.is_alive():
             worker.join(timeout=timeout)
         with self._lifecycle_lock:
@@ -590,6 +630,7 @@ class ObsHub:
             snap = self._build_snapshot_locked()
             with self._sub_lock:
                 snap["sse"] = self._build_sse_metrics_locked()
+                snap["ws"] = self._build_ws_metrics_locked()
             return snap
 
     def _build_sse_metrics_locked(self):
@@ -597,6 +638,13 @@ class ObsHub:
             "active": len(self._sse_subscribers),
             "limit": self._max_streams,
             "rejected": self._sse_rejected_count,
+        }
+
+    def _build_ws_metrics_locked(self):
+        return {
+            "active": len(self._ws_subscribers),
+            "limit": self._max_streams,
+            "rejected": self._ws_rejected_count,
         }
 
     def get_diagnostics(self):
@@ -616,6 +664,8 @@ class ObsHub:
                 "port": self._obs_port,
                 "obs_version": self._obs_version,
                 "obs_ws_version": self._obs_ws_version,
+                "connected": self._state == HUB_STATE_CONNECTED,
+                "reconnect_attempts": self._reconnect_attempts,
             },
             "current_program_scene": self._current_program_scene,
             "scenes": list(self._scenes),
@@ -686,27 +736,29 @@ class ObsHub:
         with self._sub_lock:
             return self._internal_subscribers.pop(sub_id, None) is not None
 
-    def open_sse_stream(self, *, event_filter=None):
-        """SSE 購読を登録して HubSseSubscription を返す。上限超過時は None。
+    def open_sse_stream(self, *, event_filter=None, on_notify=None):
+        """SSE 購読を登録して HubStreamSubscription を返す。上限超過時は None。
 
         初期スナップショットは登録と原子的に先頭へ積むため、取得直後のイベントを取りこぼさない。
         """
         with self._state_lock:
             with self._sub_lock:
-                if len(self._sse_subscribers) >= self._max_streams:
+                if (len(self._sse_subscribers) + len(self._ws_subscribers)) >= self._max_streams:
                     self._sse_rejected_count += 1
                     return None
                 self._next_sub_id += 1
                 sub_id = self._next_sub_id
-                sub = HubSseSubscription(
+                sub = HubStreamSubscription(
                     self,
                     sub_id,
                     max_queue_size=self._sse_queue_max,
                     event_filter=event_filter,
+                    on_notify=on_notify,
                 )
                 snap = self._build_snapshot_locked()
                 self._sse_subscribers[sub_id] = sub
                 snap["sse"] = self._build_sse_metrics_locked()
+                snap["ws"] = self._build_ws_metrics_locked()
                 sub.enqueue("snapshot", snap)
                 return sub
 
@@ -721,19 +773,60 @@ class ObsHub:
         with self._sub_lock:
             return len(self._sse_subscribers)
 
-    def _close_all_sse_streams(self):
+    def open_ws_stream(self, *, event_filter=None, on_notify=None):
+        """WebSocket 購読を登録して HubStreamSubscription を返す。上限超過時は None。
+
+        初期スナップショットは登録と原子的に先頭へ積むため、取得直後のイベントを取りこぼさない。
+        """
+        with self._state_lock:
+            with self._sub_lock:
+                if (len(self._sse_subscribers) + len(self._ws_subscribers)) >= self._max_streams:
+                    self._ws_rejected_count += 1
+                    return None
+                self._next_sub_id += 1
+                sub_id = self._next_sub_id
+                sub = HubStreamSubscription(
+                    self,
+                    sub_id,
+                    max_queue_size=self._sse_queue_max,
+                    event_filter=event_filter,
+                    on_notify=on_notify,
+                )
+                snap = self._build_snapshot_locked()
+                self._ws_subscribers[sub_id] = sub
+                snap["sse"] = self._build_sse_metrics_locked()
+                snap["ws"] = self._build_ws_metrics_locked()
+                sub.enqueue("snapshot", snap)
+                return sub
+
+    def close_ws_stream(self, sub):
+        if sub is None:
+            return
         with self._sub_lock:
-            subs = list(self._sse_subscribers.values())
+            self._ws_subscribers.pop(sub.sub_id, None)
+        sub.close()
+
+    def active_ws_stream_count(self):
+        with self._sub_lock:
+            return len(self._ws_subscribers)
+
+    def _close_all_streams(self):
+        with self._sub_lock:
+            subs = list(self._sse_subscribers.values()) + list(self._ws_subscribers.values())
             self._sse_subscribers.clear()
+            self._ws_subscribers.clear()
         for sub in subs:
             sub.close()
 
+    def _close_all_sse_streams(self):
+        self._close_all_streams()
+
     def _dispatch_event(self, event_name, payload):
-        """登録済みの SSE および内部購読者へファンアウト配信する（ロック外で安全実行）。"""
+        """登録済みの SSE / WS および内部購読者へファンアウト配信する（ロック外で安全実行）。"""
         with self._sub_lock:
-            sse_subs = list(self._sse_subscribers.values())
+            stream_subs = list(self._sse_subscribers.values()) + list(self._ws_subscribers.values())
             internal_subs = list(self._internal_subscribers.values())
-        for sub in sse_subs:
+        for sub in stream_subs:
             try:
                 sub.enqueue(event_name, payload)
             except Exception:
@@ -1439,6 +1532,7 @@ class ObsHub:
                         HUB_STATE_AUTH_FAILED if category == "auth_failed" else HUB_STATE_RECONNECTING
                     )
                     with self._state_lock:
+                        self._reconnect_attempts = failure_count
                         if self._epoch == session_epoch:
                             events = self._publish_connection_state_locked(
                                 state=target_state,
@@ -1507,6 +1601,7 @@ class ObsHub:
                         HUB_STATE_AUTH_FAILED if err_info["category"] == "auth_failed" else HUB_STATE_RECONNECTING
                     )
                     with self._state_lock:
+                        self._reconnect_attempts = failure_count
                         events = self._publish_connection_state_locked(
                             state=target_state,
                             error_info=err_info,
@@ -1532,6 +1627,7 @@ class ObsHub:
                     if self._reconnect_gen != my_reconnect_gen or self._epoch != session_epoch:
                         stale_after_sync = True
                     else:
+                        self._reconnect_attempts = 0
                         self._sync_status = sync_status
                         events = self._publish_connection_state_locked(
                             state=HUB_STATE_CONNECTED,
@@ -1633,6 +1729,7 @@ class ObsHub:
                     HUB_STATE_AUTH_FAILED if category == "auth_failed" else HUB_STATE_RECONNECTING
                 )
                 with self._state_lock:
+                    self._reconnect_attempts = failure_count
                     self._epoch += 1
                     disc_epoch = self._epoch
                     events = self._publish_connection_state_locked(
@@ -1705,12 +1802,20 @@ def notify_obs_hub_config_changed():
     return get_obs_hub().notify_config_changed()
 
 
-def open_obs_hub_stream(*, event_filter=None):
-    return get_obs_hub().open_sse_stream(event_filter=event_filter)
+def open_obs_hub_stream(*, event_filter=None, on_notify=None):
+    return get_obs_hub().open_sse_stream(event_filter=event_filter, on_notify=on_notify)
 
 
 def close_obs_hub_stream(sub):
     get_obs_hub().close_sse_stream(sub)
+
+
+def open_obs_hub_ws_stream(*, event_filter=None, on_notify=None):
+    return get_obs_hub().open_ws_stream(event_filter=event_filter, on_notify=on_notify)
+
+
+def close_obs_hub_ws_stream(sub):
+    get_obs_hub().close_ws_stream(sub)
 
 
 def is_obs_hub_stopped():

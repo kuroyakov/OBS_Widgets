@@ -89,6 +89,17 @@ except ImportError as e:
     _OBS_WS_CLIENT_ENABLED = False
 
 try:
+    from . import ws_server as _ws_server
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "ws_server.py")):
+        print(
+            f"[handler] 警告: server/ws_server.py は存在しますが import に失敗しました"
+            f" (OBS Hub WebSocket API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _ws_server = None
+
+try:
     from .obs_hub import (
         ALLOWED_HUB_COMMANDS as _ALLOWED_HUB_COMMANDS,
         DEFAULT_COMMAND_TIMEOUT_MS as _DEFAULT_HUB_COMMAND_TIMEOUT_MS,
@@ -105,6 +116,9 @@ try:
         notify_obs_hub_config_changed as _notify_obs_hub_config_changed,
         open_obs_hub_stream as _open_obs_hub_stream,
         close_obs_hub_stream as _close_obs_hub_stream,
+        open_obs_hub_ws_stream as _open_obs_hub_ws_stream,
+        close_obs_hub_ws_stream as _close_obs_hub_ws_stream,
+        is_obs_hub_stopped as _is_obs_hub_stopped,
     )
     _OBS_HUB_ENABLED = True
 except ImportError as e:
@@ -129,6 +143,9 @@ except ImportError as e:
     _notify_obs_hub_config_changed = None
     _open_obs_hub_stream = None
     _close_obs_hub_stream = None
+    _open_obs_hub_ws_stream = None
+    _close_obs_hub_ws_stream = None
+    _is_obs_hub_stopped = None
     _OBS_HUB_ENABLED = False
 
 # OBS 接続状態プローブ API (GET /api/obs/status, Issue #184) のキャッシュ・singleflight
@@ -1130,11 +1147,70 @@ def _is_migrated_segment(segment):
     lower = segment.lower()
     return lower.endswith(".migrated") or ".migrated-" in lower
 
-# /obs-ws トンネル保護設定 (Issue #52)
+# /obs-ws トンネル保護設定 (Issue #52 / #197 観測メトリクス)
 OBS_WS_MAX_TUNNELS = 6
 OBS_WS_IDLE_TIMEOUT = 300
 OBS_WS_SOCKET_TIMEOUT = 30
 _OBS_WS_TUNNEL_SEMAPHORE = threading.Semaphore(OBS_WS_MAX_TUNNELS)
+_OBS_WS_TUNNEL_METRICS_LOCK = threading.Lock()
+_obs_ws_tunnel_active = 0
+_obs_ws_tunnel_rejected = 0
+
+# OBS Hub WebSocket 配信設定 (Issue #197)
+_OBS_HUB_WS_AUTH_TIMEOUT_SEC = 3.0
+_OBS_HUB_WS_MAX_MISSED_PONGS = 2
+_OBS_HUB_WS_SOCKET_TIMEOUT_SEC = 5.0
+_OBS_HUB_WS_FORBIDDEN_QUERY_KEYS = frozenset({"token", "api_token", "widget_token", "access_token"})
+
+# /api/config 応答メトリクス (Issue #197 観測可能性)
+_CONFIG_SLOW_THRESHOLD_MS = 1000.0
+_CONFIG_METRICS_LOCK = threading.Lock()
+_config_request_metrics = {
+    "total": 0,
+    "errors": 0,
+    "slow": 0,
+    "last_duration_ms": None,
+    "max_duration_ms": 0.0,
+    "last_error_at": None,
+}
+
+
+def get_obs_ws_tunnel_metrics():
+    """/obs-ws トンネルの同時接続数・上限・拒否数をスレッドセーフに返す。"""
+    with _OBS_WS_TUNNEL_METRICS_LOCK:
+        return {
+            "active": _obs_ws_tunnel_active,
+            "limit": OBS_WS_MAX_TUNNELS,
+            "rejected": _obs_ws_tunnel_rejected,
+        }
+
+
+def _record_config_request_metric(duration_ms, *, is_error=False):
+    dur = round(max(0.0, float(duration_ms)), 2)
+    with _CONFIG_METRICS_LOCK:
+        _config_request_metrics["total"] += 1
+        _config_request_metrics["last_duration_ms"] = dur
+        if dur > _config_request_metrics["max_duration_ms"]:
+            _config_request_metrics["max_duration_ms"] = dur
+        if dur > _CONFIG_SLOW_THRESHOLD_MS:
+            _config_request_metrics["slow"] += 1
+        if is_error:
+            _config_request_metrics["errors"] += 1
+            _config_request_metrics["last_error_at"] = time.time()
+
+
+def get_config_request_metrics():
+    """/api/config の累計・失敗・遅延カウントをスレッドセーフに返す。"""
+    with _CONFIG_METRICS_LOCK:
+        return {
+            "total": _config_request_metrics["total"],
+            "errors": _config_request_metrics["errors"],
+            "slow": _config_request_metrics["slow"],
+            "slow_threshold_ms": _CONFIG_SLOW_THRESHOLD_MS,
+            "last_duration_ms": _config_request_metrics["last_duration_ms"],
+            "max_duration_ms": _config_request_metrics["max_duration_ms"],
+            "last_error_at": _config_request_metrics["last_error_at"],
+        }
 
 
 class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
@@ -1159,18 +1235,31 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         return super().translate_path(path)
 
     def log_message(self, format, *args):
-        # OAuth コールバックの認可コード・state がログに残らないようクエリ部をマスクする
-        if args and isinstance(args[0], str) and "/callback?" in args[0]:
-            masked_line = re.sub(
-                r"([^\s?]+/callback)\?[^\s]+",
-                r"\1?<redacted>",
-                args[0],
-            )
-            args = (masked_line,) + args[1:]
+        # OAuth コールバックの認可コード・state や /api/obs/hub/ws クエリに紛れたトークンがログに残らないようマスクする
+        if args and isinstance(args[0], str):
+            line0 = args[0]
+            if "/callback?" in line0:
+                line0 = re.sub(
+                    r"([^\s?]+/callback)\?[^\s]+",
+                    r"\1?<redacted>",
+                    line0,
+                )
+            if "/api/obs/hub/ws?" in line0 and re.search(
+                r"(?:^|[?&])(?:token|api_token|widget_token|access_token)=", line0, re.IGNORECASE
+            ):
+                line0 = re.sub(
+                    r"(/api/obs/hub/ws)\?[^\s]+",
+                    r"\1?<redacted>",
+                    line0,
+                )
+            if line0 != args[0]:
+                args = (line0,) + args[1:]
         # 定期ポーリングやブラウザ自動リクエスト(favicon等)によるターミナルログ出力を抑制
         if len(args) >= 2 and isinstance(args[0], str):
             req_line = args[0]
             status_str = str(args[1])
+            if status_str == "101" and "GET /api/obs/hub/ws" in req_line:
+                return
             if status_str in ("200", "204"):
                 if (
                     "GET /api/subtitle/lang" in req_line
@@ -1230,8 +1319,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
 
     def send_html(self, html_text, status_code=200):
         try:
@@ -1475,9 +1565,15 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": "WebSocket upgrade required"}, 400)
             return
         if not _OBS_WS_TUNNEL_SEMAPHORE.acquire(blocking=False):
+            global _obs_ws_tunnel_rejected
+            with _OBS_WS_TUNNEL_METRICS_LOCK:
+                _obs_ws_tunnel_rejected += 1
             self.close_connection = True
             self.send_json({"error": "Too many OBS WebSocket tunnels"}, 503)
             return
+        global _obs_ws_tunnel_active
+        with _OBS_WS_TUNNEL_METRICS_LOCK:
+            _obs_ws_tunnel_active += 1
         upstream = None
         try:
             upstream_port = OBS_WS_UPSTREAM_PORT
@@ -1545,6 +1641,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     except OSError:
                         pass
         finally:
+            with _OBS_WS_TUNNEL_METRICS_LOCK:
+                _obs_ws_tunnel_active = max(0, _obs_ws_tunnel_active - 1)
             _OBS_WS_TUNNEL_SEMAPHORE.release()
 
     def _is_static_blocked(self, unquoted_path):
@@ -1852,95 +1950,106 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         # 0-D. 軽量ローカル設定取得エンドポイント（外部API通信を行わず数msで即答・初期ロードのフリーズ防止）
         if parsed.path == "/api/config":
-            config = load_twitch_config()
-            explicit_enabled = get_explicit_enabled_widgets()
-            configured_widgets = detect_configured_widgets(
-                config,
-                explicit_enabled_widgets=explicit_enabled,
-            )
-            wizard_initial_enabled = resolve_wizard_initial_enabled(
-                configured_widgets,
-                explicit_enabled,
-            )
-            # Controller 系が無効な構成では LAN 情報を空で返す (Issue #150 PR-3)。
-            # クライアント側 (shared/env-config.js) は配列でなければ無視する。
-            net_info = get_lan_network_info() if get_lan_network_info is not None else {
-                "lan_ips": [], "local_hostname": ""
-            }
-            server_port = getattr(self.server, "server_port", None) or PORT
-            tc_redirect_uri = (
-                _tc_build_redirect_uri(server_port)
-                if _tc_build_redirect_uri is not None
-                else f"http://localhost:{server_port}/api/twitcasting/callback"
-            )
-            can_write = self._can_write()
-            payload = {
-                "status": "ok",
-                "config_status": self._visible_config_status(),
-                "configured": bool(config.get("client_id") and config.get("access_token")),
-                "channel_name": config.get("channel_name", ""),
-                "youtube_handle": config.get("youtube_handle", "@your_channel"),
-                "youtube_video_id": config.get("youtube_video_id", ""),
-                "twitcasting_configured": bool(config.get("twitcasting_access_token") and config.get("twitcasting_user_id")),
-                "twitcasting_has_client_credentials": bool(config.get("twitcasting_client_id") and config.get("twitcasting_client_secret")),
-                "twitcasting_client_id": config.get("twitcasting_client_id", "") if can_write else "",
-                "twitcasting_has_client_secret": bool(config.get("twitcasting_client_secret")),
-                "twitcasting_has_access_token": bool(config.get("twitcasting_access_token")),
-                "twitcasting_user_id": config.get("twitcasting_user_id", ""),
-                "twitcasting_token_expires_at": _safe_int_config(config.get("twitcasting_token_expires_at"), 0),
-                "broadcaster_id": config.get("broadcaster_id", ""),
-                "client_id": config.get("client_id", ""),
-                "twitch_has_client_secret": bool(config.get("client_secret")),
-                "twitch_has_access_token": bool(config.get("access_token")),
-                "redirect_uris": {
-                    "twitch": _oauth_redirect_uri(self.headers.get("Host"), server_port),
-                    "twitcasting": tc_redirect_uri,
-                    "youtube": _YOUTUBE_REDIRECT_URI,
-                },
-                "server_port": server_port,
-                "obs_password": self._visible_obs_password(config),
-                "obs_password_configured": bool(config.get("obs_password") or read_env_local_obs_password()),
-                "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
-                "obs_hub_enabled": (
-                    config["obs_hub_enabled"]
-                    if isinstance(config.get("obs_hub_enabled"), bool)
-                    else False
-                ),
-                "streamer_name": config.get("streamer_name", ""),
-                "pngtuber_source_name": config.get("pngtuber_source_name", ""),
-                "current_ticker": config.get("current_ticker", ""),
-                "ticker_speed": config.get("ticker_speed", 80),
-                "title_templates": config.get("title_templates"),
-                "ticker_presets": config.get("ticker_presets"),
-                "x_share_prefix": config.get("x_share_prefix"),
-                "wizard_completed": bool(config.get("wizard_completed", False)),
-                "enabled_widgets": config.get("enabled_widgets", DEFAULT_ENABLED_WIDGETS),
-                "configured_widgets": configured_widgets,
-                "wizard_initial_enabled": wizard_initial_enabled,
-                "widget_styles": config.get("widget_styles", DEFAULT_WIDGET_STYLES),
-                "controller_enabled": bool(_CONTROLLER_ENABLED),
-                "viewer_settings": config.get("viewer_settings", DEFAULT_COMMENT_VIEWER_SETTINGS),
-                "presets": CATEGORY_PRESETS,
-                "lan_ips": net_info["lan_ips"],
-                "local_hostname": net_info["local_hostname"]
-            }
-            if self._can_write():
-                env_obs_names = read_env_local_obs_names()
-                for field in ("obs_scene_names", "obs_media_sources", "obs_filter_names", "obs_audio_sources"):
-                    raw_env = env_obs_names.get(field) if isinstance(env_obs_names, dict) else None
-                    srv_map = config.get(field)
-                    if isinstance(srv_map, dict) and srv_map:
-                        merged_names = dict(raw_env) if isinstance(raw_env, dict) else {}
-                        merged_names.update(srv_map)
-                        payload[field] = merged_names
-                    elif raw_env is not None:
-                        payload[field] = dict(raw_env) if isinstance(raw_env, dict) else raw_env
-                    else:
-                        payload[field] = {}
-                payload["ticker_scene_map"] = config.get("ticker_scene_map")
-                if not str(payload["pngtuber_source_name"] or "").strip() and isinstance(env_obs_names, dict) and env_obs_names.get("pngtuber_source_name"):
-                    payload["pngtuber_source_name"] = env_obs_names["pngtuber_source_name"]
-            self.send_json(payload)
+            cfg_t0 = time.monotonic()
+            cfg_sent_ok = False
+            try:
+                config = load_twitch_config()
+                explicit_enabled = get_explicit_enabled_widgets()
+                configured_widgets = detect_configured_widgets(
+                    config,
+                    explicit_enabled_widgets=explicit_enabled,
+                )
+                wizard_initial_enabled = resolve_wizard_initial_enabled(
+                    configured_widgets,
+                    explicit_enabled,
+                )
+                # Controller 系が無効な構成では LAN 情報を空で返す (Issue #150 PR-3)。
+                # クライアント側 (shared/env-config.js) は配列でなければ無視する。
+                net_info = get_lan_network_info() if get_lan_network_info is not None else {
+                    "lan_ips": [], "local_hostname": ""
+                }
+                server_port = getattr(self.server, "server_port", None) or PORT
+                tc_redirect_uri = (
+                    _tc_build_redirect_uri(server_port)
+                    if _tc_build_redirect_uri is not None
+                    else f"http://localhost:{server_port}/api/twitcasting/callback"
+                )
+                can_write = self._can_write()
+                payload = {
+                    "status": "ok",
+                    "config_status": self._visible_config_status(),
+                    "configured": bool(config.get("client_id") and config.get("access_token")),
+                    "channel_name": config.get("channel_name", ""),
+                    "youtube_handle": config.get("youtube_handle", "@your_channel"),
+                    "youtube_video_id": config.get("youtube_video_id", ""),
+                    "twitcasting_configured": bool(config.get("twitcasting_access_token") and config.get("twitcasting_user_id")),
+                    "twitcasting_has_client_credentials": bool(config.get("twitcasting_client_id") and config.get("twitcasting_client_secret")),
+                    "twitcasting_client_id": config.get("twitcasting_client_id", "") if can_write else "",
+                    "twitcasting_has_client_secret": bool(config.get("twitcasting_client_secret")),
+                    "twitcasting_has_access_token": bool(config.get("twitcasting_access_token")),
+                    "twitcasting_user_id": config.get("twitcasting_user_id", ""),
+                    "twitcasting_token_expires_at": _safe_int_config(config.get("twitcasting_token_expires_at"), 0),
+                    "broadcaster_id": config.get("broadcaster_id", ""),
+                    "client_id": config.get("client_id", ""),
+                    "twitch_has_client_secret": bool(config.get("client_secret")),
+                    "twitch_has_access_token": bool(config.get("access_token")),
+                    "redirect_uris": {
+                        "twitch": _oauth_redirect_uri(self.headers.get("Host"), server_port),
+                        "twitcasting": tc_redirect_uri,
+                        "youtube": _YOUTUBE_REDIRECT_URI,
+                    },
+                    "server_port": server_port,
+                    "obs_password": self._visible_obs_password(config),
+                    "obs_password_configured": bool(config.get("obs_password") or read_env_local_obs_password()),
+                    "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
+                    "obs_hub_enabled": (
+                        config["obs_hub_enabled"]
+                        if isinstance(config.get("obs_hub_enabled"), bool)
+                        else False
+                    ),
+                    "streamer_name": config.get("streamer_name", ""),
+                    "pngtuber_source_name": config.get("pngtuber_source_name", ""),
+                    "current_ticker": config.get("current_ticker", ""),
+                    "ticker_speed": config.get("ticker_speed", 80),
+                    "title_templates": config.get("title_templates"),
+                    "ticker_presets": config.get("ticker_presets"),
+                    "x_share_prefix": config.get("x_share_prefix"),
+                    "wizard_completed": bool(config.get("wizard_completed", False)),
+                    "enabled_widgets": config.get("enabled_widgets", DEFAULT_ENABLED_WIDGETS),
+                    "configured_widgets": configured_widgets,
+                    "wizard_initial_enabled": wizard_initial_enabled,
+                    "widget_styles": config.get("widget_styles", DEFAULT_WIDGET_STYLES),
+                    "controller_enabled": bool(_CONTROLLER_ENABLED),
+                    "viewer_settings": config.get("viewer_settings", DEFAULT_COMMENT_VIEWER_SETTINGS),
+                    "presets": CATEGORY_PRESETS,
+                    "lan_ips": net_info["lan_ips"],
+                    "local_hostname": net_info["local_hostname"]
+                }
+                if self._can_write():
+                    env_obs_names = read_env_local_obs_names()
+                    for field in ("obs_scene_names", "obs_media_sources", "obs_filter_names", "obs_audio_sources"):
+                        raw_env = env_obs_names.get(field) if isinstance(env_obs_names, dict) else None
+                        srv_map = config.get(field)
+                        if isinstance(srv_map, dict) and srv_map:
+                            merged_names = dict(raw_env) if isinstance(raw_env, dict) else {}
+                            merged_names.update(srv_map)
+                            payload[field] = merged_names
+                        elif raw_env is not None:
+                            payload[field] = dict(raw_env) if isinstance(raw_env, dict) else raw_env
+                        else:
+                            payload[field] = {}
+                    payload["ticker_scene_map"] = config.get("ticker_scene_map")
+                    if not str(payload["pngtuber_source_name"] or "").strip() and isinstance(env_obs_names, dict) and env_obs_names.get("pngtuber_source_name"):
+                        payload["pngtuber_source_name"] = env_obs_names["pngtuber_source_name"]
+                cfg_sent_ok = bool(self.send_json(payload))
+            except Exception:
+                self.send_json({"error": "Failed to load configuration"}, 500)
+                cfg_sent_ok = False
+            finally:
+                _record_config_request_metric(
+                    (time.monotonic() - cfg_t0) * 1000.0,
+                    is_error=not cfg_sent_ok,
+                )
             return
 
         # 1. サーバーおよびTwitchステータス確認
@@ -2979,16 +3088,26 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self._handle_obs_status(force=force)
             return
 
-        # 14. OBS WebSocket Hub API (Issue #192 Phase 1 / Issue #194 Phase 2a)
+        # 14. OBS WebSocket Hub API (Issue #192 Phase 1 / #194 Phase 2a / #197 WebSocket 配信 & 観測可能性)
         #   既存認可境界（localhost または有効 API トークン、不正/多値/null Origin は 403）を踏襲する。
-        #   Phase 2a では authFetch (X-Widget-Token) + ReadableStream により LAN / iPad Safari からも利用可能。
         if parsed.path == "/api/obs/hub/state":
             if not self._require_obs_hub_access():
                 return
             if not _OBS_HUB_ENABLED or _get_obs_hub_snapshot is None:
                 self.send_json({"ok": False, "error": "OBS Hub is unavailable"}, 503)
                 return
-            self.send_json(_get_obs_hub_snapshot())
+            snap = _get_obs_hub_snapshot()
+            snap["obs_ws_tunnels"] = get_obs_ws_tunnel_metrics()
+            snap["server"] = {
+                "http_slots": self._get_http_slot_metrics(),
+                "active_threads": threading.active_count(),
+                "config_requests": get_config_request_metrics(),
+            }
+            self.send_json(snap)
+            return
+
+        if parsed.path == "/api/obs/hub/ws":
+            self._handle_obs_hub_ws(query)
             return
 
         if parsed.path == "/api/obs/hub/stream":
@@ -3050,6 +3169,273 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             return
 
         super().do_GET()
+
+    def _get_http_slot_metrics(self):
+        """HTTP サーバーの同時接続スロット使用数・上限・拒否数を取得する (Issue #197)。"""
+        all_fn = getattr(self.server, "get_all_http_slot_metrics", None)
+        if callable(all_fn):
+            try:
+                return dict(all_fn())
+            except Exception:
+                pass
+        fn = getattr(self.server, "get_http_slot_metrics", None)
+        if callable(fn):
+            try:
+                return dict(fn())
+            except Exception:
+                pass
+        return {"active": 0, "limit": 0, "rejected": 0}
+
+    def _authenticate_obs_hub_ws(self, ws_conn):
+        """非ローカル / 未認証 WS 接続の first-message auth を 3 秒以内で検証する。"""
+        deadline = time.monotonic() + max(0.05, float(_OBS_HUB_WS_AUTH_TIMEOUT_SEC))
+        while True:
+            if _is_obs_hub_stopped is not None and _is_obs_hub_stopped():
+                ws_conn.send_close(_ws_server.CLOSE_GOING_AWAY, "hub stopped")
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                ws_conn.send_close(_ws_server.CLOSE_UNAUTHORIZED, "auth timeout")
+                return False
+            msg = ws_conn.recv_message(timeout=min(0.2, remaining))
+            if msg is None:
+                continue
+            opcode, data = msg
+            if opcode != _ws_server.OPCODE_TEXT:
+                ws_conn.send_close(_ws_server.CLOSE_UNAUTHORIZED, "unauthorized")
+                return False
+            try:
+                parsed_msg = json.loads(data)
+            except (ValueError, TypeError):
+                ws_conn.send_close(_ws_server.CLOSE_UNAUTHORIZED, "unauthorized")
+                return False
+            if not isinstance(parsed_msg, dict) or parsed_msg.get("type") != "auth":
+                ws_conn.send_close(_ws_server.CLOSE_UNAUTHORIZED, "unauthorized")
+                return False
+            provided = parsed_msg.get("token")
+            expected = get_or_create_api_token()
+            if (
+                not isinstance(provided, str)
+                or not provided
+                or not expected
+                or not hmac.compare_digest(provided, expected)
+            ):
+                ws_conn.send_close(_ws_server.CLOSE_UNAUTHORIZED, "unauthorized")
+                return False
+            return True
+
+    def _handle_obs_hub_ws(self, query):
+        """GET /api/obs/hub/ws: OBS Hub 状態配信の RFC 6455 WebSocket エンドポイント (Issue #197)。
+
+        HTTP (:8080 / ws://) および TLS (:8443 / wss://) の両方で動作する。
+        - URL クエリへのトークン付与は明示拒否 (400) しログにも残さない。
+        - Origin: null および多値 Origin を含む任意の非同一オリジンは 101 応答前に 403 で拒否する。
+        - ローカル接続 (または有効な X-Widget-Token ヘッダ所持) は 101 応答後に即座に購読開始する。
+        - 非ローカル (LAN / iPad Safari 等) は 101 応答後に 3 秒以内の first-message auth を要求し、
+          認証成功まで購読登録・snapshot 送信を行わない（拒否時副作用なし）。
+        """
+        # 1. URL クエリへのトークン露出禁止
+        if any(str(k).lower() in _OBS_HUB_WS_FORBIDDEN_QUERY_KEYS for k in (query or {}).keys()):
+            self.close_connection = True
+            self.send_json({"error": "token in query is not allowed"}, 400)
+            return
+
+        # 2. Origin 検査（null Origin および多値ヘッダ全件検査）
+        if self._is_null_origin():
+            self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
+            return
+        origins = [o for o in self._all_origins() if o]
+        if any(not self._is_same_request_origin(o) for o in origins):
+            self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
+            return
+
+        # 3. RFC 6455 ハンドシェイクヘッダ検証 & モジュール可用性確認
+        if _ws_server is None:
+            self.close_connection = True
+            self.send_json({"error": "OBS Hub WebSocket is unavailable"}, 503)
+            return
+        ok_hs, key_or_err = _ws_server.validate_handshake_headers(self.headers)
+        if not ok_hs:
+            self.close_connection = True
+            self.send_json({"error": key_or_err}, 400)
+            return
+
+        # 4. Hub 可用性確認
+        if not _OBS_HUB_ENABLED or _open_obs_hub_ws_stream is None or _close_obs_hub_ws_stream is None:
+            self.close_connection = True
+            self.send_json({"error": "OBS Hub is unavailable"}, 503)
+            return
+
+        event_filter = (query or {}).get("events", None)
+        authenticated = self._client_is_local() or self._has_valid_api_token()
+        sub = None
+        wake_r = None
+        wake_w = None
+        ws_conn = None
+
+        # ローカル接続（またはヘッダ認証済み）は 101 応答前に購読枠を確保し、上限超過時は HTTP 503 で即返却する
+        if authenticated:
+            sub = _open_obs_hub_ws_stream(event_filter=event_filter)
+            if sub is None:
+                self.close_connection = True
+                try:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Retry-After", "2")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": "too many ws streams"}).encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+        self.close_connection = True
+        try:
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            try:
+                self.connection.settimeout(_OBS_HUB_WS_SOCKET_TIMEOUT_SEC)
+            except OSError:
+                pass
+
+            initial_buf = _ws_server.extract_buffered_bytes(self.connection, self.rfile)
+            self.connection.sendall(_ws_server.build_handshake_response(key_or_err))
+            self.log_request(101)
+
+            ws_conn = _ws_server.WebSocketConnection(self.connection, initial_buffer=initial_buf)
+
+            # 5. 非ローカル接続の first-message auth（失敗時は購読登録を行わず Close 4001 で終了）
+            if not authenticated:
+                if not self._authenticate_obs_hub_ws(ws_conn):
+                    return
+                sub = _open_obs_hub_ws_stream(event_filter=event_filter)
+                if sub is None:
+                    ws_conn.send_close(_ws_server.CLOSE_TRY_AGAIN_LATER, "too many ws streams")
+                    return
+
+            # 6. 購読イベント即時起床用ソケットペア（失敗時は短期ポーリングへフォールバック）
+            try:
+                wake_r, wake_w = socket.socketpair()
+                wake_r.setblocking(False)
+                wake_w.setblocking(False)
+
+                def _wake():
+                    try:
+                        wake_w.send(b"\x01")
+                    except OSError:
+                        pass
+
+                sub.set_on_notify(_wake)
+            except OSError:
+                for s in (wake_r, wake_w):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                wake_r = None
+                wake_w = None
+
+            # 7. 双方向イベント配信・Ping/Pong 心拍ループ
+            heartbeat_sec = max(0.02, float(_OBS_HUB_HEARTBEAT_SEC))
+            max_missed_pongs = max(1, int(_OBS_HUB_WS_MAX_MISSED_PONGS))
+            next_ping_at = time.monotonic() + heartbeat_sec
+            unanswered_pings = 0
+            last_pong_count = ws_conn.pong_count
+
+            def _drain_ws_nonblocking():
+                nonlocal last_pong_count, unanswered_pings
+                hit_limit = True
+                for _ in range(32):
+                    if ws_conn.recv_message(timeout=0) is None:
+                        hit_limit = False
+                        break
+                if ws_conn.pong_count != last_pong_count:
+                    last_pong_count = ws_conn.pong_count
+                    unanswered_pings = 0
+                return hit_limit
+
+            # ハンドシェイク直後にパイプライン到着していた先読みフレームを初回のみ消化
+            has_more_frames = _drain_ws_nonblocking() if ws_conn.has_buffered_data() else False
+
+            while True:
+                # 7a. Hub → クライアントのイベントをすべて送出
+                while True:
+                    item = sub.pop_event(timeout=0)
+                    if item is False:
+                        ws_conn.send_close(_ws_server.CLOSE_GOING_AWAY, "hub stopped")
+                        return
+                    if item is None:
+                        break
+                    ev_name, ev_payload = item
+                    ws_conn.send_json({"event": ev_name, "data": ev_payload})
+
+                if ws_conn.pong_count != last_pong_count:
+                    last_pong_count = ws_conn.pong_count
+                    unanswered_pings = 0
+
+                # 7b. 定期 Ping 送出および片方向断 (half-open) 検知
+                now = time.monotonic()
+                if now >= next_ping_at:
+                    if unanswered_pings >= max_missed_pongs:
+                        ws_conn.send_close(_ws_server.CLOSE_GOING_AWAY, "ping timeout")
+                        return
+                    ws_conn.send_ping(b"hb")
+                    unanswered_pings += 1
+                    next_ping_at = now + heartbeat_sec
+
+                # 7c. TLS pending() または前回ドレイン上限到達時の未消化フレームを即時消化
+                # 不完全フレームのみ残っている場合は _drain_ws_nonblocking() が False を返し、
+                # 必ず 7d の select.select 待機へ落としてビジーループを防ぐ
+                if has_more_frames or ws_conn.has_tls_pending():
+                    has_more_frames = _drain_ws_nonblocking()
+                    if has_more_frames or ws_conn.has_tls_pending():
+                        continue
+
+                if sub.has_pending():
+                    continue
+
+                # 7d. 次のイベント到着・クライアントフレーム・Ping 時刻まで待機
+                wait_sec = max(0.01, next_ping_at - time.monotonic())
+                if wake_r is not None:
+                    readable, _, _ = select.select([self.connection, wake_r], [], [], wait_sec)
+                    if wake_r in readable:
+                        try:
+                            while wake_r.recv(1024):
+                                pass
+                        except OSError:
+                            pass
+                else:
+                    readable, _, _ = select.select([self.connection], [], [], min(0.05, wait_sec))
+
+                if self.connection in readable:
+                    has_more_frames = _drain_ws_nonblocking()
+        except (
+            _ws_server.WebSocketClosed,
+            _ws_server.WebSocketProtocolError,
+            BrokenPipeError,
+            ConnectionResetError,
+            OSError,
+            ValueError,
+        ):
+            pass
+        finally:
+            if sub is not None:
+                try:
+                    sub.set_on_notify(None)
+                except Exception:
+                    pass
+                _close_obs_hub_ws_stream(sub)
+            for s in (wake_r, wake_w):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
 
     def _handle_obs_status(self, force=False):
         """GET /api/obs/status: 保存済み設定で OBS WebSocket の Hello/Identify 認証疎通を軽量確認する。"""
