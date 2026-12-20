@@ -247,16 +247,18 @@ class WebSocketConnection:
         self.pong_count = 0
         self.ping_count = 0
 
-    def has_buffered_data(self):
-        """内部受信バッファまたは TLS 復号済みバッファに未処理バイトがあるか。"""
-        if self._buf:
-            return True
+    def has_tls_pending(self):
+        """TLS 復号済みバッファに未読み取りバイトがあるか。"""
         if isinstance(self.sock, ssl.SSLSocket):
             try:
                 return self.sock.pending() > 0
             except OSError:
                 return False
         return False
+
+    def has_buffered_data(self):
+        """内部受信バッファまたは TLS 復号済みバッファに未処理バイトがあるか。"""
+        return bool(self._buf) or self.has_tls_pending()
 
     # -- 送信 API --------------------------------------------------------------
     def send_frame(self, opcode, payload=b"", *, fin=True):
@@ -458,12 +460,7 @@ class WebSocketConnection:
     def _read_some(self, timeout):
         """ソケットから最大 1 チャンク読み取る。タイムアウト時は False、読み取り成功は True、EOF は例外。"""
         # TLS 復号バッファに読み残しがある場合は select を待たず即時 recv する (R1)
-        tls_pending = False
-        if isinstance(self.sock, ssl.SSLSocket):
-            try:
-                tls_pending = self.sock.pending() > 0
-            except OSError:
-                tls_pending = False
+        tls_pending = self.has_tls_pending()
 
         if not tls_pending:
             wait_sec = None if timeout is None else max(0.0, float(timeout))
@@ -515,7 +512,7 @@ class WebSocketConnection:
                 msg = self._drain_buffered_message()
                 if msg is not None:
                     return msg
-                if not self.has_buffered_data():
+                if not self.has_tls_pending():
                     return None
 
     def recv_json(self, timeout=None):

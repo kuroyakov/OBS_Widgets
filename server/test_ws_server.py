@@ -307,10 +307,40 @@ class TestWsServerFraming(unittest.TestCase):
         fake_tls = _FakeTlsSock()
         with unittest.mock.patch.object(ws_server.ssl, "SSLSocket", _FakeTlsSock):
             conn = ws_server.WebSocketConnection(fake_tls)
+            self.assertTrue(conn.has_tls_pending())
             self.assertTrue(conn.has_buffered_data())
             msg = conn.recv_message(timeout=0.5)
             self.assertEqual(msg, (ws_server.OPCODE_TEXT, "tls-ok"))
+            self.assertFalse(conn.has_tls_pending())
             self.assertFalse(fake_tls.select_called)
+
+    def test_incomplete_frame_nonblocking_does_not_loop_and_has_tls_pending_false(self):
+        # Audit R1 回帰テスト: 不完全フレーム到着後の timeout=0 受信で冗長反復しないこと、
+        # および平文ソケットで has_tls_pending() が False であること
+        conn = ws_server.WebSocketConnection(self.server_sock)
+        full_frame = _build_client_frame(ws_server.OPCODE_TEXT, "hello")
+        self.client_sock.sendall(full_frame[:2])
+
+        orig_read_some = conn._read_some
+        read_calls = 0
+
+        def _counting_read_some(timeout):
+            nonlocal read_calls
+            read_calls += 1
+            return orig_read_some(timeout)
+
+        with unittest.mock.patch.object(conn, "_read_some", side_effect=_counting_read_some):
+            self.assertIsNone(conn.recv_message(timeout=0))
+
+        # 1 回の _read_some で先頭 2 バイトを読んだ後、has_tls_pending() == False のため即座に返却される
+        self.assertEqual(read_calls, 1)
+        self.assertTrue(conn.has_buffered_data())
+        self.assertFalse(conn.has_tls_pending())
+
+        # 残りのバイトを送信すると正常にフレームを復元できること
+        self.client_sock.sendall(full_frame[2:])
+        self.assertEqual(conn.recv_message(timeout=1.0), (ws_server.OPCODE_TEXT, "hello"))
+        self.assertFalse(conn.has_buffered_data())
 
 
 if __name__ == "__main__":

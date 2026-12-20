@@ -2577,6 +2577,68 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
             cli.close()
         self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
 
+    def test_ws_incomplete_frame_waits_in_select_without_busy_loop(self):
+        # Audit R1 回帰テスト: 不完全フレーム (先頭 2 バイトのみ) 滞留時に CPU ビジーループせず
+        # select.select 待機へ落ち、残りバイト到着後に正常にフレーム処理・切断できること
+        orig_recv = ws_server.WebSocketConnection.recv_message
+        orig_select = server_handler.select.select
+        counts = {"recv": 0, "select": 0}
+        counting_active = threading.Event()
+
+        def _spy_recv(conn_self, timeout=None):
+            if counting_active.is_set():
+                counts["recv"] += 1
+            return orig_recv(conn_self, timeout=timeout)
+
+        def _spy_select(rlist, wlist, xlist, timeout=None):
+            if counting_active.is_set():
+                counts["select"] += 1
+            return orig_select(rlist, wlist, xlist, timeout)
+
+        with (
+            mock.patch.object(ws_server.WebSocketConnection, "recv_message", _spy_recv),
+            mock.patch.object(server_handler.select, "select", _spy_select),
+        ):
+            st, _h, cli = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+            self.assertEqual(st, 101)
+            try:
+                self.assertEqual(cli.recv_json_event(timeout=2.0)["event"], "snapshot")
+
+                # マスク付き Ping フレーム (ペイロード b"split") を生成し、先頭 2 バイトのみ送信
+                payload = b"split"
+                mask = b"\x12\x34\x56\x78"
+                masked_payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                full_ping = bytes([0x80 | ws_server.OPCODE_PING, 0x80 | len(payload)]) + mask + masked_payload
+
+                counting_active.set()
+                cli.sock.sendall(full_ping[:2])
+                time.sleep(0.15)
+                recv_during_wait = counts["recv"]
+                select_during_wait = counts["select"]
+                counting_active.clear()
+
+                # ビジーループしていれば 150ms で数千〜数万回回るが、select 待機していれば数回以下に収まる
+                self.assertGreaterEqual(select_during_wait, 1)
+                self.assertLess(
+                    recv_during_wait,
+                    20,
+                    f"expected bounded recv_message calls during incomplete frame wait, got {recv_during_wait}",
+                )
+
+                # 残りバイトを送信すると Ping に対する Pong が返り、その後正常切断できること
+                cli.sock.sendall(full_ping[2:])
+                _fin, op, _masked, pong_payload = cli.recv_frame(timeout=2.0)
+                self.assertEqual(op, ws_server.OPCODE_PONG)
+                self.assertEqual(pong_payload, payload)
+
+                cli.send_close(1000, "done")
+                _fin2, op2, _masked2, close_payload = cli.recv_frame(timeout=2.0)
+                self.assertEqual(op2, ws_server.OPCODE_CLOSE)
+                self.assertEqual(struct.unpack(">H", close_payload[:2])[0], 1000)
+            finally:
+                cli.close()
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

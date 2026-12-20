@@ -3347,6 +3347,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             unanswered_pings = 0
             last_pong_count = ws_conn.pong_count
 
+            def _drain_ws_nonblocking():
+                nonlocal last_pong_count, unanswered_pings
+                hit_limit = True
+                for _ in range(32):
+                    if ws_conn.recv_message(timeout=0) is None:
+                        hit_limit = False
+                        break
+                if ws_conn.pong_count != last_pong_count:
+                    last_pong_count = ws_conn.pong_count
+                    unanswered_pings = 0
+                return hit_limit
+
+            # ハンドシェイク直後にパイプライン到着していた先読みフレームを初回のみ消化
+            has_more_frames = _drain_ws_nonblocking() if ws_conn.has_buffered_data() else False
+
             while True:
                 # 7a. Hub → クライアントのイベントをすべて送出
                 while True:
@@ -3373,13 +3388,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     unanswered_pings += 1
                     next_ping_at = now + heartbeat_sec
 
-                # 7c. 受信バッファ / TLS pending() の即時消化
-                if ws_conn.has_buffered_data():
-                    ws_conn.recv_message(timeout=0)
-                    if ws_conn.pong_count != last_pong_count:
-                        last_pong_count = ws_conn.pong_count
-                        unanswered_pings = 0
-                    continue
+                # 7c. TLS pending() または前回ドレイン上限到達時の未消化フレームを即時消化
+                # 不完全フレームのみ残っている場合は _drain_ws_nonblocking() が False を返し、
+                # 必ず 7d の select.select 待機へ落としてビジーループを防ぐ
+                if has_more_frames or ws_conn.has_tls_pending():
+                    has_more_frames = _drain_ws_nonblocking()
+                    if has_more_frames or ws_conn.has_tls_pending():
+                        continue
 
                 if sub.has_pending():
                     continue
@@ -3398,10 +3413,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     readable, _, _ = select.select([self.connection], [], [], min(0.05, wait_sec))
 
                 if self.connection in readable:
-                    ws_conn.recv_message(timeout=0)
-                    if ws_conn.pong_count != last_pong_count:
-                        last_pong_count = ws_conn.pong_count
-                        unanswered_pings = 0
+                    has_more_frames = _drain_ws_nonblocking()
         except (
             _ws_server.WebSocketClosed,
             _ws_server.WebSocketProtocolError,
