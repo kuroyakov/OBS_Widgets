@@ -2195,6 +2195,7 @@
       if (res && res.ok && res.data && Array.isArray(res.data.inputs)) {
         populateSourceDropdown(res.data.inputs);
       }
+      maybeStartAnnotatePreviewAfterConnect();
     } catch (_) {
       // 次回再接続時に再取得する
     } finally {
@@ -2217,7 +2218,6 @@
     updateActionButtons();
     if (!wasConnected || epochChanged) {
       syncHubInputs();
-      maybeStartAnnotatePreviewAfterConnect();
     }
   }
 
@@ -2318,6 +2318,12 @@
           applyHubDisconnectedState(ui.hubState, ui.lastError);
         }
       },
+      onError: (errInfo) => {
+        if (hubClient !== hc || obsTransportMode !== 'hub') return;
+        if (errInfo && errInfo.category === 'unauthorized') {
+          applyHubDisconnectedState('auth_failed', errInfo);
+        }
+      },
       onFallback: (info) => {
         const reason = (info && info.reason) || 'unknown';
         const detail = info && info.message ? `: ${info.message}` : '';
@@ -2325,12 +2331,19 @@
           console.warn(`[ChatCanvas Pad] OBS Hub fallback (${reason})${detail}`);
         } catch (_) {}
         if (info && info.recoverable === false) {
+          if (reason === 'unauthorized') {
+            if (hubClient === hc) {
+              hc.disconnect();
+            }
+            applyHubDisconnectedState('auth_failed', {
+              category: 'unauthorized',
+              message: info.message || 'unauthorized'
+            });
+            return;
+          }
           if (hubClient === hc) {
             hc.disconnect();
             hubClient = null;
-          }
-          if (reason === 'unauthorized') {
-            maybeShowTokenModalOnFailure({ auth: true, message: 'unauthorized' });
           }
           startDirectObsClient();
         }

@@ -605,3 +605,71 @@ test('Phase 2c ChatCanvas/pad: screenshot 401 opens token modal and ?obs_hub=0 r
   assert.equal(hRoll.getDirectConnectCount(), 1);
   assert.ok(hRoll.directCalls.some((c) => c.method === 'GetInputList'));
 });
+
+test('Phase 2c ChatCanvas/pad: Hub WS 4001 stays in hub mode, opens token modal, and retries hub on submit', async () => {
+  const h = createChatCanvasPadHarness();
+  await flushMicrotasks();
+
+  assert.equal(MockHubWebSocket.instances.length, 1);
+  assert.equal(h.getDirectConnectCount(), 0);
+  const ws1 = MockHubWebSocket.instances[0];
+  ws1.triggerClose(4001, 'unauthorized');
+  await flushMicrotasks();
+
+  // Does NOT fall back to direct OBS WS on unauthorized
+  assert.equal(h.getDirectConnectCount(), 0);
+  assert.equal(h.els.get('status-pill').textContent, '認証エラー');
+  assert.equal(h.els.get('token-modal').hidden, false);
+
+  // Submitting token retries Hub WS instead of direct OBS WS
+  h.els.get('api-token-input').value = 'wrong-token';
+  h.els.get('token-modal-form').dispatchEvent('submit');
+  await flushMicrotasks();
+
+  assert.equal(h.getDirectConnectCount(), 0);
+  assert.equal(MockHubWebSocket.instances.length, 2);
+  const ws2 = MockHubWebSocket.instances[1];
+  ws2.triggerClose(4001, 'unauthorized');
+  await flushMicrotasks();
+
+  // Second 4001 re-opens token modal and stays in Hub mode
+  assert.equal(h.getDirectConnectCount(), 0);
+  assert.equal(h.els.get('status-pill').textContent, '認証エラー');
+  assert.equal(h.els.get('token-modal').hidden, false);
+
+  // Submitting valid token connects via Hub
+  h.els.get('api-token-input').value = 'valid-token';
+  h.els.get('token-modal-form').dispatchEvent('submit');
+  await flushMicrotasks();
+
+  assert.equal(h.getDirectConnectCount(), 0);
+  assert.equal(MockHubWebSocket.instances.length, 3);
+  const ws3 = MockHubWebSocket.instances[2];
+  ws3.triggerOpen();
+  ws3.emit('snapshot', { ok: true, state: 'connected', epoch: 1, seq: 1, last_error: null });
+  await flushMicrotasks();
+
+  assert.equal(h.els.get('status-pill').textContent, '接続完了');
+  assert.equal(h.els.get('select-source').value, 'MainCam');
+  h.triggerBeforeUnload();
+  assert.equal(ws3.closed, true);
+});
+
+test('Phase 2c ChatCanvas/pad: initial annotate preview runs after Hub GetInputList populates source', async () => {
+  const h = createChatCanvasPadHarness({ search: '?mode=annotate' });
+  await flushMicrotasks();
+
+  assert.equal(MockHubWebSocket.instances.length, 1);
+  const ws = MockHubWebSocket.instances[0];
+  ws.triggerOpen();
+  ws.emit('snapshot', { ok: true, state: 'connected', epoch: 1, seq: 1, last_error: null });
+  await flushMicrotasks();
+
+  assert.equal(h.els.get('status-pill').textContent, '接続完了');
+  assert.equal(h.els.get('select-source').value, 'MainCam');
+  assert.equal(h.screenshotCalls.length, 1);
+  assert.equal(h.screenshotCalls[0].source_name, 'MainCam');
+  assert.equal(h.els.get('annotate-bg-image').src, 'data:image/jpeg;base64,FAKEIMG');
+  assert.equal(h.els.get('annotate-bg-image').hidden, false);
+  h.triggerBeforeUnload();
+});
