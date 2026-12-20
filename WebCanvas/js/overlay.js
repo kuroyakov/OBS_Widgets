@@ -54,12 +54,97 @@
     }
   }
 
-  const client = window.OBSWidgetsClient.createManagedObsClient({
-    reconnectDelayMs: 3000,
-    setupListeners: (obs) => {
-      obs.on('CustomEvent', handleCustomEvent);
-    }
-  });
+  let activeClient = null;
+  let directClientStarted = false;
+  let hubClientStarted = false;
+  let obsTransportInitEpoch = 0;
 
-  client.connect();
+  function startDirectObsClient() {
+    if (directClientStarted) return;
+    if (!window.OBSWidgetsClient || typeof window.OBSWidgetsClient.createManagedObsClient !== 'function') {
+      return;
+    }
+    directClientStarted = true;
+    const client = window.OBSWidgetsClient.createManagedObsClient({
+      reconnectDelayMs: 3000,
+      setupListeners: (obs) => {
+        obs.on('CustomEvent', handleCustomEvent);
+      }
+    });
+    activeClient = client;
+    if (client && typeof client.connect === 'function') {
+      client.connect();
+    }
+  }
+
+  function startHubObsClient() {
+    if (hubClientStarted) return;
+    const hubApi = window.OBSWidgetsHubClient;
+    if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
+      startDirectObsClient();
+      return;
+    }
+    hubClientStarted = true;
+    const hubClient = hubApi.createObsHubClient({
+      events: ['custom_event'],
+      onCustomEvent: (eventData) => {
+        handleCustomEvent(eventData);
+      },
+      onFallback: (info) => {
+        const reason = (info && info.reason) || 'unknown';
+        const detail = info && info.message ? `: ${info.message}` : '';
+        try {
+          console.warn(`[WebCanvas] OBS Hub fallback (${reason})${detail}`);
+        } catch (_) {}
+        if (info && info.recoverable === false) {
+          hubClient.disconnect();
+          if (activeClient === hubClient) activeClient = null;
+          startDirectObsClient();
+        }
+      }
+    });
+    activeClient = hubClient;
+    hubClient.connect();
+  }
+
+  const hubApi = window.OBSWidgetsHubClient;
+  const hasHubClient = Boolean(
+    hubApi &&
+    typeof hubApi.createObsHubClient === 'function' &&
+    typeof hubApi.resolveObsHubEnabled === 'function'
+  );
+  const explicitHubOptIn = hasHubClient ? hubApi.resolveObsHubEnabled({ defaultEnabled: null }) : false;
+  const env = window.OBSWidgetsEnv || {};
+
+  if (!hasHubClient || explicitHubOptIn === false) {
+    startDirectObsClient();
+  } else if (explicitHubOptIn === true) {
+    startHubObsClient();
+  } else if (env.configReady && typeof env.configReady.then === 'function') {
+    const initEpoch = ++obsTransportInitEpoch;
+    env.configReady
+      .then((sData) => {
+        if (initEpoch !== obsTransportInitEpoch) return;
+        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
+          startHubObsClient();
+        } else {
+          startDirectObsClient();
+        }
+      })
+      .catch(() => {
+        if (initEpoch !== obsTransportInitEpoch) return;
+        startHubObsClient();
+      });
+  } else {
+    startHubObsClient();
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', () => {
+      obsTransportInitEpoch += 1;
+      if (activeClient && typeof activeClient.disconnect === 'function') {
+        try { activeClient.disconnect(); } catch (_) {}
+      }
+    });
+  }
 })();

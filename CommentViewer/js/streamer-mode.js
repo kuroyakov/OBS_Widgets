@@ -25,6 +25,10 @@
     readMarkerEl: null,
 
     // OBS 状態
+    obsTransportMode: 'pending', // 'pending' | 'hub' | 'direct'
+    obsTransportInitEpoch: 0,
+    hubClient: null,
+    hubClientStarted: false,
     obsConnected: false,
     obsGen: 0,
     isStreaming: false,
@@ -54,6 +58,7 @@
     awayPollTimer: null,
     intermissionConfirmTimer: null,
     intermissionConfirming: false,
+    intermissionInFlight: false,
     drawerOpen: false,
     stopInFlight: false
   };
@@ -535,7 +540,7 @@
       return;
     }
     dom.intermissionSection.hidden = false;
-    dom.btnIntermission.disabled = !state.obsConnected;
+    dom.btnIntermission.disabled = !state.obsConnected || state.intermissionInFlight;
     dom.btnIntermission.classList.toggle('is-confirming', state.intermissionConfirming);
     if (state.intermissionConfirming) {
       dom.btnIntermission.textContent = `もう一度タップで「${sceneName}」へ切替 (3秒以内)`;
@@ -640,7 +645,58 @@
     return '';
   }
 
+  async function callObsCommand(requestType, requestData) {
+    if (state.obsTransportMode === 'hub') {
+      const hc = state.hubClient;
+      if (!hc || !hc.connected || typeof hc.sendCommand !== 'function') {
+        return null;
+      }
+      const res = await hc.sendCommand(requestType, requestData || {});
+      if (!res || res.stale) return null;
+      if (res.ok !== true) {
+        const msg = (res.error && res.error.message) || `OBS Hub command failed: ${requestType}`;
+        throw new Error(msg);
+      }
+      return res.data || {};
+    }
+    const client = window.CommentViewerObsClient;
+    if (!client || !client.connected) return null;
+    return client.call(requestType, requestData);
+  }
+
   async function syncObsStatus(expectedGen) {
+    if (!state.obsConnected) return;
+    if (state.obsTransportMode === 'hub') {
+      if (!state.hubClient || !state.hubClient.connected) return;
+      try {
+        const [streamRes, outputRes, statsRes] = await Promise.all([
+          callObsCommand('GetStreamStatus').catch(() => null),
+          callObsCommand('GetOutputList').catch(() => null),
+          callObsCommand('GetStats').catch(() => null)
+        ]);
+        if (expectedGen !== state.obsGen || !state.obsConnected || state.obsTransportMode !== 'hub') return;
+
+        if (streamRes) {
+          state.isStreaming = Boolean(streamRes.outputActive);
+          state.streamDurationMs = Number(streamRes.outputDuration || 0);
+          state.streamDurationSyncedAt = Date.now();
+          if (state.isStreaming) {
+            startElapsedTimer();
+          } else {
+            stopElapsedTimer();
+          }
+        }
+        if (outputRes && Array.isArray(outputRes.outputs)) {
+          const extra = outputRes.outputs.filter(isExtraStreamOutput);
+          state.extraStreamOutputs = extra;
+          state.verticalActive = extra.some(o => Boolean(o.outputActive));
+        }
+        state.healthWarnText = evaluateHealthWarning(streamRes, statsRes);
+        renderObsHeader();
+      } catch (e) {}
+      return;
+    }
+
     const client = window.CommentViewerObsClient;
     if (!client || !client.connected) return;
     try {
@@ -651,7 +707,7 @@
         client.call('GetSceneList').catch(() => null),
         client.call('GetStats').catch(() => null)
       ]);
-      if (expectedGen !== state.obsGen || !state.obsConnected) return;
+      if (expectedGen !== state.obsGen || !state.obsConnected || state.obsTransportMode !== 'direct') return;
 
       if (streamRes) {
         state.isStreaming = Boolean(streamRes.outputActive);
@@ -686,7 +742,7 @@
     attachedObsInstances.add(instance);
 
     instance.on('StreamStateChanged', (ev) => {
-      if (!state.obsConnected) return;
+      if (state.obsTransportMode !== 'direct' || !state.obsConnected) return;
       const active = Boolean(ev && ev.outputActive);
       state.isStreaming = active;
       if (active) {
@@ -704,7 +760,7 @@
     });
 
     instance.on('CurrentProgramSceneChanged', (ev) => {
-      if (!state.obsConnected) return;
+      if (state.obsTransportMode !== 'direct' || !state.obsConnected) return;
       if (ev && typeof ev.sceneName === 'string') {
         state.currentScene = ev.sceneName;
         renderObsHeader();
@@ -712,7 +768,7 @@
     });
 
     instance.on('SceneListChanged', () => {
-      if (!state.obsConnected) return;
+      if (state.obsTransportMode !== 'direct' || !state.obsConnected) return;
       syncObsStatus(state.obsGen);
     });
   }
@@ -724,13 +780,7 @@
     }
   }
 
-  function handleObsConnected(instance) {
-    state.obsGen += 1;
-    const gen = state.obsGen;
-    state.obsConnected = true;
-    attachObsListeners(instance);
-    renderObsHeader();
-    syncObsStatus(gen);
+  function startObsResyncTimer(gen) {
     stopObsResyncTimer();
     state.obsResyncTimer = setInterval(() => {
       if (state.obsConnected && state.obsGen === gen) {
@@ -739,13 +789,62 @@
     }, OBS_RESYNC_INTERVAL_MS);
   }
 
-  function handleObsDisconnected() {
+  function handleObsConnected(instance) {
+    if (state.obsTransportMode !== 'direct') return;
+    state.obsGen += 1;
+    const gen = state.obsGen;
+    state.obsConnected = true;
+    attachObsListeners(instance);
+    renderObsHeader();
+    syncObsStatus(gen);
+    startObsResyncTimer(gen);
+  }
+
+  function handleHubSnapshot(snap) {
+    if (state.obsTransportMode !== 'hub') return;
+    if (!snap || snap.state !== 'connected') {
+      handleObsDisconnectedInternal();
+      return;
+    }
+    const wasConnected = state.obsConnected;
+    if (!wasConnected) {
+      state.obsGen += 1;
+      state.obsConnected = true;
+    }
+    const gen = state.obsGen;
+    if (typeof snap.current_program_scene === 'string') {
+      state.currentScene = snap.current_program_scene;
+    }
+    if (Array.isArray(snap.scenes)) {
+      state.availableScenes = snap.scenes.filter(s => typeof s === 'string' && s);
+    }
+    if (snap.stream && typeof snap.stream === 'object') {
+      const active = Boolean(snap.stream.active);
+      state.isStreaming = active;
+      state.streamDurationMs = active ? Number(snap.stream.duration_ms || 0) : 0;
+      state.streamDurationSyncedAt = active ? Date.now() : 0;
+      if (active) {
+        startElapsedTimer();
+      } else {
+        state.healthWarnText = '';
+        stopElapsedTimer();
+      }
+    }
+    renderObsHeader();
+    if (!wasConnected) {
+      startObsResyncTimer(gen);
+    }
+    syncObsStatus(gen);
+  }
+
+  function handleObsDisconnectedInternal() {
     state.obsGen += 1;
     state.obsConnected = false;
     state.isStreaming = false;
     state.streamDurationMs = 0;
     state.streamDurationSyncedAt = 0;
     state.currentScene = '';
+    state.availableScenes = [];
     state.verticalActive = false;
     state.extraStreamOutputs = [];
     state.healthWarnText = '';
@@ -754,6 +853,109 @@
     resetIntermissionConfirm();
     closeStopModal();
     renderObsHeader();
+  }
+
+  function handleObsDisconnected() {
+    if (state.obsTransportMode !== 'direct') return;
+    handleObsDisconnectedInternal();
+  }
+
+  function activateDirectMode() {
+    if (state.obsTransportMode === 'direct') return;
+    state.obsTransportMode = 'direct';
+    if (window.CommentViewerObsClient) {
+      if (window.CommentViewerObsClient.instance) {
+        attachObsListeners(window.CommentViewerObsClient.instance);
+      }
+      if (window.CommentViewerObsClient.connected) {
+        handleObsConnected(window.CommentViewerObsClient.instance);
+      }
+    }
+  }
+
+  function activateHubMode() {
+    if (state.hubClientStarted) return;
+    const hubApi = window.OBSWidgetsHubClient;
+    if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
+      activateDirectMode();
+      return;
+    }
+    state.obsTransportMode = 'hub';
+    state.hubClientStarted = true;
+    const hc = hubApi.createObsHubClient({
+      events: ['scene_changed', 'scene_list_changed', 'stream_state_changed'],
+      onSnapshot: (snap) => {
+        if (state.hubClient !== hc || state.obsTransportMode !== 'hub') return;
+        handleHubSnapshot(snap);
+      },
+      onStateChange: (nextState, meta) => {
+        if (state.hubClient !== hc || state.obsTransportMode !== 'hub') return;
+        if (nextState !== 'connected') {
+          handleObsDisconnectedInternal();
+        } else if (!meta || !meta.snapshot) {
+          if (!state.obsConnected) {
+            state.obsGen += 1;
+            state.obsConnected = true;
+            startObsResyncTimer(state.obsGen);
+            renderObsHeader();
+          }
+          syncObsStatus(state.obsGen);
+        }
+      },
+      onUiStateChange: (ui) => {
+        if (state.hubClient !== hc || state.obsTransportMode !== 'hub') return;
+        if (!ui.sseConnected && state.obsConnected) {
+          handleObsDisconnectedInternal();
+        }
+      },
+      onSceneChanged: (data) => {
+        if (state.hubClient !== hc || state.obsTransportMode !== 'hub' || !state.obsConnected) return;
+        if (data && typeof data.scene_name === 'string') {
+          state.currentScene = data.scene_name;
+          renderObsHeader();
+        }
+      },
+      onSceneListChanged: (data) => {
+        if (state.hubClient !== hc || state.obsTransportMode !== 'hub' || !state.obsConnected) return;
+        if (data && Array.isArray(data.scenes)) {
+          state.availableScenes = data.scenes.filter(s => typeof s === 'string' && s);
+          updateIntermissionUi();
+        }
+        syncObsStatus(state.obsGen);
+      },
+      onStreamStateChanged: (data) => {
+        if (state.hubClient !== hc || state.obsTransportMode !== 'hub' || !state.obsConnected) return;
+        const active = Boolean(data && data.active);
+        state.isStreaming = active;
+        if (active) {
+          state.streamDurationMs = 0;
+          state.streamDurationSyncedAt = Date.now();
+          startElapsedTimer();
+        } else {
+          state.streamDurationMs = 0;
+          state.streamDurationSyncedAt = 0;
+          state.healthWarnText = '';
+          stopElapsedTimer();
+        }
+        renderObsHeader();
+        syncObsStatus(state.obsGen);
+      },
+      onFallback: (info) => {
+        const reason = (info && info.reason) || 'unknown';
+        const detail = info && info.message ? `: ${info.message}` : '';
+        try {
+          console.warn(`[StreamerMode] OBS Hub fallback (${reason})${detail}`);
+        } catch (_) {}
+        if (info && info.recoverable === false) {
+          hc.disconnect();
+          if (state.hubClient === hc) state.hubClient = null;
+          handleObsDisconnectedInternal();
+          activateDirectMode();
+        }
+      }
+    });
+    state.hubClient = hc;
+    hc.connect();
   }
 
   // 離席状態 (GET /api/away-state + POST /api/away-state)
@@ -883,33 +1085,53 @@
     }
 
     resetIntermissionConfirm();
-    const client = window.CommentViewerObsClient;
-    if (!client || !client.connected) return;
+    if (!state.obsConnected || state.intermissionInFlight) return;
+    if (state.obsTransportMode === 'direct') {
+      const client = window.CommentViewerObsClient;
+      if (!client || !client.connected) return;
+    } else if (state.obsTransportMode === 'hub') {
+      if (!state.hubClient || !state.hubClient.connected) return;
+    } else {
+      return;
+    }
+    state.intermissionInFlight = true;
+    updateIntermissionUi();
     try {
-      await client.call('SetCurrentProgramScene', { sceneName });
+      await callObsCommand('SetCurrentProgramScene', { sceneName });
     } catch (e) {}
+    finally {
+      state.intermissionInFlight = false;
+      updateIntermissionUi();
+    }
   }
 
   // 緊急配信停止（GetOutputList → StopOutput → StopStream）
   async function executeEmergencyStopStream() {
-    const client = window.CommentViewerObsClient;
-    if (!client || !client.connected || state.stopInFlight) return;
+    if (!state.obsConnected || state.stopInFlight) return;
+    if (state.obsTransportMode === 'direct') {
+      const client = window.CommentViewerObsClient;
+      if (!client || !client.connected) return;
+    } else if (state.obsTransportMode === 'hub') {
+      if (!state.hubClient || !state.hubClient.connected) return;
+    } else {
+      return;
+    }
     if (!dom.modalCheck || !dom.modalCheck.checked) return;
 
     state.stopInFlight = true;
     updateStopStreamUi();
     closeStopModal();
     try {
-      const outputRes = await client.call('GetOutputList').catch(() => null);
+      const outputRes = await callObsCommand('GetOutputList').catch(() => null);
       const outputs = (outputRes && Array.isArray(outputRes.outputs)) ? outputRes.outputs : [];
       const activeExtra = outputs.filter(o => isExtraStreamOutput(o) && o.outputActive);
       for (const out of activeExtra) {
         try {
-          await client.call('StopOutput', { outputName: out.outputName });
+          await callObsCommand('StopOutput', { outputName: out.outputName });
         } catch (e) {}
       }
       try {
-        await client.call('StopStream');
+        await callObsCommand('StopStream');
       } catch (e) {}
     } finally {
       state.stopInFlight = false;
@@ -1021,10 +1243,15 @@
   }
 
   function destroy() {
+    state.obsTransportInitEpoch += 1;
     stopElapsedTimer();
     stopObsResyncTimer();
     stopAwayPolling();
     resetIntermissionConfirm();
+    if (state.hubClient && typeof state.hubClient.disconnect === 'function') {
+      try { state.hubClient.disconnect(); } catch (_) {}
+      state.hubClient = null;
+    }
   }
 
   // 公開フック API
@@ -1134,19 +1361,44 @@
     window.StreamerMode.onViewerStatusChanged(viewerStatus);
   }
 
-  // 共用 OBS クライアントが既に接続済みなら即時同期
-  if (window.CommentViewerObsClient) {
-    if (window.CommentViewerObsClient.instance) {
-      attachObsListeners(window.CommentViewerObsClient.instance);
-    }
-    if (window.CommentViewerObsClient.connected) {
-      handleObsConnected(window.CommentViewerObsClient.instance);
-    }
+  // OBS トランスポート解決:
+  // - 既定 ON で Hub 独立接続（translator-jimaku.js の共有クライアント通知を遮断し二重発火防止 = T1）
+  // - ?obs_hub=0 / obs_hub_enabled: false / 非回復フォールバック / obs-hub-client.js 未読込時は共有クライアント経路へ切替
+  const hubApi = window.OBSWidgetsHubClient;
+  const hasHubClient = Boolean(
+    hubApi &&
+    typeof hubApi.createObsHubClient === 'function' &&
+    typeof hubApi.resolveObsHubEnabled === 'function'
+  );
+  const explicitHubOptIn = hasHubClient ? hubApi.resolveObsHubEnabled({ defaultEnabled: null }) : false;
+  const env = window.OBSWidgetsEnv || {};
+
+  if (!hasHubClient || explicitHubOptIn === false) {
+    activateDirectMode();
+  } else if (explicitHubOptIn === true) {
+    activateHubMode();
+  } else if (env.configReady && typeof env.configReady.then === 'function') {
+    const initEpoch = ++state.obsTransportInitEpoch;
+    env.configReady
+      .then((sData) => {
+        if (initEpoch !== state.obsTransportInitEpoch) return;
+        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
+          activateHubMode();
+        } else {
+          activateDirectMode();
+        }
+      })
+      .catch(() => {
+        if (initEpoch !== state.obsTransportInitEpoch) return;
+        activateHubMode();
+      });
+  } else {
+    activateHubMode();
   }
 
   // /api/config の非同期解決後に OBS_SCENE_NAMES.intermission を再評価
-  if (window.OBSWidgetsEnv && window.OBSWidgetsEnv.configReady && typeof window.OBSWidgetsEnv.configReady.then === 'function') {
-    window.OBSWidgetsEnv.configReady.then(() => {
+  if (env.configReady && typeof env.configReady.then === 'function') {
+    env.configReady.then(() => {
       updateIntermissionUi();
     }).catch(() => {});
   }

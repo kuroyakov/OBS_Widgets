@@ -7,18 +7,20 @@
 - 接続世代 epoch / イベント連番 seq による競合・古い応答上書き防止 (T1 / ST-3)
 - 正規化スナップショット (接続状態・現在シーン・シーン一覧・配信状態) の一元保持 (T2)
 - 内部購読者コールバックおよび SSE ストリーム向け有界キュー付きファンアウト配信
+- ホワイトリスト方式のコマンド送信 API (send_obs_hub_command / ALLOWED_HUB_COMMANDS, Phase 2a)
+- 初期同期 partial 時の欠損項目軽量リトライ (同一 epoch・最大 2 回、T1/T2 維持)
 - 統一エラー分類 (T6) と秘密情報を含まない診断ログ・リングバッファ
 - 高頻度 InputVolumeMeters および大容量 GetSourceScreenshot の Hub 汎用バス除外
 
 重要:
 - モジュールの import 時にはスレッド起動・ソケット接続を行わない (T7)。
-- Phase 1 のブラウザ SSE (EventSource) 利用対象は localhost / OBS CEF 環境に限定する
-  （LAN / iPad Safari からの SSE 認証・利用は Phase 2a/2c へ移管）。
+- Phase 2a では authFetch (X-Widget-Token) + ReadableStream により localhost / LAN / iPad Safari で利用可能。
 """
 
 from collections import deque
 import copy
 import json
+import math
 import random
 import re
 import socket
@@ -50,6 +52,27 @@ HUB_DEFAULT_EVENT_SUBSCRIPTIONS = (
 # Hub 汎用バスへ載せないイベント・リクエスト (設計正本 #190 第 4 節)
 EXCLUDED_HUB_EVENTS = frozenset({"InputVolumeMeters"})
 EXCLUDED_HUB_REQUESTS = frozenset({"GetSourceScreenshot"})
+
+# Phase 2a HTTP コマンド API 許可ホワイトリスト（完全一致・最小権限）
+ALLOWED_HUB_COMMANDS = frozenset({
+    "GetStreamStatus",
+    "GetCurrentProgramScene",
+    "GetSceneList",
+    "GetOutputList",
+    "GetStats",
+    "SetCurrentProgramScene",
+    "StopOutput",
+    "StopStream",
+    "BroadcastCustomEvent",
+})
+
+# HTTP コマンドタイムアウト設定 (ms)
+DEFAULT_COMMAND_TIMEOUT_MS = 4000
+MIN_COMMAND_TIMEOUT_MS = 500
+MAX_COMMAND_TIMEOUT_MS = 15000
+
+# 初回 partial 同期時の軽量リトライ遅延 (秒, 最大 2 回)
+DEFAULT_PARTIAL_RETRY_DELAYS_SEC = (1.0, 2.0)
 
 # SSE 標準配信対象イベント (events クエリ未指定時)
 DEFAULT_SSE_EVENTS = frozenset({
@@ -119,18 +142,20 @@ _SAFE_ERROR_MESSAGES = {
     "obs_transient": "OBS が一時的にリクエストを処理できませんでした。再試行してください。",
     "obs_permanent": "OBS がリクエストを拒否しました（対象未存在または引数不正）。",
     "forbidden_command": "このリクエストは OBS Hub 汎用バスでは許可されていません。",
+    "invalid_request": "リクエスト形式が不正です。",
 }
 
 
 class ObsHubCommandError(Exception):
     """Hub コマンド実行時の統一分類エラー（秘密情報を含まない）。"""
 
-    def __init__(self, error_info):
+    def __init__(self, error_info, *, epoch=None):
         self.error_info = dict(error_info)
         self.category = self.error_info.get("category", "obs_transient")
         self.retryable = bool(self.error_info.get("retryable", True))
         self.obs_code = self.error_info.get("obs_code")
         self.close_code = self.error_info.get("close_code")
+        self.epoch = epoch
         super().__init__(self.error_info.get("message", self.category))
 
 
@@ -419,6 +444,7 @@ class ObsHub:
         auth_backoff_max=DEFAULT_AUTH_BACKOFF_MAX_SEC,
         corrupt_recheck_sec=DEFAULT_CORRUPT_RECHECK_SEC,
         backoff_jitter=0.25,
+        partial_retry_delays=DEFAULT_PARTIAL_RETRY_DELAYS_SEC,
         max_streams=OBS_HUB_MAX_STREAMS,
         sse_queue_max=OBS_HUB_SSE_QUEUE_MAX,
         diag_max_entries=OBS_HUB_DIAG_MAX_ENTRIES,
@@ -439,6 +465,9 @@ class ObsHub:
         self._auth_backoff_max = max(self._auth_backoff_base, float(auth_backoff_max))
         self._corrupt_recheck_sec = max(0.01, float(corrupt_recheck_sec))
         self._backoff_jitter = max(0.0, float(backoff_jitter))
+        self._partial_retry_delays = tuple(
+            max(0.005, float(d)) for d in (partial_retry_delays or ())
+        )
         self._max_streams = max(1, int(max_streams))
         self._sse_queue_max = max(4, int(sse_queue_max))
         self._log_stream = log_stream
@@ -483,6 +512,8 @@ class ObsHub:
         self._scene_event_epoch = -1
         self._scene_list_event_epoch = -1
         self._stream_event_epoch = -1
+        self._partial_missing = set()
+        self._partial_missing_epoch = -1
 
         # 診断ログリングバッファ (秘密情報を含めない構造化エントリのみ)
         self._diagnostics = deque(maxlen=max(10, int(diag_max_entries)))
@@ -726,10 +757,94 @@ class ObsHub:
         return events
 
     # -- コマンド実行 (op=6 送信 / リーダースレッドによる op=7 応答待ち) -------
+    def _current_epoch(self):
+        with self._state_lock:
+            return self._epoch
+
+    def send_command(self, request_type, request_data=None, *, timeout=None):
+        """HTTP コマンド API 向け: ホワイトリスト検証＋厳密型検証の上で op=6 を実行し (epoch, data) を返す。"""
+        epoch_now = self._current_epoch()
+        if not isinstance(request_type, str) or not request_type.strip():
+            raise ObsHubCommandError(
+                make_hub_error("invalid_request", retryable=False),
+                epoch=epoch_now,
+            )
+        req_type = request_type.strip()
+        if req_type not in ALLOWED_HUB_COMMANDS:
+            self._record_diag(
+                "command_rejected",
+                epoch=epoch_now,
+                category="forbidden_command",
+                request_type=req_type,
+            )
+            raise ObsHubCommandError(
+                make_hub_error("forbidden_command", retryable=False),
+                epoch=epoch_now,
+            )
+        if request_data is not None and not isinstance(request_data, dict):
+            raise ObsHubCommandError(
+                make_hub_error("invalid_request", retryable=False),
+                epoch=epoch_now,
+            )
+        if timeout is None:
+            timeout_sec = DEFAULT_COMMAND_TIMEOUT_MS / 1000.0
+        elif isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout):
+            raise ObsHubCommandError(
+                make_hub_error("invalid_request", retryable=False),
+                epoch=epoch_now,
+            )
+        else:
+            timeout_sec = max(
+                MIN_COMMAND_TIMEOUT_MS / 1000.0,
+                min(MAX_COMMAND_TIMEOUT_MS / 1000.0, float(timeout)),
+            )
+
+        if self._is_config_corrupt():
+            raise ObsHubCommandError(
+                make_hub_error("config_corrupt", retryable=False),
+                epoch=self._current_epoch(),
+            )
+        with self._state_lock:
+            if self._state == HUB_STATE_CONFIG_CORRUPT:
+                raise ObsHubCommandError(
+                    make_hub_error("config_corrupt", retryable=False),
+                    epoch=self._epoch,
+                )
+            if self._state != HUB_STATE_CONNECTED:
+                raise ObsHubCommandError(
+                    make_hub_error("hub_disconnected", retryable=True),
+                    epoch=self._epoch,
+                )
+        with self._pending_lock:
+            client = self._active_client
+            session_epoch = self._active_session_epoch
+        if client is None:
+            raise ObsHubCommandError(
+                make_hub_error("hub_disconnected", retryable=True),
+                epoch=self._current_epoch(),
+            )
+
+        try:
+            data = self._send_request_on_session(
+                client,
+                session_epoch,
+                req_type,
+                request_data=request_data if request_data is not None else {},
+                timeout=timeout_sec,
+            )
+            return session_epoch, data
+        except ObsHubCommandError as exc:
+            if exc.epoch is None:
+                exc.epoch = session_epoch
+            raise
+
     def send_request(self, request_type, request_data=None, *, timeout=None):
         """現在接続中の OBS セッションへ op=6 リクエストを送信し responseData を返す。"""
         if not isinstance(request_type, str) or not request_type.strip():
-            raise ObsHubCommandError(make_hub_error("obs_permanent", retryable=False))
+            raise ObsHubCommandError(
+                make_hub_error("obs_permanent", retryable=False),
+                epoch=self._current_epoch(),
+            )
         req_type = request_type.strip()
         if req_type in EXCLUDED_HUB_REQUESTS:
             self._record_diag(
@@ -737,24 +852,48 @@ class ObsHub:
                 category="forbidden_command",
                 request_type=req_type,
             )
-            raise ObsHubCommandError(make_hub_error("forbidden_command", retryable=False))
+            raise ObsHubCommandError(
+                make_hub_error("forbidden_command", retryable=False),
+                epoch=self._current_epoch(),
+            )
 
+        if self._is_config_corrupt():
+            raise ObsHubCommandError(
+                make_hub_error("config_corrupt", retryable=False),
+                epoch=self._current_epoch(),
+            )
         with self._state_lock:
+            if self._state == HUB_STATE_CONFIG_CORRUPT:
+                raise ObsHubCommandError(
+                    make_hub_error("config_corrupt", retryable=False),
+                    epoch=self._epoch,
+                )
             if self._state != HUB_STATE_CONNECTED:
-                raise ObsHubCommandError(make_hub_error("hub_disconnected", retryable=True))
+                raise ObsHubCommandError(
+                    make_hub_error("hub_disconnected", retryable=True),
+                    epoch=self._epoch,
+                )
         with self._pending_lock:
             client = self._active_client
             session_epoch = self._active_session_epoch
         if client is None:
-            raise ObsHubCommandError(make_hub_error("hub_disconnected", retryable=True))
+            raise ObsHubCommandError(
+                make_hub_error("hub_disconnected", retryable=True),
+                epoch=self._current_epoch(),
+            )
 
-        return self._send_request_on_session(
-            client,
-            session_epoch,
-            req_type,
-            request_data=request_data,
-            timeout=self._request_timeout if timeout is None else float(timeout),
-        )
+        try:
+            return self._send_request_on_session(
+                client,
+                session_epoch,
+                req_type,
+                request_data=request_data,
+                timeout=self._request_timeout if timeout is None else float(timeout),
+            )
+        except ObsHubCommandError as exc:
+            if exc.epoch is None:
+                exc.epoch = session_epoch
+            raise
 
     def _send_request_on_session(self, client, session_epoch, request_type, *, request_data=None, timeout=4.0):
         """指定セッション (client, session_epoch) で op=6 を送り単一リーダースレッドからの op=7 を待つ。"""
@@ -867,10 +1006,75 @@ class ObsHub:
         return host, port, password
 
     # -- 初期同期 (T1 / T2) ----------------------------------------------------
+    def _fetch_core_sync_item(self, client, session_epoch, key):
+        """初期同期/partial リトライ共通: 欠損項目 1 件を再取得し (ok, updated, disconnected) を返す。"""
+        if key == "current_program_scene":
+            try:
+                res = self._send_request_on_session(
+                    client, session_epoch, "GetCurrentProgramScene", timeout=self._request_timeout
+                )
+                scene_name = res.get("currentProgramSceneName")
+                updated = False
+                if isinstance(scene_name, str) and scene_name:
+                    with self._state_lock:
+                        # 同一 epoch 中に CurrentProgramSceneChanged が先に届いていれば上書きしない (T1)
+                        if self._epoch == session_epoch and self._scene_event_epoch != session_epoch:
+                            if self._current_program_scene != scene_name:
+                                updated = True
+                            self._current_program_scene = scene_name
+                return True, updated, False
+            except ObsHubCommandError as exc:
+                return False, False, exc.category == "hub_disconnected"
+        if key == "scenes":
+            try:
+                res = self._send_request_on_session(
+                    client, session_epoch, "GetSceneList", timeout=self._request_timeout
+                )
+                scenes = _extract_scene_names(res.get("scenes"))
+                cur_scene = res.get("currentProgramSceneName")
+                updated = False
+                with self._state_lock:
+                    if self._epoch == session_epoch:
+                        # 空配列・未設定時は既存を不必要に潰さず、有効配列のみ反映 (T2)
+                        if self._scene_list_event_epoch != session_epoch and isinstance(res.get("scenes"), list):
+                            if scenes or not self._scenes:
+                                if self._scenes != scenes:
+                                    updated = True
+                                self._scenes = scenes
+                        if (
+                            self._scene_event_epoch != session_epoch
+                            and isinstance(cur_scene, str)
+                            and cur_scene
+                            and not self._current_program_scene
+                        ):
+                            self._current_program_scene = cur_scene
+                            updated = True
+                return True, updated, False
+            except ObsHubCommandError as exc:
+                return False, False, exc.category == "hub_disconnected"
+        if key == "stream":
+            try:
+                res = self._send_request_on_session(
+                    client, session_epoch, "GetStreamStatus", timeout=self._request_timeout
+                )
+                parsed_stream = _parse_stream_status_response(res)
+                updated = False
+                if parsed_stream is not None:
+                    with self._state_lock:
+                        if self._epoch == session_epoch and self._stream_event_epoch != session_epoch:
+                            if self._stream != parsed_stream:
+                                updated = True
+                            self._stream = parsed_stream
+                return True, updated, False
+            except ObsHubCommandError as exc:
+                return False, False, exc.category == "hub_disconnected"
+        return True, False, False
+
     def _perform_initial_sync(self, client, session_epoch):
         """Identified 直後に現在シーン・シーン一覧・配信状態・バージョンを取得してスナップショットへ反映する。"""
         sync_ok_count = 0
         sync_total_core = 3
+        missing = set()
 
         # Hello の obsWebSocketVersion を先に反映
         hello_ws_ver = ""
@@ -882,70 +1086,16 @@ class ObsHub:
                 if self._epoch == session_epoch:
                     self._obs_ws_version = hello_ws_ver
 
-        # 1. GetCurrentProgramScene
-        try:
-            res = self._send_request_on_session(
-                client, session_epoch, "GetCurrentProgramScene", timeout=self._request_timeout
-            )
-            scene_name = res.get("currentProgramSceneName")
-            if isinstance(scene_name, str) and scene_name:
-                with self._state_lock:
-                    # 同一 epoch 中に CurrentProgramSceneChanged が先に届いていれば上書きしない (T1)
-                    if self._epoch == session_epoch and self._scene_event_epoch != session_epoch:
-                        self._current_program_scene = scene_name
-            sync_ok_count += 1
-        except ObsHubCommandError as exc:
-            if exc.category == "hub_disconnected":
+        for key in ("current_program_scene", "scenes", "stream"):
+            ok, _updated, disconnected = self._fetch_core_sync_item(client, session_epoch, key)
+            if disconnected:
                 return False, "disconnected"
-
-        if self._stop_event.is_set():
-            return False, "stopped"
-
-        # 2. GetSceneList
-        try:
-            res = self._send_request_on_session(
-                client, session_epoch, "GetSceneList", timeout=self._request_timeout
-            )
-            scenes = _extract_scene_names(res.get("scenes"))
-            cur_scene = res.get("currentProgramSceneName")
-            with self._state_lock:
-                if self._epoch == session_epoch:
-                    # 空配列・未設定時は既存を不必要に潰さず、有効配列のみ反映 (T2)
-                    if self._scene_list_event_epoch != session_epoch and isinstance(res.get("scenes"), list):
-                        if scenes or not self._scenes:
-                            self._scenes = scenes
-                    if (
-                        self._scene_event_epoch != session_epoch
-                        and isinstance(cur_scene, str)
-                        and cur_scene
-                        and not self._current_program_scene
-                    ):
-                        self._current_program_scene = cur_scene
-            sync_ok_count += 1
-        except ObsHubCommandError as exc:
-            if exc.category == "hub_disconnected":
-                return False, "disconnected"
-
-        if self._stop_event.is_set():
-            return False, "stopped"
-
-        # 3. GetStreamStatus
-        try:
-            res = self._send_request_on_session(
-                client, session_epoch, "GetStreamStatus", timeout=self._request_timeout
-            )
-            parsed_stream = _parse_stream_status_response(res)
-            if parsed_stream is not None:
-                with self._state_lock:
-                    if self._epoch == session_epoch and self._stream_event_epoch != session_epoch:
-                        self._stream = parsed_stream
-            sync_ok_count += 1
-        except ObsHubCommandError as exc:
-            if exc.category == "hub_disconnected":
-                return False, "disconnected"
-
-        if self._stop_event.is_set():
-            return False, "stopped"
+            if ok:
+                sync_ok_count += 1
+            else:
+                missing.add(key)
+            if self._stop_event.is_set():
+                return False, "stopped"
 
         # 4. GetVersion (任意・ベストエフォート)
         try:
@@ -964,8 +1114,65 @@ class ObsHub:
             if exc.category == "hub_disconnected":
                 return False, "disconnected"
 
+        with self._state_lock:
+            if self._epoch == session_epoch:
+                self._partial_missing = missing
+                self._partial_missing_epoch = session_epoch
         status = "synced" if sync_ok_count == sync_total_core else "partial"
         return True, status
+
+    def _retry_partial_sync(self, client, session_epoch):
+        """partial 同期で欠損したコア項目のみ軽量再取得する (同一 epoch・T1/T2 維持)。
+
+        戻り値: (session_alive, recovered_all, updated_any)
+        """
+        with self._state_lock:
+            if self._epoch != session_epoch or self._partial_missing_epoch != session_epoch:
+                return True, False, False
+            missing = set(self._partial_missing)
+            # 待機中にライブ op=5 イベントで補完済みの項目は再取得不要
+            if self._scene_event_epoch == session_epoch:
+                missing.discard("current_program_scene")
+            if self._scene_list_event_epoch == session_epoch:
+                missing.discard("scenes")
+            if self._stream_event_epoch == session_epoch:
+                missing.discard("stream")
+        if not missing:
+            with self._state_lock:
+                if self._epoch == session_epoch:
+                    self._partial_missing = set()
+                    self._sync_status = "synced"
+                    self._seq += 1
+                    self._updated_at = time.time()
+            return True, True, True
+
+        remaining = set()
+        updated_any = False
+        for key in ("current_program_scene", "scenes", "stream"):
+            if key not in missing:
+                continue
+            if self._stop_event.is_set():
+                return False, False, False
+            ok, updated, disconnected = self._fetch_core_sync_item(client, session_epoch, key)
+            if disconnected:
+                return False, False, False
+            if updated:
+                updated_any = True
+            if not ok:
+                remaining.add(key)
+
+        recovered_all = False
+        with self._state_lock:
+            if self._epoch != session_epoch:
+                return False, False, False
+            self._partial_missing = remaining
+            if not remaining:
+                self._sync_status = "synced"
+                recovered_all = True
+            if recovered_all or updated_any:
+                self._seq += 1
+                self._updated_at = time.time()
+        return True, recovered_all, updated_any
 
     # -- 単一リーダースレッド (op=5 / op=7 振り分け) ---------------------------
     def _reader_loop(self, client, session_epoch, reader_done_event, reader_result):
@@ -1333,18 +1540,57 @@ class ObsHub:
                 for ev_name, payload in events:
                     self._dispatch_event(ev_name, payload)
 
-                # セッション維持待機: 切断・停止・設定変更/手動再接続のいずれかを待つ
+                # セッション維持待機: 切断・停止・設定変更/手動再接続・partial 軽量リトライのいずれかを待つ
+                partial_retry_idx = 0
+                next_partial_retry_at = (
+                    time.monotonic() + self._partial_retry_delays[0]
+                    if sync_status == "partial" and self._partial_retry_delays
+                    else None
+                )
                 while not self._stop_event.is_set() and not reader_done.is_set():
                     with self._state_lock:
                         if self._reconnect_gen != my_reconnect_gen:
                             break
-                    if self._wake_event.wait(timeout=self._poll_interval):
+                    wait_timeout = self._poll_interval
+                    if next_partial_retry_at is not None:
+                        rem = next_partial_retry_at - time.monotonic()
+                        if rem <= 0:
+                            if self._is_config_corrupt():
+                                break
+                            alive, recovered_all, updated_any = self._retry_partial_sync(client, session_epoch)
+                            if not alive or self._stop_event.is_set() or reader_done.is_set():
+                                break
+                            with self._state_lock:
+                                if self._reconnect_gen != my_reconnect_gen or self._epoch != session_epoch:
+                                    break
+                                snap_payload = self._build_snapshot_locked() if (recovered_all or updated_any) else None
+                            if snap_payload is not None:
+                                self._record_diag(
+                                    "partial_sync_recovered" if recovered_all else "partial_sync_retry",
+                                    state=HUB_STATE_CONNECTED,
+                                    epoch=session_epoch,
+                                    reason="synced" if recovered_all else "partial",
+                                )
+                                self._dispatch_event("snapshot", snap_payload)
+                            if recovered_all:
+                                next_partial_retry_at = None
+                            else:
+                                partial_retry_idx += 1
+                                if partial_retry_idx < len(self._partial_retry_delays):
+                                    next_partial_retry_at = (
+                                        time.monotonic() + self._partial_retry_delays[partial_retry_idx]
+                                    )
+                                else:
+                                    next_partial_retry_at = None
+                            continue
+                        wait_timeout = min(self._poll_interval, max(0.005, rem))
+                    if self._wake_event.wait(timeout=wait_timeout):
                         self._wake_event.clear()
                         with self._state_lock:
                             if self._reconnect_gen != my_reconnect_gen:
                                 break
-                            if self._is_config_corrupt():
-                                break
+                    if self._is_config_corrupt():
+                        break
 
                 # セッション終了クリーンアップ
                 self._abort_active_session(reason="session_end")
@@ -1432,6 +1678,10 @@ def stop_obs_hub():
 
 def get_obs_hub_snapshot():
     return get_obs_hub().get_snapshot()
+
+
+def send_obs_hub_command(request_type, request_data=None, *, timeout=None):
+    return get_obs_hub().send_command(request_type, request_data=request_data, timeout=timeout)
 
 
 def request_obs_hub_reconnect(reason="manual"):

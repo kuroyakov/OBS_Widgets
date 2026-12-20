@@ -1007,3 +1007,335 @@ test('Non-stream outputs (aitum_vertical_record, vertical_backtrack, virtualcam)
 
   h.ctx.StreamerMode.destroy();
 });
+
+// ========================================================
+// Phase 2a: Hub 移行・共有クライアント遮断・ST-2/ST-3・切り戻し検証
+// ========================================================
+const HUB_CLIENT_CODE_FOR_SM = fs.readFileSync(
+  path.resolve(__dirname, '..', '..', 'shared', 'obs-hub-client.js'),
+  'utf8'
+);
+
+class MockHubEventSource {
+  constructor(url) {
+    this.url = url;
+    this.closed = false;
+    this.listeners = new Map();
+    this.onopen = null;
+    this.onerror = null;
+    MockHubEventSource.instances.push(this);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  emit(type, payload) {
+    const ev = { data: typeof payload === 'string' ? payload : JSON.stringify(payload) };
+    for (const fn of (this.listeners.get(type) || [])) fn(ev);
+  }
+  triggerOpen() {
+    if (typeof this.onopen === 'function') this.onopen();
+  }
+  close() {
+    this.closed = true;
+  }
+}
+MockHubEventSource.instances = [];
+
+function createHubStreamerHarness({
+  search = '?mode=streamer',
+  configReadyData = {},
+  commandHandler = null,
+  useFetchSse = false,
+  sseStatus = 200,
+} = {}) {
+  MockHubEventSource.instances = [];
+  const { doc, body, stage } = createMockDocument();
+  const cmdCalls = [];
+  const sharedObsCalls = [];
+  const intervals = [];
+  let sharedObsCallbacks = null;
+  let sharedObsConnected = false;
+
+  const sharedObsInstance = {
+    on() {},
+    emit() {},
+    async call(method, params) {
+      sharedObsCalls.push({ method, params });
+      return {};
+    },
+  };
+
+  const mockFetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (useFetchSse && u.startsWith('/api/obs/hub/stream')) {
+      return { ok: sseStatus >= 200 && sseStatus < 300, status: sseStatus, headers: { get: () => null } };
+    }
+    if (u === '/api/obs/hub/command') {
+      const parsed = JSON.parse(opts.body || '{}');
+      cmdCalls.push(parsed);
+      if (typeof commandHandler === 'function') {
+        return commandHandler(parsed);
+      }
+      if (parsed.request_type === 'GetStreamStatus') {
+        return { ok: true, status: 200, async json() { return { ok: true, epoch: 1, data: { outputActive: true, outputDuration: 5000, outputTotalFrames: 100, outputSkippedFrames: 0, outputCongestion: 0 } }; } };
+      }
+      if (parsed.request_type === 'GetOutputList') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              epoch: 1,
+              data: {
+                outputs: [
+                  { outputName: 'adv_stream', outputKind: 'rtmp_output', outputActive: true, outputFlags: { OBS_OUTPUT_SERVICE: true } },
+                  { outputName: 'vertical_stream', outputKind: 'rtmp_output', outputActive: true, outputFlags: { OBS_OUTPUT_SERVICE: true } },
+                ],
+              },
+            };
+          },
+        };
+      }
+      if (parsed.request_type === 'GetStats') {
+        return { ok: true, status: 200, async json() { return { ok: true, epoch: 1, data: { outputTotalFrames: 100, outputSkippedFrames: 0 } }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, epoch: 1, data: {} }; } };
+    }
+    if (u.endsWith('/api/away-state') || u.endsWith('/api/launcher/status')) {
+      return { ok: false, status: 404, async json() { return {}; } };
+    }
+    return { ok: true, status: 200, async json() { return { status: 'live', latest_seq: 1, events: [] }; } };
+  };
+
+  const sandbox = {
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    URLSearchParams,
+    AbortController: globalThis.AbortController,
+    AbortSignal: globalThis.AbortSignal,
+    Date, Math, Number, String, Boolean, Array, Object, Map, Set, WeakSet, Promise, JSON, RegExp, Error, parseInt, isNaN, encodeURIComponent,
+    URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} },
+    document: doc,
+    localStorage: { getItem: () => null, setItem() {} },
+    BroadcastChannel: class { constructor() {} postMessage() {} close() {} },
+    Audio: class { play() { return Promise.resolve(); } pause() {} removeAttribute() {} load() {} },
+    WebSocket: class { constructor() { this.readyState = 1; } send() {} close() {} },
+    fetch: mockFetch,
+    authFetch: mockFetch,
+    EventSource: MockHubEventSource,
+    setInterval: (fn, ms) => { const h = { fn, ms, cleared: false }; intervals.push(h); return h; },
+    clearInterval: (h) => { if (h) h.cleared = true; },
+    setTimeout: (fn, ms) => ({ fn, ms, cleared: false }),
+    clearTimeout: (h) => { if (h) h.cleared = true; },
+    initViewer: () => {},
+  };
+  if (useFetchSse) {
+    sandbox.TextDecoder = globalThis.TextDecoder;
+    sandbox.ReadableStream = globalThis.ReadableStream;
+  }
+  sandbox.window = sandbox;
+  sandbox.location = { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', origin: 'http://localhost:8080', search };
+  sandbox.addEventListener = () => {};
+  sandbox.OBS_LOCAL_ENV = { TWITCH_CHANNEL: 'testchannel', OBS_SCENE_NAMES: { intermission: 'Break' } };
+  sandbox.OBSWidgetsEnv = {
+    API_BASE: '',
+    OBS_SCENE_NAMES: { starting: 'Starting', liveMain: 'Live Main', liveChat: 'Live Chat', ending: 'Ending', intermission: 'Break' },
+    configReady: Promise.resolve(configReadyData),
+  };
+  sandbox.OBSWidgetsClient = {
+    createManagedObsClient(opts) {
+      sharedObsCallbacks = opts;
+      return {
+        connect() {},
+        async call(method, params) { return sharedObsInstance.call(method, params); },
+        get connected() { return sharedObsConnected; },
+        get instance() { return sharedObsConnected ? sharedObsInstance : null; },
+      };
+    },
+  };
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(HUB_CLIENT_CODE_FOR_SM, ctx, { filename: 'shared/obs-hub-client.js' });
+  for (const name of ALL_VIEWER_SCRIPTS) {
+    const code = fs.readFileSync(path.join(JS_DIR, name), 'utf8');
+    vm.runInContext(code, ctx, { filename: name });
+  }
+  return {
+    ctx, doc, body, stage, cmdCalls, sharedObsCalls, intervals,
+    triggerSharedConnect() {
+      sharedObsConnected = true;
+      if (sharedObsCallbacks && sharedObsCallbacks.setupListeners) sharedObsCallbacks.setupListeners(sharedObsInstance);
+      if (sharedObsCallbacks && sharedObsCallbacks.onConnected) sharedObsCallbacks.onConnected(sharedObsInstance);
+    },
+    triggerSharedDisconnect() {
+      sharedObsConnected = false;
+      if (sharedObsCallbacks && sharedObsCallbacks.onDisconnected) sharedObsCallbacks.onDisconnected();
+    },
+  };
+}
+
+test('Phase 2a: Hub mode ignores shared CommentViewerObsClient events (no double-firing) and routes commands via Hub API', async () => {
+  const h = createHubStreamerHarness();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(MockHubEventSource.instances.length, 1);
+  assert.equal(h.ctx.StreamerMode.getState().obsTransportMode, 'hub');
+  const es = MockHubEventSource.instances[0];
+  es.triggerOpen();
+  es.emit('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 1,
+    seq: 1,
+    current_program_scene: 'Live Main',
+    scenes: ['Starting', 'Live Main', 'Break', 'Ending'],
+    stream: { active: true, duration_ms: 5000 },
+    last_error: null,
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(h.ctx.StreamerMode.getState().obsConnected, true);
+  assert.equal(h.doc.getElementById('sm-scene').textContent, 'Scene: Live Main');
+  assert.equal(h.doc.getElementById('sm-live-badge').textContent, 'ON AIR');
+  assert.equal(h.doc.getElementById('sm-vertical').textContent, '縦: ON');
+  assert.equal(h.doc.getElementById('sm-btn-intermission').disabled, false);
+  assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, false);
+
+  // translator-jimaku.js の共有クライアントから切断通知が来ても Hub モード中は完全無視される (T1)
+  h.triggerSharedDisconnect();
+  h.triggerSharedConnect();
+  assert.equal(h.ctx.StreamerMode.getState().obsConnected, true);
+  assert.equal(h.sharedObsCalls.length, 0);
+
+  // シーン切替イベント反映
+  es.emit('scene_changed', { epoch: 1, seq: 2, scene_name: 'Live Chat' });
+  assert.equal(h.doc.getElementById('sm-scene').textContent, 'Scene: Live Chat');
+
+  // 中断用シーン切替 (2段階確認) -> SetCurrentProgramScene via Hub API
+  h.cmdCalls.length = 0;
+  h.doc.getElementById('sm-btn-intermission').click();
+  h.doc.getElementById('sm-btn-intermission').click();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  const switchCmd = h.cmdCalls.find(c => c.request_type === 'SetCurrentProgramScene');
+  assert.ok(switchCmd);
+  assert.deepEqual(switchCmd.request_data, { sceneName: 'Break' });
+
+  // 緊急配信停止 -> GetOutputList -> StopOutput -> StopStream via Hub API
+  h.cmdCalls.length = 0;
+  h.doc.getElementById('sm-btn-stop-stream').click();
+  const chk = h.doc.getElementById('sm-stop-confirm-chk');
+  chk.checked = true;
+  chk.dispatchEvent('change');
+  h.doc.getElementById('sm-stop-confirm-exec').click();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  const stopSeq = h.cmdCalls
+    .map(c => c.request_type)
+    .filter(m => m === 'GetOutputList' || m === 'StopOutput' || m === 'StopStream');
+  assert.deepEqual(stopSeq.slice(0, 3), ['GetOutputList', 'StopOutput', 'StopStream']);
+  assert.equal(h.ctx.StreamerMode.getState().stopInFlight, false);
+
+  // ST-2: config_corrupt で操作無効化＆モーダル閉鎖 -> 修復後 connected で復帰
+  h.doc.getElementById('sm-btn-stop-stream').click();
+  assert.equal(h.doc.getElementById('sm-stop-modal').hidden, false);
+  es.emit('snapshot', {
+    ok: true,
+    state: 'config_corrupt',
+    epoch: 2,
+    seq: 1,
+    last_error: { category: 'config_corrupt', retryable: false, message: 'corrupt' },
+  });
+  assert.equal(h.ctx.StreamerMode.getState().obsConnected, false);
+  assert.equal(h.doc.getElementById('sm-stop-modal').hidden, true);
+  assert.equal(h.doc.getElementById('sm-btn-intermission').disabled, true);
+  assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, true);
+
+  es.emit('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 3,
+    seq: 1,
+    current_program_scene: 'Live Main',
+    scenes: ['Live Main', 'Break'],
+    stream: { active: true, duration_ms: 8000 },
+    last_error: null,
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.ctx.StreamerMode.getState().obsConnected, true);
+  assert.equal(h.doc.getElementById('sm-btn-intermission').disabled, false);
+  assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, false);
+
+  h.ctx.StreamerMode.destroy();
+  assert.equal(es.closed, true);
+});
+
+test('Phase 2a: ?obs_hub=0 rolls back immediately and 401 unauthorized falls back to shared direct client', async () => {
+  const hRollback = createHubStreamerHarness({ search: '?mode=streamer&obs_hub=0' });
+  assert.equal(MockHubEventSource.instances.length, 0);
+  assert.equal(hRollback.ctx.StreamerMode.getState().obsTransportMode, 'direct');
+  hRollback.triggerSharedConnect();
+  await new Promise(r => setImmediate(r));
+  assert.equal(hRollback.ctx.StreamerMode.getState().obsConnected, true);
+  hRollback.ctx.StreamerMode.destroy();
+
+  const hAuthFail = createHubStreamerHarness({ useFetchSse: true, sseStatus: 401 });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(hAuthFail.ctx.StreamerMode.getState().obsTransportMode, 'direct');
+  hAuthFail.triggerSharedConnect();
+  await new Promise(r => setImmediate(r));
+  assert.equal(hAuthFail.ctx.StreamerMode.getState().obsConnected, true);
+  hAuthFail.ctx.StreamerMode.destroy();
+});
+
+test('Phase 2a ST-3: failed Hub command releases intermissionInFlight and stopInFlight cleanly', async () => {
+  const h = createHubStreamerHarness({
+    commandHandler: async (parsed) => {
+      if (parsed.request_type === 'GetStreamStatus') {
+        return { ok: true, status: 200, async json() { return { ok: true, epoch: 1, data: { outputActive: true, outputDuration: 1000, outputTotalFrames: 100, outputSkippedFrames: 0, outputCongestion: 0 } }; } };
+      }
+      if (parsed.request_type === 'GetOutputList') {
+        return { ok: false, status: 504, async json() { return { ok: false, epoch: 1, error: { category: 'timeout', retryable: true, message: 'timeout' } }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: false, epoch: 1, error: { category: 'obs_transient', retryable: true, obs_code: 207, message: 'not ready' } }; } };
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  const es = MockHubEventSource.instances[0];
+  es.triggerOpen();
+  es.emit('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 1,
+    seq: 1,
+    current_program_scene: 'Live Main',
+    scenes: ['Live Main', 'Break'],
+    stream: { active: true, duration_ms: 1000 },
+    last_error: null,
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  h.doc.getElementById('sm-btn-intermission').click();
+  h.doc.getElementById('sm-btn-intermission').click();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.ctx.StreamerMode.getState().intermissionInFlight, false);
+  assert.equal(h.doc.getElementById('sm-btn-intermission').disabled, false);
+
+  h.doc.getElementById('sm-btn-stop-stream').click();
+  const chk = h.doc.getElementById('sm-stop-confirm-chk');
+  chk.checked = true;
+  chk.dispatchEvent('change');
+  h.doc.getElementById('sm-stop-confirm-exec').click();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.ctx.StreamerMode.getState().stopInFlight, false);
+  assert.equal(h.doc.getElementById('sm-btn-stop-stream').disabled, false);
+
+  h.ctx.StreamerMode.destroy();
+});

@@ -192,13 +192,18 @@ function createTickerEnv({
   };
 }
 
-test('default (opt-in OFF) preserves createManagedObsClient and does not open Hub SSE', async () => {
-  const h = createTickerEnv();
-  h.resolveConfigReady({ obs_hub_enabled: false });
+test('Phase 2a: default ON connects via Hub SSE when obs_hub_enabled is omitted, explicit false stays OFF', async () => {
+  const hDefault = createTickerEnv();
+  hDefault.resolveConfigReady({});
   await new Promise((r) => setImmediate(r));
+  assert.equal(hDefault.getDirectClientCount(), 0);
+  assert.equal(MockEventSource.instances.length, 1);
 
-  assert.equal(h.getDirectClientCount(), 1);
-  assert.equal(h.getDirectConnectedCount(), 1);
+  const hOff = createTickerEnv();
+  hOff.resolveConfigReady({ obs_hub_enabled: false });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hOff.getDirectClientCount(), 1);
+  assert.equal(hOff.getDirectConnectedCount(), 1);
   assert.equal(MockEventSource.instances.length, 0);
 });
 
@@ -312,18 +317,94 @@ test('non-recoverable Hub fallback on file:// falls back cleanly to createManage
   assert.equal(h.getDirectConnectedCount(), 1);
 });
 
-test('Phase 1 Plan B: LAN / iPad Safari (?obs_hub=1) logs explicit reason and falls back cleanly without EventSource', () => {
-  const h = createTickerEnv({
-    search: '?obs_hub=1',
-    protocol: 'https:',
-    host: '198.51.100.10:8443',
-    hostname: '198.51.100.10',
+test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream SSE and falls back on 401/403', async () => {
+  const { AbortController, TextDecoder, ReadableStream, TextEncoder } = globalThis;
+  const encoder = new TextEncoder();
+
+  function createLanTickerEnv(authFetchImpl) {
+    const warns = [];
+    const storage = new Map();
+    let directClientCount = 0;
+    let directConnectedCount = 0;
+    function makeEl(id) {
+      return {
+        id, style: {}, textContent: '', offsetWidth: 400, offsetHeight: 56, children: [],
+        set innerHTML(v) { if (v === '') { this.children = []; this.textContent = ''; } },
+        get innerHTML() { return this.textContent; },
+        appendChild(ch) { this.children.push(ch); this.textContent += ch.textContent || ch.data || ''; return ch; },
+        cloneNode() { return { removeAttribute() {}, setAttribute() {}, remove() {} }; },
+      };
+    }
+    const track = makeEl('ticker-track');
+    const item = makeEl('ticker-item');
+    const sandbox = {
+      console: { log() {}, warn(...args) { warns.push(args.join(' ')); }, error() {} },
+      Promise, URL, URLSearchParams, encodeURIComponent,
+      AbortController, TextDecoder, ReadableStream,
+      localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)) },
+      document: {
+        getElementById: (id) => (id === 'ticker-track' ? track : item),
+        createTextNode: (t) => ({ data: t, textContent: t }),
+        createElement: () => makeEl('span'),
+        fonts: { ready: Promise.resolve() },
+      },
+      location: { protocol: 'https:', host: '198.51.100.10:8443', hostname: '198.51.100.10', origin: 'https://198.51.100.10:8443', search: '' },
+      setInterval: () => 1,
+      setTimeout: () => 2,
+      clearTimeout: () => {},
+      BroadcastChannel: class { constructor() {} close() {} },
+      addEventListener: () => {},
+      authFetch: authFetchImpl,
+      OBSWidgetsEnv: {
+        OBS_FALLBACK_ADDRESSES: ['ws://198.51.100.10:4455'],
+        OBS_DEFAULT_PASSWORD: '',
+        OBS_SCENE_NAMES: { starting: 'Starting', liveMain: 'Live Main', ending: 'Ending' },
+        configReady: Promise.resolve({}),
+      },
+      OBSWidgetsClient: {
+        createManagedObsClient: (cfg) => {
+          directClientCount += 1;
+          cfg.setupListeners({ on() {} });
+          return { connect: () => { directConnectedCount += 1; } };
+        },
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(HUB_CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
+    vm.runInNewContext(TICKER_CODE, sandbox, { filename: 'Ticker/js/info.js' });
+    return { item, warns, getDirectClientCount: () => directClientCount, getDirectConnectedCount: () => directConnectedCount };
+  }
+
+  // 1. 認証成功時は fetch SSE で受信し直接接続は開かない
+  const sseCalls = [];
+  const hOk = createLanTickerEnv(async (url, opts) => {
+    sseCalls.push({ url, opts });
+    let sent = false;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: new ReadableStream({
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(encoder.encode('event: custom_event\ndata: {"epoch":1,"seq":1,"event_data":{"type":"UPDATE_TICKER","text":"LAN受信OK"}}\n\n'));
+          }
+        },
+      }),
+    };
   });
-  assert.equal(MockEventSource.instances.length, 0);
-  assert.equal(h.getDirectClientCount(), 1);
-  assert.equal(h.getDirectConnectedCount(), 1);
-  assert.ok(
-    h.warns.some((w) => w.includes('non_localhost_unsupported') && w.includes('Phase 2a/2c')),
-    `expected explicit Phase 1 localhost-only reason in warn log, got: ${JSON.stringify(h.warns)}`
-  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sseCalls.length, 1);
+  assert.equal(sseCalls[0].url, '/api/obs/hub/stream?events=scene_changed%2Ccustom_event');
+  assert.equal(hOk.getDirectClientCount(), 0);
+  assert.ok(hOk.item.textContent.includes('LAN受信OK'));
+
+  // 2. 401 未認証時は理由を警告して直接接続へ非回復フォールバック
+  const h401 = createLanTickerEnv(async () => ({ ok: false, status: 401, headers: { get: () => null } }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h401.getDirectClientCount(), 1);
+  assert.equal(h401.getDirectConnectedCount(), 1);
+  assert.ok(h401.warns.some((w) => w.includes('unauthorized')));
 });
