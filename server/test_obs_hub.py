@@ -28,11 +28,15 @@ Issue #192 Phase 1: サーバー側 OBS WebSocket Hub 基盤と HTTP/SSE API 結
 import base64
 import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
+import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -48,12 +52,19 @@ if REPO_ROOT not in sys.path:
 from server import config as server_config  # noqa: E402
 from server import handler as server_handler  # noqa: E402
 from server import obs_hub  # noqa: E402
+from server import ws_server  # noqa: E402
 from server.obs_ws import (  # noqa: E402
     EVENT_SUBSCRIPTION_INPUT_VOLUME_METERS,
     ObsWebSocketClient,
     ObsWsError,
     _obs_auth_response,
 )
+
+_SERVER_PY_PATH = os.path.join(REPO_ROOT, "server.py")
+_SERVER_PY_SPEC = importlib.util.spec_from_file_location("obs_widgets_server_hub_test", _SERVER_PY_PATH)
+_SERVER_ENTRY = importlib.util.module_from_spec(_SERVER_PY_SPEC)
+assert _SERVER_PY_SPEC is not None and _SERVER_PY_SPEC.loader is not None
+_SERVER_PY_SPEC.loader.exec_module(_SERVER_ENTRY)
 
 
 def _find_free_port():
@@ -1807,6 +1818,764 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
             hub.close_sse_stream(sub2)
         finally:
             hub.stop()
+
+
+class _RawWsTestClient:
+    """テスト用の最小 RFC 6455 クライアント (HTTP/TLS 両対応・生フレーム送受信可能)。"""
+
+    def __init__(self, sock, initial_buf=b""):
+        self.sock = sock
+        self._buf = bytearray(initial_buf)
+
+    @classmethod
+    def connect(
+        cls,
+        port,
+        path="/api/obs/hub/ws",
+        *,
+        headers=None,
+        use_tls=False,
+        host_header=None,
+        include_ws_headers=True,
+        timeout=3.0,
+    ):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        if use_tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            sock = ctx.wrap_socket(raw, server_hostname="localhost")
+        else:
+            sock = raw
+        sock.settimeout(timeout)
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req_lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_header or f'localhost:{port}'}",
+        ]
+        if include_ws_headers:
+            req_lines.extend([
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {ws_key}",
+                "Sec-WebSocket-Version: 13",
+            ])
+        for k, v in (headers or []):
+            req_lines.append(f"{k}: {v}")
+        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        sep = buf.find(b"\r\n\r\n")
+        if sep == -1:
+            sock.close()
+            raise AssertionError(f"incomplete HTTP response: {bytes(buf)!r}")
+        head_text = bytes(buf[:sep]).decode("latin-1")
+        rest = bytes(buf[sep + 4 :])
+        lines = head_text.split("\r\n")
+        status_code = int(lines[0].split(" ", 2)[1])
+        resp_headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                hk, hv = line.split(":", 1)
+                resp_headers[hk.strip().lower()] = hv.strip()
+        if status_code == 101:
+            expected_accept = ws_server.compute_accept_key(ws_key)
+            if resp_headers.get("sec-websocket-accept") != expected_accept:
+                sock.close()
+                raise AssertionError(f"Sec-WebSocket-Accept mismatch: {resp_headers}")
+            return status_code, resp_headers, cls(sock, rest)
+        # 非 101 応答は本文を読み切って返す
+        body = bytearray(rest)
+        if "content-length" in resp_headers:
+            want = int(resp_headers["content-length"])
+            while len(body) < want:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                body.extend(chunk)
+        else:
+            try:
+                sock.settimeout(0.2)
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+            except (socket.timeout, TimeoutError, OSError):
+                pass
+        sock.close()
+        return status_code, resp_headers, bytes(body)
+
+    def send_raw_frame(self, opcode, payload=b"", *, fin=True, masked=True, override_len=None):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        data = bytes(payload)
+        first = (0x80 if fin else 0x00) | (opcode & 0x0F)
+        length = len(data) if override_len is None else int(override_len)
+        hdr = bytearray([first])
+        mbit = 0x80 if masked else 0x00
+        if length < 126:
+            hdr.append(mbit | length)
+        elif length < 65536:
+            hdr.append(mbit | 126)
+            hdr.extend(struct.pack(">H", length))
+        else:
+            hdr.append(mbit | 127)
+            hdr.extend(struct.pack(">Q", length))
+        if masked:
+            mask = os.urandom(4)
+            hdr.extend(mask)
+            body = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        else:
+            body = data
+        self.sock.sendall(bytes(hdr) + body)
+
+    def send_json(self, obj):
+        self.send_raw_frame(ws_server.OPCODE_TEXT, json.dumps(obj).encode("utf-8"), masked=True)
+
+    def send_close(self, code=1000, reason=""):
+        self.send_raw_frame(ws_server.OPCODE_CLOSE, struct.pack(">H", code) + reason.encode("utf-8"), masked=True)
+
+    def _recv_exact(self, n, timeout=2.0):
+        self.sock.settimeout(timeout)
+        while len(self._buf) < n:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("EOF reading ws frame")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def recv_frame(self, timeout=2.0):
+        hdr = self._recv_exact(2, timeout=timeout)
+        fin = bool(hdr[0] & 0x80)
+        opcode = hdr[0] & 0x0F
+        masked = bool(hdr[1] & 0x80)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", self._recv_exact(2, timeout=timeout))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", self._recv_exact(8, timeout=timeout))[0]
+        payload = self._recv_exact(length, timeout=timeout) if length else b""
+        return fin, opcode, masked, payload
+
+    def recv_json_event(self, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.05, deadline - time.monotonic())
+            fin, op, masked, payload = self.recv_frame(timeout=rem)
+            assert fin and not masked
+            if op == ws_server.OPCODE_PING:
+                self.send_raw_frame(ws_server.OPCODE_PONG, payload, masked=True)
+                continue
+            if op == ws_server.OPCODE_TEXT:
+                return json.loads(payload.decode("utf-8"))
+            if op == ws_server.OPCODE_CLOSE:
+                code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
+                raise ws_server.WebSocketClosed(code, payload[2:].decode("utf-8", "replace") if len(payload) > 2 else "")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class TestObsHubWebSocketAndObservability(unittest.TestCase):
+    """Issue #197: /api/obs/hub/ws 配信・2段階認証・セキュリティ・観測可能性・並行負荷の結合テスト。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, "twitch_config.json")
+        self.api_token = "test-hub-ws-token-xyz-987654"
+        self.obs_password = "obs-ws-test-password-secret"
+        self.fake_obs = FakeObsWsServer(password=self.obs_password, current_scene="Starting")
+        self.obs_port = self.fake_obs.start()
+
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "api_token": self.api_token,
+                    "obs_ws_port": self.obs_port,
+                    "obs_password": self.obs_password,
+                },
+                f,
+            )
+
+        self._orig_cache = dict(server_config._CONFIG_CACHE)
+        self._patches = [
+            mock.patch.object(server_config, "CONFIG_FILE", self.cfg_path),
+            mock.patch.object(server_config, "read_env_local_obs_password", return_value=""),
+            mock.patch.object(server_handler, "read_env_local_obs_password", return_value=""),
+        ]
+        for p in self._patches:
+            p.start()
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+        server_config._CONFIG_CACHE["status"] = None
+
+        self.hub = obs_hub.ObsHub(
+            config_loader=server_config.load_twitch_config,
+            config_status_getter=server_config.get_twitch_config_status,
+            password_fallback_loader=lambda: "",
+            connect_timeout=1.5,
+            request_timeout=2.0,
+            poll_interval=0.05,
+            backoff_base=0.05,
+            backoff_max=0.2,
+            backoff_jitter=0.0,
+            max_streams=12,
+            sse_queue_max=4,
+            log_stream=io.StringIO(),
+        )
+        self.hub.start()
+        self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected", timeout=3.0))
+
+        self._hub_patches = [
+            mock.patch.object(obs_hub, "_HUB_INSTANCE", self.hub),
+            mock.patch.object(server_handler, "_OBS_HUB_ENABLED", True),
+            mock.patch.object(server_handler, "_get_obs_hub_snapshot", self.hub.get_snapshot),
+            mock.patch.object(server_handler, "_send_obs_hub_command", self.hub.send_command),
+            mock.patch.object(server_handler, "_request_obs_hub_reconnect", self.hub.request_reconnect),
+            mock.patch.object(server_handler, "_notify_obs_hub_config_changed", self.hub.notify_config_changed),
+            mock.patch.object(server_handler, "_open_obs_hub_stream", self.hub.open_sse_stream),
+            mock.patch.object(server_handler, "_close_obs_hub_stream", self.hub.close_sse_stream),
+            mock.patch.object(server_handler, "_open_obs_hub_ws_stream", self.hub.open_ws_stream),
+            mock.patch.object(server_handler, "_close_obs_hub_ws_stream", self.hub.close_ws_stream),
+            mock.patch.object(server_handler, "_is_obs_hub_stopped", self.hub.is_stopped),
+        ]
+        for p in self._hub_patches:
+            p.start()
+
+        self.httpd = _SERVER_ENTRY.ResilientThreadingHTTPServer(
+            ("127.0.0.1", 0), server_handler.UnifiedWidgetHandler
+        )
+        self.port = self.httpd.server_address[1]
+        self.http_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.http_thread.start()
+
+    def tearDown(self):
+        self.hub.stop()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.http_thread.join(timeout=3.0)
+        self.fake_obs.stop()
+        for p in reversed(self._hub_patches):
+            p.stop()
+        for p in reversed(self._patches):
+            p.stop()
+        server_config._CONFIG_CACHE.clear()
+        server_config._CONFIG_CACHE.update(self._orig_cache)
+        self.tmpdir.cleanup()
+
+    def test_local_ws_snapshot_events_filter_and_overflow_resync(self):
+        # 1. ローカル同一オリジンで即時 101 + snapshot 受信・イベントフィルタ検証
+        st, _hdrs, client = _RawWsTestClient.connect(
+            self.port,
+            "/api/obs/hub/ws?events=scene_changed,custom_event,InputVolumeMeters",
+            headers=[("Origin", f"http://localhost:{self.port}")],
+        )
+        self.assertEqual(st, 101)
+        try:
+            first = client.recv_json_event(timeout=2.0)
+            self.assertEqual(first["event"], "snapshot")
+            self.assertEqual(first["data"]["state"], "connected")
+            self.assertEqual(first["data"]["current_program_scene"], "Starting")
+            self.assertEqual(first["data"]["ws"]["active"], 1)
+
+            # フィルタ対象外 (stream_state_changed) と除外対象 (InputVolumeMeters) は届かず scene_changed のみ届く
+            self.fake_obs.emit_event("StreamStateChanged", {"outputActive": True, "outputState": "OBS_WEBSOCKET_OUTPUT_STARTED"})
+            self.fake_obs.emit_event("InputVolumeMeters", {"inputs": []})
+            self.fake_obs.emit_event("CurrentProgramSceneChanged", {"sceneName": "Live Main"})
+            ev_scene = client.recv_json_event(timeout=2.0)
+            self.assertEqual(ev_scene["event"], "scene_changed")
+            self.assertEqual(ev_scene["data"]["scene_name"], "Live Main")
+
+            # CustomEvent (UPDATE_TICKER) 配信
+            self.fake_obs.emit_event("CustomEvent", {"type": "UPDATE_TICKER", "text": "WS配信OK"})
+            ev_custom = client.recv_json_event(timeout=2.0)
+            self.assertEqual(ev_custom["event"], "custom_event")
+            self.assertEqual(ev_custom["data"]["event_data"]["text"], "WS配信OK")
+
+            # キューあふれ (sse_queue_max=4) -> resync_required + snapshot 再送
+            # _cond (RLock) 保持下で上限超過分を一括投入し、WS ポンプの競合に左右されない決定論的検証とする
+            active_sub = next(iter(self.hub._ws_subscribers.values()))
+            with active_sub._cond:
+                for i in range(active_sub._max_queue_size + 1):
+                    active_sub.enqueue("scene_changed", {"epoch": 1, "seq": 100 + i, "scene_name": f"Scene-{i}"})
+            ev_resync = client.recv_json_event(timeout=2.0)
+            self.assertEqual(ev_resync["event"], "resync_required")
+            snap_after = client.recv_json_event(timeout=2.0)
+            self.assertEqual(snap_after["event"], "snapshot")
+
+            # クライアントから正常 Close -> Close 応答を受け取り ws.active が 0 へ戻る
+            client.send_close(1000, "done")
+            got_close = False
+            close_deadline = time.monotonic() + 2.0
+            while time.monotonic() < close_deadline:
+                _, op, _, _ = client.recv_frame(timeout=1.5)
+                if op == ws_server.OPCODE_CLOSE:
+                    got_close = True
+                    break
+            self.assertTrue(got_close)
+        finally:
+            client.close()
+
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+    def test_ws_security_rejects_query_token_bad_origins_and_bad_handshake_without_side_effects(self):
+        # 1. クエリにトークン -> 400 明示拒否・ログにトークン非露出・副作用なし
+        log_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", log_buf):
+            st, _h, _b = _RawWsTestClient.connect(
+                self.port,
+                f"/api/obs/hub/ws?token={self.api_token}",
+            )
+        self.assertEqual(st, 400)
+        self.assertNotIn(self.api_token, log_buf.getvalue())
+        self.assertEqual(self.hub.active_ws_stream_count(), 0)
+
+        st2, _h, _b = _RawWsTestClient.connect(
+            self.port,
+            f"/api/obs/hub/ws?api_token={self.api_token}",
+        )
+        self.assertEqual(st2, 400)
+
+        # 2. Origin: null -> 403
+        st_null, _h, _b = _RawWsTestClient.connect(
+            self.port, "/api/obs/hub/ws", headers=[("Origin", "null")]
+        )
+        self.assertEqual(st_null, 403)
+
+        # 3. 越境 Origin -> 403
+        st_evil, _h, _b = _RawWsTestClient.connect(
+            self.port, "/api/obs/hub/ws", headers=[("Origin", "https://evil.example")]
+        )
+        self.assertEqual(st_evil, 403)
+
+        # 4. 多値 Origin ヘッダ (正当 + 不正混在) -> 403 全件検査
+        st_multi, _h, _b = _RawWsTestClient.connect(
+            self.port,
+            "/api/obs/hub/ws",
+            headers=[
+                ("Origin", f"http://localhost:{self.port}"),
+                ("Origin", "https://evil.example"),
+            ],
+        )
+        self.assertEqual(st_multi, 403)
+
+        # 5. 不正ハンドシェイク (Upgrade 欠落) -> 400
+        st_bad_hs, _h, _b = _RawWsTestClient.connect(
+            self.port, "/api/obs/hub/ws", include_ws_headers=False
+        )
+        self.assertEqual(st_bad_hs, 400)
+        self.assertEqual(self.hub.active_ws_stream_count(), 0)
+
+    def test_ws_lan_first_message_auth_success_reject_timeout_and_zero_side_effects(self):
+        # 非ローカル (LAN) 接続を模擬: _client_is_local() = False
+        with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+            # 1. 不正トークン -> Close 4001・snapshot 未送信・購読登録なし
+            st, _h, bad_cli = _RawWsTestClient.connect(
+                self.port,
+                "/api/obs/hub/ws",
+                headers=[("Origin", f"http://localhost:{self.port}")],
+            )
+            self.assertEqual(st, 101)
+            try:
+                bad_cli.send_json({"type": "auth", "token": "wrong-token"})
+                _, op, _, payload = bad_cli.recv_frame(timeout=2.0)
+                self.assertEqual(op, ws_server.OPCODE_CLOSE)
+                self.assertEqual(struct.unpack(">H", payload[:2])[0], 4001)
+            finally:
+                bad_cli.close()
+            self.assertEqual(self.hub.active_ws_stream_count(), 0)
+
+            # 2. 不正 JSON -> Close 4001・副作用なし
+            st, _h, bad_json = _RawWsTestClient.connect(
+                self.port,
+                "/api/obs/hub/ws",
+                headers=[("Origin", f"http://localhost:{self.port}")],
+            )
+            self.assertEqual(st, 101)
+            try:
+                bad_json.send_raw_frame(ws_server.OPCODE_TEXT, b"not-json{", masked=True)
+                _, op, _, payload = bad_json.recv_frame(timeout=2.0)
+                self.assertEqual(op, ws_server.OPCODE_CLOSE)
+                self.assertEqual(struct.unpack(">H", payload[:2])[0], 4001)
+            finally:
+                bad_json.close()
+            self.assertEqual(self.hub.active_ws_stream_count(), 0)
+
+            # 3. 認証タイムアウト -> Close 4001・副作用なし
+            with mock.patch.object(server_handler, "_OBS_HUB_WS_AUTH_TIMEOUT_SEC", 0.2):
+                st, _h, to_cli = _RawWsTestClient.connect(
+                    self.port,
+                    "/api/obs/hub/ws",
+                    headers=[("Origin", f"http://localhost:{self.port}")],
+                )
+                self.assertEqual(st, 101)
+                try:
+                    _, op, _, payload = to_cli.recv_frame(timeout=2.0)
+                    self.assertEqual(op, ws_server.OPCODE_CLOSE)
+                    self.assertEqual(struct.unpack(">H", payload[:2])[0], 4001)
+                finally:
+                    to_cli.close()
+            self.assertEqual(self.hub.active_ws_stream_count(), 0)
+
+            # 4. 正当トークン -> 認証成功・snapshot 受信・イベント配信
+            st, _h, ok_cli = _RawWsTestClient.connect(
+                self.port,
+                "/api/obs/hub/ws",
+                headers=[("Origin", f"http://localhost:{self.port}")],
+            )
+            self.assertEqual(st, 101)
+            try:
+                ok_cli.send_json({"type": "auth", "token": self.api_token})
+                snap_ev = ok_cli.recv_json_event(timeout=2.0)
+                self.assertEqual(snap_ev["event"], "snapshot")
+                self.assertEqual(snap_ev["data"]["state"], "connected")
+                self.assertEqual(self.hub.active_ws_stream_count(), 1)
+                ok_cli.send_close(1000, "bye")
+            finally:
+                ok_cli.close()
+            self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+    def test_ws_unmasked_1002_and_oversized_1009_and_ping_timeout_and_hub_stop(self):
+        # 1. 未マスクフレーム -> Close 1002・カウンタ解放
+        st, _h, cli1 = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+        self.assertEqual(st, 101)
+        try:
+            self.assertEqual(cli1.recv_json_event(timeout=2.0)["event"], "snapshot")
+            cli1.send_raw_frame(ws_server.OPCODE_TEXT, b"unmasked", masked=False)
+            _, op, _, payload = cli1.recv_frame(timeout=2.0)
+            self.assertEqual(op, ws_server.OPCODE_CLOSE)
+            self.assertEqual(struct.unpack(">H", payload[:2])[0], 1002)
+        finally:
+            cli1.close()
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+        # 2. 64 KiB 超過フレーム -> Close 1009・カウンタ解放
+        st, _h, cli2 = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+        self.assertEqual(st, 101)
+        try:
+            self.assertEqual(cli2.recv_json_event(timeout=2.0)["event"], "snapshot")
+            cli2.send_raw_frame(ws_server.OPCODE_TEXT, b"", masked=True, override_len=64 * 1024 + 1)
+            _, op, _, payload = cli2.recv_frame(timeout=2.0)
+            self.assertEqual(op, ws_server.OPCODE_CLOSE)
+            self.assertEqual(struct.unpack(">H", payload[:2])[0], 1009)
+        finally:
+            cli2.close()
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+        # 3. サーバー Ping 心拍と Pong 未応答による片方向断 (half-open) 自動切断
+        with mock.patch.object(server_handler, "_OBS_HUB_HEARTBEAT_SEC", 0.06), mock.patch.object(
+            server_handler, "_OBS_HUB_WS_MAX_MISSED_PONGS", 2
+        ):
+            st, _h, cli3 = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+            self.assertEqual(st, 101)
+            try:
+                self.assertEqual(cli3.recv_json_event(timeout=2.0)["event"], "snapshot")
+                # Pong を返さずに待機 -> 2 回 Ping 後に Close 1001 が届く
+                pings = 0
+                close_code = None
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    _, op, _, payload = cli3.recv_frame(timeout=1.0)
+                    if op == ws_server.OPCODE_PING:
+                        pings += 1
+                    elif op == ws_server.OPCODE_CLOSE:
+                        close_code = struct.unpack(">H", payload[:2])[0]
+                        break
+                self.assertGreaterEqual(pings, 2)
+                self.assertEqual(close_code, 1001)
+            finally:
+                cli3.close()
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+    def test_ws_stream_limit_local_503_and_lan_1013_and_rejected_counter(self):
+        # 上限を 2 に絞ってローカル HTTP 503 と LAN WS 1013 の双方を検証
+        self.hub._max_streams = 2
+        st1, _h, c1 = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+        st2, _h, c2 = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+        self.assertEqual(st1, 101)
+        self.assertEqual(st2, 101)
+        try:
+            self.assertEqual(c1.recv_json_event()["event"], "snapshot")
+            self.assertEqual(c2.recv_json_event()["event"], "snapshot")
+
+            # ローカル 3 本目 -> HTTP 503 + Retry-After + ws.rejected 加算
+            st3, hdrs3, _b3 = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+            self.assertEqual(st3, 503)
+            self.assertEqual(hdrs3.get("retry-after"), "2")
+            self.assertEqual(self.hub.get_snapshot()["ws"]["rejected"], 1)
+
+            # LAN 3 本目 (first-message auth 後) -> WS Close 1013 + ws.rejected 加算
+            with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+                st4, _h4, c4 = _RawWsTestClient.connect(
+                    self.port,
+                    "/api/obs/hub/ws",
+                    headers=[("Origin", f"http://localhost:{self.port}")],
+                )
+                self.assertEqual(st4, 101)
+                try:
+                    c4.send_json({"type": "auth", "token": self.api_token})
+                    _, op, _, payload = c4.recv_frame(timeout=2.0)
+                    self.assertEqual(op, ws_server.OPCODE_CLOSE)
+                    self.assertEqual(struct.unpack(">H", payload[:2])[0], 1013)
+                finally:
+                    c4.close()
+            self.assertEqual(self.hub.get_snapshot()["ws"]["rejected"], 2)
+        finally:
+            c1.close()
+            c2.close()
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+    def test_ws_over_tls_wss_endpoint_and_first_message_auth(self):
+        # TLS (:8443 相当) での wss:// ハンドシェイク・first-message auth・イベント受信を実通信で検証
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("openssl binary not available")
+        cert_path = os.path.join(self.tmpdir.name, "cert.pem")
+        key_path = os.path.join(self.tmpdir.name, "key.pem")
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key_path,
+                "-out",
+                cert_path,
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+        tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_ctx.load_cert_chain(cert_path, key_path)
+        tls_httpd = _SERVER_ENTRY.ResilientThreadingHTTPServer(
+            ("127.0.0.1", 0), server_handler.UnifiedWidgetHandler
+        )
+        tls_httpd.socket = tls_ctx.wrap_socket(tls_httpd.socket, server_side=True, do_handshake_on_connect=False)
+        tls_httpd.obs_ws_tunnel_enabled = True
+        tls_port = tls_httpd.server_address[1]
+        tls_thread = threading.Thread(target=tls_httpd.serve_forever, daemon=True)
+        tls_thread.start()
+        try:
+            with mock.patch.object(server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False):
+                st, _h, wss_cli = _RawWsTestClient.connect(
+                    tls_port,
+                    "/api/obs/hub/ws",
+                    headers=[("Origin", f"https://localhost:{tls_port}")],
+                    use_tls=True,
+                )
+                self.assertEqual(st, 101)
+                try:
+                    wss_cli.send_json({"type": "auth", "token": self.api_token})
+                    ev = wss_cli.recv_json_event(timeout=2.0)
+                    self.assertEqual(ev["event"], "snapshot")
+                    self.assertEqual(ev["data"]["state"], "connected")
+                    self.fake_obs.emit_event("CurrentProgramSceneChanged", {"sceneName": "TLS-Scene"})
+                    ev2 = wss_cli.recv_json_event(timeout=2.0)
+                    self.assertEqual(ev2["event"], "scene_changed")
+                    self.assertEqual(ev2["data"]["scene_name"], "TLS-Scene")
+                    wss_cli.send_close(1000, "bye")
+                finally:
+                    wss_cli.close()
+            self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+        finally:
+            tls_httpd.shutdown()
+            tls_httpd.server_close()
+            tls_thread.join(timeout=3.0)
+
+    def test_observability_four_streams_integrated_in_hub_state_and_default_off(self):
+        # 1. obs_hub_enabled 既定 OFF 維持を GET /api/config で確認
+        st_cfg, _h, body_cfg = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st_cfg, 200)
+        cfg_json = json.loads(body_cfg.decode("utf-8"))
+        self.assertIs(cfg_json["obs_hub_enabled"], False)
+
+        # 2. /api/config の遅延・エラーカウントが実際に加算されることを確認 (監査観点 5: 死蔵経路禁止)
+        before_state = json.loads(_http_request(self.port, "GET", "/api/obs/hub/state")[2].decode("utf-8"))
+        before_cfg = before_state["server"]["config_requests"]
+        self.assertGreaterEqual(before_cfg["total"], 1)
+
+        with mock.patch.object(server_handler, "_CONFIG_SLOW_THRESHOLD_MS", 0.0):
+            st_slow, _h, _b = _http_request(self.port, "GET", "/api/config")
+            self.assertEqual(st_slow, 200)
+
+        with mock.patch.object(server_handler, "load_twitch_config", side_effect=RuntimeError("boom")):
+            st_err, _h, _b = _http_request(self.port, "GET", "/api/config")
+            self.assertEqual(st_err, 500)
+
+        # 3. WS 1 本接続中の状態で GET /api/obs/hub/state の 4 系統メトリクスを検証
+        st_ws, _h, cli = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+        self.assertEqual(st_ws, 101)
+        try:
+            self.assertEqual(cli.recv_json_event()["event"], "snapshot")
+            st_state, _h, body_state = _http_request(self.port, "GET", "/api/obs/hub/state")
+            self.assertEqual(st_state, 200)
+            state = json.loads(body_state.decode("utf-8"))
+
+            # 系統 1: Hub 配信接続数 (ws / sse)
+            self.assertEqual(state["ws"]["active"], 1)
+            self.assertEqual(state["ws"]["limit"], 12)
+            self.assertEqual(state["sse"]["active"], 0)
+            self.assertEqual(state["sse"]["limit"], 12)
+
+            # 系統 2: OBS WS セッション & /obs-ws トンネル
+            self.assertIs(state["obs"]["connected"], True)
+            self.assertIsInstance(state["obs"]["reconnect_attempts"], int)
+            self.assertIn("obs_ws_tunnels", state)
+            self.assertEqual(state["obs_ws_tunnels"]["limit"], server_handler.OBS_WS_MAX_TUNNELS)
+            self.assertGreaterEqual(state["obs_ws_tunnels"]["active"], 0)
+            self.assertGreaterEqual(state["obs_ws_tunnels"]["rejected"], 0)
+
+            # 系統 3: サーバー HTTP スロット / スレッド数
+            slots = state["server"]["http_slots"]
+            self.assertGreaterEqual(slots["active"], 2)  # WS 1 本 + この /api/obs/hub/state 自身
+            self.assertEqual(slots["limit"], _SERVER_ENTRY.ResilientThreadingHTTPServer.MAX_CONCURRENT_REQUESTS)
+            self.assertEqual(slots["rejected"], 0)
+            self.assertGreater(state["server"]["active_threads"], 0)
+
+            # 系統 4: /api/config 失敗・遅延メトリクス
+            cfg_m = state["server"]["config_requests"]
+            self.assertGreaterEqual(cfg_m["total"], before_cfg["total"] + 2)
+            self.assertGreaterEqual(cfg_m["slow"], before_cfg["slow"] + 1)
+            self.assertGreaterEqual(cfg_m["errors"], before_cfg["errors"] + 1)
+            self.assertIsNotNone(cfg_m["last_error_at"])
+        finally:
+            cli.close()
+
+        # 4. /obs-ws トンネル上限超過時に rejected カウンタが加算されること
+        before_tun = server_handler.get_obs_ws_tunnel_metrics()["rejected"]
+        orig_sem = server_handler._OBS_WS_TUNNEL_SEMAPHORE
+        zero_sem = threading.Semaphore(0)
+        self.httpd.obs_ws_tunnel_enabled = True
+        try:
+            with mock.patch.object(server_handler, "_OBS_WS_TUNNEL_SEMAPHORE", zero_sem):
+                st_tun, _h, _b = _RawWsTestClient.connect(
+                    self.port,
+                    "/obs-ws",
+                    headers=[("Origin", f"https://localhost:{self.port}")],
+                )
+            self.assertEqual(st_tun, 503)
+            after_tun = server_handler.get_obs_ws_tunnel_metrics()
+            self.assertEqual(after_tun["rejected"], before_tun + 1)
+        finally:
+            self.httpd.obs_ws_tunnel_enabled = False
+            server_handler._OBS_WS_TUNNEL_SEMAPHORE = orig_sem
+
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
+
+    def test_concurrency_stress_6_ws_3_sse_and_config_burst(self):
+        # Best Effort: WS 6 本 + SSE 3 本 + 同時 /api/config 連打でハング・スロット枯渇が起きないこと
+        ws_clients = []
+        sse_conns = []
+        try:
+            for _ in range(6):
+                st, _h, cli = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+                self.assertEqual(st, 101)
+                self.assertEqual(cli.recv_json_event(timeout=2.0)["event"], "snapshot")
+                ws_clients.append(cli)
+
+            for _ in range(3):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                conn.request("GET", "/api/obs/hub/stream")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                # 初回 snapshot 行を読む
+                line = resp.fp.readline()
+                self.assertTrue(line.startswith(b"event:"))
+                sse_conns.append((conn, resp))
+
+            # 全接続維持中に /api/config を 20 本並行連打
+            results = []
+            errors = []
+
+            def _hit_config():
+                try:
+                    st, _h, b = _http_request(self.port, "GET", "/api/config")
+                    results.append((st, json.loads(b.decode("utf-8"))["status"]))
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_hit_config) for _ in range(20)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 20)
+            self.assertTrue(all(st == 200 and s == "ok" for st, s in results))
+
+            # 状態 API でも 6 WS + 3 SSE が正確に観測できる
+            st_state, _h, b_state = _http_request(self.port, "GET", "/api/obs/hub/state")
+            self.assertEqual(st_state, 200)
+            state = json.loads(b_state.decode("utf-8"))
+            self.assertEqual(state["ws"]["active"], 6)
+            self.assertEqual(state["sse"]["active"], 3)
+            self.assertEqual(state["server"]["http_slots"]["rejected"], 0)
+        finally:
+            for cli in ws_clients:
+                try:
+                    cli.send_close(1000, "done")
+                except OSError:
+                    pass
+                cli.close()
+            for conn, resp in sse_conns:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            # SSE ハンドラの peer close 検知を即座に促すため軽量イベントを 2 回流す（TCP RST→BrokenPipe）
+            self.fake_obs.emit_event("CurrentProgramSceneChanged", {"sceneName": "AfterStress1"})
+            time.sleep(0.05)
+            self.fake_obs.emit_event("CurrentProgramSceneChanged", {"sceneName": "AfterStress2"})
+
+        # クローズ後は WS / SSE / HTTP スロットがすべて 0 に解放されること
+        self.assertTrue(
+            _wait_until(
+                lambda: self.hub.active_ws_stream_count() == 0
+                and self.hub.active_sse_stream_count() == 0
+                and self.httpd.get_http_slot_metrics()["active"] == 0,
+                timeout=3.0,
+            )
+        )
+
+    def test_hub_stop_closes_active_ws_streams_symmetrically(self):
+        # 監査観点 2: ObsHub.stop() 時に接続中の WS へ Close 1001 を返してカウンタ解放すること
+        st, _h, cli = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
+        self.assertEqual(st, 101)
+        try:
+            self.assertEqual(cli.recv_json_event(timeout=2.0)["event"], "snapshot")
+            self.assertEqual(self.hub.active_ws_stream_count(), 1)
+            self.hub.stop()
+            _, op, _, payload = cli.recv_frame(timeout=2.0)
+            self.assertEqual(op, ws_server.OPCODE_CLOSE)
+            self.assertEqual(struct.unpack(">H", payload[:2])[0], 1001)
+        finally:
+            cli.close()
+        self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
 
 
 if __name__ == "__main__":

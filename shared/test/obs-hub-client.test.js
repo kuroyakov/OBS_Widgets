@@ -599,3 +599,287 @@ test('Phase 2a: resolveObsHubEnabled precedence and strict boolean handling (T3)
   void _unused;
   void rest;
 });
+
+class MockWebSocket {
+  constructor(url) {
+    this.url = String(url);
+    this.readyState = 0;
+    this.closed = false;
+    this.sent = [];
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    MockWebSocket.instances.push(this);
+  }
+  send(data) {
+    this.sent.push(data);
+  }
+  triggerOpen() {
+    this.readyState = 1;
+    if (typeof this.onopen === 'function') this.onopen();
+  }
+  emitEvent(event, data) {
+    if (typeof this.onmessage === 'function') {
+      this.onmessage({ data: JSON.stringify({ event, data }) });
+    }
+  }
+  triggerClose(code = 1006, reason = '') {
+    this.readyState = 3;
+    this.closed = true;
+    if (typeof this.onclose === 'function') this.onclose({ code, reason });
+  }
+  close() {
+    this.readyState = 3;
+    this.closed = true;
+  }
+}
+MockWebSocket.instances = [];
+
+function loadWsHubClient({
+  protocol = 'http:',
+  host = 'localhost:8080',
+  hostname = null,
+  env = {},
+  getWidgetApiToken = null,
+} = {}) {
+  MockWebSocket.instances = [];
+  MockEventSource.instances = [];
+  const timers = [];
+  let nextTimerId = 1;
+  const resolvedHostname =
+    hostname !== null
+      ? hostname
+      : (host ? host.replace(/:\d+$/, '') : '');
+  const sandbox = {
+    console,
+    Promise,
+    Math,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    location: { protocol, host, hostname: resolvedHostname, origin: `${protocol}//${host}`, search: '' },
+    OBSWidgetsEnv: env,
+    OBS_LOCAL_ENV: {},
+    WebSocket: MockWebSocket,
+    EventSource: MockEventSource,
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout: (id) => {
+      const item = timers.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    },
+  };
+  if (typeof getWidgetApiToken === 'function') {
+    sandbox.getWidgetApiToken = getWidgetApiToken;
+  }
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
+  return {
+    createObsHubClient: sandbox.OBSWidgetsHubClient.createObsHubClient,
+    timers,
+    flushNextTimer() {
+      const idx = timers.findIndex((t) => !t.cleared);
+      assert.notEqual(idx, -1, 'expected a pending timer');
+      const [item] = timers.splice(idx, 1);
+      item.fn();
+      return item.ms;
+    },
+  };
+}
+
+test('Issue #197: WebSocket is default transport on localhost, preserves sseConnected alias and handles events', () => {
+  const { createObsHubClient } = loadWsHubClient();
+  const snapshots = [];
+  const scenes = [];
+  const customs = [];
+  const uiHistory = [];
+
+  const client = createObsHubClient({
+    events: ['scene_changed', 'custom_event'],
+    onSnapshot: (s) => snapshots.push(s),
+    onSceneChanged: (d) => scenes.push(d),
+    onCustomEvent: (d) => customs.push(d),
+    onUiStateChange: (ui) => uiHistory.push(ui),
+  });
+  client.connect();
+
+  assert.equal(MockWebSocket.instances.length, 1);
+  assert.equal(MockEventSource.instances.length, 0);
+  const ws = MockWebSocket.instances[0];
+  assert.equal(ws.url, 'ws://localhost:8080/api/obs/hub/ws?events=scene_changed%2Ccustom_event');
+  assert.ok(!ws.url.includes('token'));
+
+  ws.triggerOpen();
+  // localhost では first-message auth を送らず即時購読
+  assert.equal(ws.sent.length, 0);
+  assert.equal(client.transportMode, 'ws');
+  assert.equal(client.transportConnected, true);
+  assert.equal(client.sseConnected, true);
+  assert.equal(client.getUiState().sseConnected, true);
+  assert.equal(client.getUiState().transportConnected, true);
+  assert.equal(client.getUiState().transportMode, 'ws');
+
+  ws.emitEvent('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 1,
+    seq: 1,
+    current_program_scene: 'Starting',
+    last_error: null,
+  });
+  assert.equal(snapshots.length, 1);
+  assert.equal(client.connected, true);
+
+  ws.emitEvent('scene_changed', { epoch: 1, seq: 2, scene_name: 'Live Main' });
+  ws.emitEvent('custom_event', { epoch: 1, seq: 3, event_data: { type: 'UPDATE_TICKER', text: 'WS OK' } });
+  assert.equal(scenes.length, 1);
+  assert.equal(scenes[0].scene_name, 'Live Main');
+  assert.equal(customs.length, 1);
+  assert.equal(customs[0].text, 'WS OK');
+
+  client.disconnect();
+  assert.equal(ws.closed, true);
+  assert.equal(client.sseConnected, false);
+  assert.equal(client.transportConnected, false);
+  assert.equal(client.transportMode, 'none');
+  assert.ok(uiHistory.length > 0);
+});
+
+test('Issue #197: LAN wss:// sends first-message auth without token in URL and guards ST-3 pre-await epoch', async () => {
+  let resolveToken;
+  const { createObsHubClient } = loadWsHubClient({
+    protocol: 'https:',
+    host: '198.51.100.10:8443',
+    hostname: '198.51.100.10',
+    getWidgetApiToken: () => new Promise((r) => { resolveToken = r; }),
+  });
+
+  const snapshots = [];
+  const client = createObsHubClient({
+    onSnapshot: (s) => snapshots.push(s),
+  });
+  client.connect();
+
+  assert.equal(MockWebSocket.instances.length, 1);
+  const ws1 = MockWebSocket.instances[0];
+  assert.equal(ws1.url, 'wss://198.51.100.10:8443/api/obs/hub/ws');
+  assert.ok(!ws1.url.includes('token'));
+
+  // ST-3: onopen でトークン取得 await 中に disconnect() されたら旧ソケットへ auth を送らない
+  ws1.triggerOpen();
+  assert.equal(ws1.sent.length, 0);
+  client.disconnect();
+  resolveToken('secret-lan-token-1');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ws1.sent.length, 0);
+
+  // 再接続して今度は正常に first-message auth を送信し snapshot 受信
+  client.connect();
+  const ws2 = MockWebSocket.instances[1];
+  ws2.triggerOpen();
+  resolveToken('secret-lan-token-2');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ws2.sent.length, 1);
+  assert.deepEqual(JSON.parse(ws2.sent[0]), { type: 'auth', token: 'secret-lan-token-2' });
+
+  ws2.emitEvent('snapshot', {
+    ok: true,
+    state: 'connected',
+    epoch: 1,
+    seq: 1,
+    current_program_scene: 'LAN Scene',
+    last_error: null,
+  });
+  assert.equal(snapshots.length, 1);
+  assert.equal(client.connected, true);
+  assert.equal(client.sseConnected, true);
+
+  // 旧ソケット ws1 の遅延イベント・onclose は現行状態を上書きしない (T1)
+  ws1.emitEvent('snapshot', { ok: true, state: 'stopped', epoch: 99, seq: 1, last_error: null });
+  ws1.triggerClose(4001, 'stale');
+  assert.equal(client.connected, true);
+  assert.equal(client.state, 'connected');
+  client.disconnect();
+});
+
+test('Issue #197 T6: permanent WS close codes (4001/4003/1008) stop reconnect loop and emit fallbackReason', () => {
+  const cases = [
+    [4001, 'unauthorized'],
+    [4003, 'forbidden'],
+    [1008, 'policy_violation'],
+  ];
+  for (const [code, expectedReason] of cases) {
+    const { createObsHubClient, timers } = loadWsHubClient();
+    const fallbacks = [];
+    const errors = [];
+    const client = createObsHubClient({
+      onFallback: (f) => fallbacks.push(f),
+      onError: (e) => errors.push(e),
+    });
+    client.connect();
+    const ws = MockWebSocket.instances[0];
+    ws.triggerClose(code, expectedReason);
+
+    assert.equal(timers.filter((t) => !t.cleared).length, 0, `code=${code} must not schedule reconnect`);
+    assert.equal(fallbacks.length, 1);
+    assert.equal(fallbacks[0].reason, expectedReason);
+    assert.equal(fallbacks[0].recoverable, false);
+    assert.equal(fallbacks[0].code, code);
+    assert.equal(client.fallbackReason, expectedReason);
+    assert.equal(client.getUiState().fallbackReason, expectedReason);
+    assert.equal(errors[0].retryable, false);
+  }
+});
+
+test('Issue #197 ST-1: transient WS close (1006/1013) uses backoff+jitter, clears errors on snapshot recovery, and supports transport=sse', () => {
+  const { createObsHubClient, flushNextTimer } = loadWsHubClient();
+  const fallbacks = [];
+  const client = createObsHubClient({
+    reconnectBaseMs: 100,
+    reconnectMaxMs: 500,
+    reconnectJitterRatio: 0.25,
+    fallbackThreshold: 2,
+    onFallback: (f) => fallbacks.push(f),
+  });
+  client.connect();
+
+  // 1回目 1013 (busy) -> backoff [100, 125]
+  const ws1 = MockWebSocket.instances[0];
+  ws1.triggerClose(1013, 'too many ws streams');
+  assert.equal(client.getUiState().lastError.category, 'ws_busy');
+  assert.equal(fallbacks.length, 0);
+  const d1 = flushNextTimer();
+  assert.ok(d1 >= 100 && d1 <= 125, `expected jittered delay in [100, 125], got ${d1}`);
+
+  // 2回目 1006 -> fallbackThreshold 到達 + backoff [200, 250]
+  const ws2 = MockWebSocket.instances[1];
+  ws2.triggerClose(1006, 'abnormal');
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0].reason, 'ws_unreachable');
+  assert.equal(fallbacks[0].recoverable, true);
+  const d2 = flushNextTimer();
+  assert.ok(d2 >= 200 && d2 <= 250, `expected jittered delay in [200, 250], got ${d2}`);
+
+  // 3回目で接続復帰 -> lastError / fallbackReason / loading クリア (ST-1)
+  const ws3 = MockWebSocket.instances[2];
+  ws3.triggerOpen();
+  ws3.emitEvent('snapshot', { ok: true, state: 'connected', epoch: 1, seq: 1, last_error: null });
+  assert.equal(client.connected, true);
+  assert.equal(client.getUiState().lastError, null);
+  assert.equal(client.fallbackReason, null);
+  client.disconnect();
+
+  // 明示 transport: 'sse' で SSE 互換経路を選択できること
+  const sseClient = createObsHubClient({ transport: 'sse' });
+  sseClient.connect();
+  assert.equal(MockEventSource.instances.length, 1);
+  assert.equal(sseClient.transportMode, 'sse');
+  sseClient.disconnect();
+});

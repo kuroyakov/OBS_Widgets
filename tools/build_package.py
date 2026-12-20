@@ -114,6 +114,7 @@ PACKAGES = {
             "server/twitch_api.py",
             "server/voice_command.py",
             "server/voicevox.py",
+            "server/ws_server.py",
             "server/youtube_chat.py",
             "server/youtube_live_api.py",
             "pngtuber_config.example.json",

@@ -499,3 +499,77 @@ test('Admin ticker live sync: updates live view without clobbering dirty/focused
   tabBtns.find((b) => b.dataset.tab === 'dashboard').click();
   assert.equal(intervals.filter((i) => !i.cleared && i.ms === 3000).length, 0);
 });
+
+test('Issue #197: KeyboardVisualizer/viewer works over Hub WebSocket and clears notes via ui.sseConnected alias on WS disconnect', async () => {
+  const wsInstances = [];
+  class MockWs {
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = 0;
+      this.closed = false;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      wsInstances.push(this);
+    }
+    send() {}
+    triggerOpen() {
+      this.readyState = 1;
+      if (this.onopen) this.onopen();
+    }
+    emit(event, data) {
+      if (this.onmessage) this.onmessage({ data: JSON.stringify({ event, data }) });
+    }
+    triggerClose(code = 1006) {
+      this.readyState = 3;
+      this.closed = true;
+      if (this.onclose) this.onclose({ code, reason: '' });
+    }
+    close() {
+      this.readyState = 3;
+      this.closed = true;
+    }
+  }
+
+  const els = new Map([
+    ['keyboard-wrapper', makeEl('keyboard-wrapper')],
+    ['white-keys', makeEl('white-keys')],
+    ['black-keys', makeEl('black-keys')],
+    ['chord-display', makeEl('chord-display')],
+    ['chord-mode-badge', makeEl('chord-mode-badge')],
+    ['chord-name', makeEl('chord-name')],
+  ]);
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    Promise, URL, URLSearchParams, encodeURIComponent,
+    Set, Map, Array, Math, Number, String, Boolean, Object, JSON,
+    WebSocket: MockWs,
+    BroadcastChannel: class { constructor() { this.onmessage = null; } postMessage() {} close() {} },
+    authFetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, epoch: 1, data: {} }) }),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    addEventListener: () => {},
+    document: { getElementById: (id) => els.get(id) || null, createElement: () => makeEl('div') },
+    location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', origin: 'http://localhost:8080', search: '' },
+    OBSWidgetsEnv: { configReady: Promise.resolve({ obs_hub_enabled: true }) },
+    OBSWidgetsClient: { createManagedObsClient: () => ({ connect() {}, disconnect() {} }) },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(HUB_CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
+  vm.runInNewContext(KEYBOARD_VIEWER_CODE, sandbox, { filename: 'KeyboardVisualizer/js/viewer.js' });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(wsInstances.length, 1);
+  assert.equal(wsInstances[0].url, 'ws://localhost:8080/api/obs/hub/ws?events=custom_event');
+  wsInstances[0].triggerOpen();
+  wsInstances[0].emit('snapshot', { ok: true, state: 'connected', epoch: 1, seq: 1, last_error: null });
+  wsInstances[0].emit('custom_event', { epoch: 1, seq: 2, event_data: { type: 'KEYBOARD_MIDI', action: 'noteOn', note: 60 } });
+  const c4 = els.get('white-keys').children.find((k) => k.dataset.note === 60);
+  assert.equal(c4.classList.contains('active'), true);
+
+  // WS 切断 -> ui.sseConnected=false (後方互換エイリアス) により allNotesOff が動作すること
+  wsInstances[0].triggerClose(1006);
+  assert.equal(c4.classList.contains('active'), false);
+});

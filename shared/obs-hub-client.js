@@ -1,14 +1,17 @@
 /**
- * OBS WebSocket Hub フロントエンド共通クライアント (/shared/obs-hub-client.js, Issue #192 Phase 1 / #194 Phase 2a)
- * - GET /api/obs/hub/stream (SSE) 購読・snapshot 初期同期・差分イベント配信
- * - Phase 2a: window.authFetch (X-Widget-Token ヘッダ付与) + ReadableStream + AbortController により
- *   localhost / OBS CEF / LAN / iPad Safari で認証付き SSE 購読に対応（URL クエリへトークンを出さない）
- * - POST /api/obs/hub/command によるホワイトリストコマンド実行 (sendCommand)
+ * OBS WebSocket Hub フロントエンド共通クライアント (/shared/obs-hub-client.js, Issue #192 / #194 / #197)
+ * - 既定トランスポート: GET /api/obs/hub/ws (WebSocket) 購読・snapshot 初期同期・差分イベント配信
+ *   - ローカルホストは同一オリジンで即時購読、非ローカル (LAN / iPad Safari) は onopen 直後に
+ *     window.getWidgetApiToken() で {"type":"auth","token":"..."} を送信する first-message auth
+ *     （URL クエリへトークンを出さない）
+ * - 互換トランスポート: transport: 'sse' 指定時や WebSocket 非対応環境では既存 SSE (/api/obs/hub/stream) へフォールバック
+ * - コマンド実行: POST /api/obs/hub/command によるホワイトリストコマンド実行 (sendCommand) を維持
  * - 共通モード解決ヘルパー (resolveObsHubEnabled): ?obs_hub=0/1 > OBS_LOCAL_ENV > /api/config > 既定 false (opt-in, Issue #196)
  * - 接続世代 epoch / 連番 seq 検証およびサーバー再起動後の再アンカー同期 (T1 / ST-3)
  * - await 前 epoch 採番と UI 無効化カウンタ分離 (hubConnected vs inFlightCount, ST-3)
  * - 初期ロード失敗→復帰 (ST-1) / corrupt→修復→復帰 (ST-2) でのエラー・ローディング非残留
- * - 指数バックオフ自動再接続および利用不可・連続失敗時のフォールバック通知
+ * - 指数バックオフ＋ジッター自動再接続、恒久エラー (4001/4003/1008) 時の即時フォールバック通知
+ * - 後方互換: ui.sseConnected / client.sseConnected を transportConnected のエイリアスとして維持
  */
 (() => {
   'use strict';
@@ -70,7 +73,7 @@
         return new URL(trimmed).hostname || '';
       } catch (_) {}
     }
-    const m = trimmed.match(/^https?:\/\/(\[[^\]]+\]|[^/:?#]+)/i);
+    const m = trimmed.match(/^(?:https?|wss?):\/\/(\[[^\]]+\]|[^/:?#]+)/i);
     return m ? m[1] : '';
   }
 
@@ -193,10 +196,14 @@
   function createObsHubClient({
     apiBase = resolveDefaultApiBase(),
     events = null,
+    transport = 'auto',
     reconnectBaseMs = 1000,
     reconnectMaxMs = 10000,
+    reconnectJitterRatio = null,
     fallbackThreshold = 3,
     allowFileOrigin = false,
+    WebSocketImpl = null,
+    getTokenImpl = null,
     EventSourceImpl = null,
     fetchImpl = null,
     onSnapshot = null,
@@ -213,7 +220,10 @@
     const baseReconnectMs = Math.max(10, Number(reconnectBaseMs) || 1000);
     const maxReconnectMs = Math.max(baseReconnectMs, Number(reconnectMaxMs) || 10000);
     const maxFailuresBeforeFallback = Math.max(1, Number(fallbackThreshold) || 3);
+    const preferredTransport =
+      transport === 'ws' || transport === 'sse' || transport === 'auto' ? transport : 'auto';
 
+    let webSocket = null;
     let eventSource = null;
     let streamAbortController = null;
     let reconnectTimer = null;
@@ -223,13 +233,15 @@
     let connectionEpoch = 0;
     let stateFetchEpoch = 0;
 
-    // サーバー側の世代・連番管理（SSE 再接続後の初回 snapshot でサーバー再起動も安全に再アンカー）
+    // サーバー側の世代・連番管理（再接続後の初回 snapshot でサーバー再起動も安全に再アンカー）
     let lastServerEpoch = -1;
     let lastServerSeq = -1;
     let awaitingFreshSnapshot = true;
 
     // ST-1 / ST-2 / ST-3: 接続状態と操作中カウンタを独立分離
-    let sseConnected = false;
+    let transportConnected = false;
+    let transportMode = 'none';
+    let fallbackReason = null;
     let hubState = 'disconnected';
     let loading = false;
     let initialized = false;
@@ -238,6 +250,23 @@
     let lastSnapshot = null;
     let consecutiveFailures = 0;
     let fallbackNotified = false;
+
+    function getWebSocketCtor() {
+      if (typeof WebSocketImpl === 'function') return WebSocketImpl;
+      if (typeof WebSocket === 'function') return WebSocket;
+      return null;
+    }
+
+    function getTokenFn() {
+      if (typeof getTokenImpl === 'function') return getTokenImpl;
+      if (typeof window !== 'undefined' && typeof window.getWidgetApiToken === 'function') {
+        return window.getWidgetApiToken;
+      }
+      if (typeof window !== 'undefined' && typeof window.getCachedWidgetApiToken === 'function') {
+        return () => Promise.resolve(window.getCachedWidgetApiToken());
+      }
+      return null;
+    }
 
     function getEventSourceCtor() {
       if (typeof EventSourceImpl === 'function') return EventSourceImpl;
@@ -271,24 +300,52 @@
       );
     }
 
-    function buildStreamUrl() {
-      const base = `${apiBase}/api/obs/hub/stream`;
+    function appendEventsQuery(baseUrl) {
       if (Array.isArray(events) && events.length > 0) {
         const cleaned = events
           .filter((e) => typeof e === 'string' && e.trim() !== '')
           .map((e) => e.trim());
         if (cleaned.length > 0) {
-          return `${base}?events=${encodeURIComponent(cleaned.join(','))}`;
+          return `${baseUrl}?events=${encodeURIComponent(cleaned.join(','))}`;
         }
       }
-      return base;
+      return baseUrl;
+    }
+
+    function buildStreamUrl() {
+      return appendEventsQuery(`${apiBase}/api/obs/hub/stream`);
+    }
+
+    function buildWsUrl() {
+      let base;
+      const trimmedBase = typeof apiBase === 'string' ? apiBase.trim().replace(/\/+$/, '') : '';
+      if (/^wss?:\/\//i.test(trimmedBase)) {
+        base = `${trimmedBase}/api/obs/hub/ws`;
+      } else if (/^https:\/\//i.test(trimmedBase)) {
+        base = `wss://${trimmedBase.slice('https://'.length)}/api/obs/hub/ws`;
+      } else if (/^http:\/\//i.test(trimmedBase)) {
+        base = `ws://${trimmedBase.slice('http://'.length)}/api/obs/hub/ws`;
+      } else {
+        const scheme = (typeof location !== 'undefined' && location && location.protocol === 'https:')
+          ? 'wss:'
+          : 'ws:';
+        const host = (typeof location !== 'undefined' && location && location.host)
+          ? location.host
+          : `localhost:${resolveFallbackPort()}`;
+        base = `${scheme}//${host}/api/obs/hub/ws`;
+      }
+      return appendEventsQuery(base);
     }
 
     function getUiState() {
-      const hubConnected = Boolean(sseConnected && hubState === 'connected');
+      const hubConnected = Boolean(transportConnected && hubState === 'connected');
       return {
         hubConnected,
-        sseConnected: Boolean(sseConnected),
+        // 後方互換エイリアス (KeyboardVisualizer/js/viewer.js, CommentViewer/js/streamer-mode.js 参照)
+        sseConnected: Boolean(transportConnected),
+        transportConnected: Boolean(transportConnected),
+        transportMode,
+        fallbackReason,
         hubState,
         loading: Boolean(loading),
         initialized: Boolean(initialized),
@@ -334,6 +391,22 @@
       }
     }
 
+    function closeWebSocket() {
+      if (webSocket) {
+        const ws = webSocket;
+        webSocket = null;
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+        } catch (_) {}
+        try {
+          ws.close();
+        } catch (_) {}
+      }
+    }
+
     function closeEventSource() {
       if (eventSource) {
         try {
@@ -358,6 +431,7 @@
     }
 
     function closeActiveStream() {
+      closeWebSocket();
       closeEventSource();
       abortFetchStream();
     }
@@ -407,9 +481,10 @@
       loading = false;
 
       if (!fromFetch) {
-        sseConnected = true;
+        transportConnected = true;
         consecutiveFailures = 0;
         fallbackNotified = false;
+        fallbackReason = null;
       }
 
       // ST-1 / ST-2: connected 復帰時は過去エラー (auth_failed / config_corrupt / sse_error 等) を完全クリア
@@ -482,14 +557,22 @@
       return true;
     }
 
-    function scheduleReconnect(expectedConnEpoch, overrideDelayMs = null) {
+    function scheduleReconnect(expectedConnEpoch, overrideDelayMs = null, { useJitter = false } = {}) {
       if (stopped || expectedConnEpoch !== connectionEpoch) return;
       clearReconnectTimer();
       const exp = Math.min(Math.max(0, consecutiveFailures - 1), 6);
       const computed = Math.min(maxReconnectMs, baseReconnectMs * (2 ** exp));
-      const delay = (typeof overrideDelayMs === 'number' && Number.isFinite(overrideDelayMs) && overrideDelayMs >= 0)
+      let delay = (typeof overrideDelayMs === 'number' && Number.isFinite(overrideDelayMs) && overrideDelayMs >= 0)
         ? Math.min(maxReconnectMs, Math.max(baseReconnectMs, overrideDelayMs))
         : computed;
+      const effectiveJitter =
+        (typeof reconnectJitterRatio === 'number' && Number.isFinite(reconnectJitterRatio) && reconnectJitterRatio >= 0)
+          ? Math.min(1, reconnectJitterRatio)
+          : (useJitter ? 0.2 : 0);
+      if (effectiveJitter > 0 && overrideDelayMs === null) {
+        const jitter = Math.floor(Math.random() * delay * effectiveJitter);
+        delay = Math.min(maxReconnectMs, delay + jitter);
+      }
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         if (stopped || expectedConnEpoch !== connectionEpoch) return;
@@ -497,60 +580,222 @@
       }, delay);
     }
 
-    function handleSseEvent(evName, rawData) {
+    function handleHubEvent(evName, data) {
       if (evName === 'snapshot') {
-        const data = safeParseJson(rawData);
-        if (data) applySnapshot(data, { fromFetch: false });
+        if (isPlainObject(data)) applySnapshot(data, { fromFetch: false });
       } else if (evName === 'connection_state') {
-        const data = safeParseJson(rawData);
-        if (data) applyConnectionState(data);
+        if (isPlainObject(data)) applyConnectionState(data);
       } else if (evName === 'scene_changed') {
-        const data = safeParseJson(rawData);
-        if (!data || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
+        if (!isPlainObject(data) || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
         if (typeof onSceneChanged === 'function') {
           try {
             onSceneChanged(data);
           } catch (_) {}
         }
       } else if (evName === 'scene_list_changed') {
-        const data = safeParseJson(rawData);
-        if (!data || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
+        if (!isPlainObject(data) || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
         if (typeof onSceneListChanged === 'function') {
           try {
             onSceneListChanged(data);
           } catch (_) {}
         }
       } else if (evName === 'stream_state_changed') {
-        const data = safeParseJson(rawData);
-        if (!data || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
+        if (!isPlainObject(data) || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
         if (typeof onStreamStateChanged === 'function') {
           try {
             onStreamStateChanged(data);
           } catch (_) {}
         }
       } else if (evName === 'custom_event') {
-        const data = safeParseJson(rawData);
-        if (!data || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
+        if (!isPlainObject(data) || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
         if (typeof onCustomEvent === 'function') {
           try {
             onCustomEvent(data.event_data, data);
           } catch (_) {}
         }
       } else if (evName === 'obs_event') {
-        const data = safeParseJson(rawData);
-        if (!data || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
+        if (!isPlainObject(data) || !acceptServerVersion(data.epoch, data.seq, { isSnapshot: false })) return;
         if (typeof onObsEvent === 'function') {
           try {
             onObsEvent(data.event_type, data.event_data, data);
           } catch (_) {}
         }
       } else if (evName === 'resync_required') {
-        const data = safeParseJson(rawData);
-        if (data && isNonNegativeInt(data.epoch) && data.epoch >= lastServerEpoch) {
+        if (isPlainObject(data) && isNonNegativeInt(data.epoch) && data.epoch >= lastServerEpoch) {
           awaitingFreshSnapshot = true;
         }
         fetchState().catch(() => {});
       }
+    }
+
+    function handleSseEvent(evName, rawData) {
+      const data = safeParseJson(rawData);
+      if (evName === 'resync_required') {
+        handleHubEvent(evName, data);
+        return;
+      }
+      if (data) {
+        handleHubEvent(evName, data);
+      }
+    }
+
+    function openWebSocketStream(myConnEpoch, WsCtor) {
+      const wsUrl = buildWsUrl();
+      let ws;
+      try {
+        ws = new WsCtor(wsUrl);
+      } catch (_) {
+        if (stopped || myConnEpoch !== connectionEpoch) return;
+        transportConnected = false;
+        loading = false;
+        consecutiveFailures += 1;
+        const errInfo = {
+          category: 'ws_error',
+          retryable: true,
+          message: 'OBS Hub WebSocket の接続開始に失敗しました。',
+        };
+        lastError = errInfo;
+        emitError(errInfo);
+        emitUiState();
+        if (consecutiveFailures >= maxFailuresBeforeFallback) {
+          fallbackReason = 'ws_unreachable';
+          emitFallback({ reason: 'ws_unreachable', recoverable: true, failures: consecutiveFailures });
+        }
+        scheduleReconnect(myConnEpoch, null, { useJitter: true });
+        return;
+      }
+
+      webSocket = ws;
+      const isCurrent = () => !stopped && myConnEpoch === connectionEpoch && webSocket === ws;
+      const needsFirstMessageAuth = !isLocalhostEnvironment(apiBase);
+      let handledClose = false;
+
+      const sendFirstMessageAuth = (token) => {
+        if (!isCurrent()) return;
+        const tokStr = typeof token === 'string' ? token : '';
+        try {
+          if (typeof ws.readyState === 'number' && ws.readyState !== 1) return;
+          ws.send(JSON.stringify({ type: 'auth', token: tokStr }));
+        } catch (_) {}
+      };
+
+      ws.onopen = () => {
+        if (!isCurrent()) return;
+        if (needsFirstMessageAuth) {
+          const tokenFn = getTokenFn();
+          if (tokenFn) {
+            // ST-3: connectionEpoch は openStream() 開始時に採番済み。await 後に世代一致を検証する
+            try {
+              Promise.resolve(tokenFn()).then(
+                (tok) => sendFirstMessageAuth(tok),
+                () => sendFirstMessageAuth('')
+              );
+            } catch (_) {
+              sendFirstMessageAuth('');
+            }
+          } else {
+            sendFirstMessageAuth('');
+          }
+          return;
+        }
+        transportConnected = true;
+        consecutiveFailures = 0;
+        fallbackNotified = false;
+        fallbackReason = null;
+        emitUiState();
+      };
+
+      ws.onmessage = (ev) => {
+        if (!isCurrent()) return;
+        const raw = ev && ev.data;
+        const parsed = typeof raw === 'string' ? safeParseJson(raw) : (isPlainObject(raw) ? raw : null);
+        if (!parsed || typeof parsed.event !== 'string' || !parsed.event) return;
+        const payload = parsed.data;
+        if (!transportConnected) {
+          transportConnected = true;
+          consecutiveFailures = 0;
+          fallbackNotified = false;
+          fallbackReason = null;
+        }
+        if (parsed.event === 'resync_required') {
+          handleHubEvent(parsed.event, isPlainObject(payload) ? payload : null);
+          return;
+        }
+        if (isPlainObject(payload)) {
+          handleHubEvent(parsed.event, payload);
+        }
+      };
+
+      ws.onerror = () => {
+        if (!isCurrent()) return;
+        // RFC/WHATWG WebSocket 仕様上 onerror の直後に onclose が必ず発火するため、
+        // 再接続・失敗回数加算は onclose に一本化する（二重加算防止）
+      };
+
+      ws.onclose = (ev) => {
+        if (!isCurrent() || handledClose) return;
+        handledClose = true;
+        closeWebSocket();
+        const code = (ev && typeof ev.code === 'number') ? ev.code : 1006;
+        transportConnected = false;
+        loading = false;
+        awaitingFreshSnapshot = true;
+
+        // T6: 恒久エラー (4001 認証失敗 / 4003 Origin・権限拒否 / 1008 Policy Violation) は無限再接続を止める
+        if (code === 4001 || code === 4003 || code === 1008) {
+          const reason =
+            code === 4001 ? 'unauthorized' : (code === 4003 ? 'forbidden' : 'policy_violation');
+          const message =
+            code === 4001
+              ? 'OBS Hub WebSocket の認証に失敗しました（API トークンを確認してください）。'
+              : code === 4003
+              ? 'OBS Hub WebSocket へのアクセスが拒否されました（Origin または権限を確認してください）。'
+              : 'OBS Hub WebSocket のポリシー違反により接続が拒否されました。';
+          fallbackReason = reason;
+          const errInfo = {
+            category: reason,
+            retryable: false,
+            code,
+            message,
+          };
+          lastError = errInfo;
+          emitError(errInfo);
+          emitUiState();
+          emitFallback({
+            reason,
+            recoverable: false,
+            code,
+            failures: 1,
+            message,
+          });
+          return;
+        }
+
+        // 一時エラー (1006 / 1001 / 1011 / 1013 等) -> 指数バックオフ＋ジッターで再接続
+        consecutiveFailures += 1;
+        const isBusy = code === 1013;
+        const errInfo = {
+          category: isBusy ? 'ws_busy' : 'ws_disconnected',
+          retryable: true,
+          code,
+          message: isBusy
+            ? 'OBS Hub WebSocket の同時接続上限に達しています（再接続待機中）。'
+            : 'OBS Hub との WebSocket 接続が切断されました（再接続中）。',
+        };
+        lastError = errInfo;
+        emitError(errInfo);
+        emitUiState();
+        if (consecutiveFailures >= maxFailuresBeforeFallback) {
+          fallbackReason = 'ws_unreachable';
+          emitFallback({
+            reason: 'ws_unreachable',
+            recoverable: true,
+            code,
+            failures: consecutiveFailures,
+          });
+        }
+        scheduleReconnect(myConnEpoch, null, { useJitter: true });
+      };
     }
 
     function openEventSourceStream(myConnEpoch, ESCtor) {
@@ -559,7 +804,7 @@
         es = new ESCtor(buildStreamUrl());
       } catch (_) {
         if (stopped || myConnEpoch !== connectionEpoch) return;
-        sseConnected = false;
+        transportConnected = false;
         loading = false;
         consecutiveFailures += 1;
         const errInfo = {
@@ -571,6 +816,7 @@
         emitError(errInfo);
         emitUiState();
         if (consecutiveFailures >= maxFailuresBeforeFallback) {
+          fallbackReason = 'sse_unreachable';
           emitFallback({ reason: 'sse_unreachable', recoverable: true, failures: consecutiveFailures });
         }
         scheduleReconnect(myConnEpoch);
@@ -583,9 +829,10 @@
 
       es.onopen = () => {
         if (!isCurrent()) return;
-        sseConnected = true;
+        transportConnected = true;
         consecutiveFailures = 0;
         fallbackNotified = false;
+        fallbackReason = null;
         emitUiState();
       };
 
@@ -609,7 +856,7 @@
       es.onerror = () => {
         if (!isCurrent()) return;
         closeEventSource();
-        sseConnected = false;
+        transportConnected = false;
         loading = false;
         awaitingFreshSnapshot = true;
         consecutiveFailures += 1;
@@ -622,6 +869,7 @@
         emitError(errInfo);
         emitUiState();
         if (consecutiveFailures >= maxFailuresBeforeFallback) {
+          fallbackReason = 'sse_unreachable';
           emitFallback({
             reason: 'sse_unreachable',
             recoverable: true,
@@ -635,8 +883,9 @@
     function openFetchStream(myConnEpoch) {
       const doFetch = getFetchFn();
       if (!doFetch || typeof AbortController !== 'function' || typeof TextDecoder !== 'function') {
-        sseConnected = false;
+        transportConnected = false;
         loading = false;
+        fallbackReason = 'sse_unsupported';
         const errInfo = {
           category: 'sse_unsupported',
           retryable: false,
@@ -658,7 +907,7 @@
         if (streamAbortController === ac) {
           streamAbortController = null;
         }
-        sseConnected = false;
+        transportConnected = false;
         loading = false;
         awaitingFreshSnapshot = true;
         consecutiveFailures += 1;
@@ -672,6 +921,7 @@
         emitError(errInfo);
         emitUiState();
         if (consecutiveFailures >= maxFailuresBeforeFallback) {
+          fallbackReason = 'sse_unreachable';
           emitFallback({
             reason: 'sse_unreachable',
             recoverable: true,
@@ -699,10 +949,11 @@
             const status = res ? Number(res.status || 0) : 0;
             if (status === 401 || status === 403 || status === 404) {
               if (streamAbortController === ac) streamAbortController = null;
-              sseConnected = false;
+              transportConnected = false;
               loading = false;
               awaitingFreshSnapshot = true;
               const isAuthErr = status === 401 || status === 403;
+              fallbackReason = isAuthErr ? 'unauthorized' : 'hub_not_found';
               const errInfo = {
                 category: isAuthErr ? 'unauthorized' : 'hub_not_found',
                 retryable: false,
@@ -715,7 +966,7 @@
               emitError(errInfo);
               emitUiState();
               emitFallback({
-                reason: isAuthErr ? 'unauthorized' : 'hub_not_found',
+                reason: fallbackReason,
                 recoverable: false,
                 status,
                 failures: 1,
@@ -746,8 +997,9 @@
 
           if (!res.body || typeof res.body.getReader !== 'function') {
             if (streamAbortController === ac) streamAbortController = null;
-            sseConnected = false;
+            transportConnected = false;
             loading = false;
+            fallbackReason = 'stream_unsupported';
             const errInfo = {
               category: 'stream_unsupported',
               retryable: false,
@@ -765,9 +1017,10 @@
             return;
           }
 
-          sseConnected = true;
+          transportConnected = true;
           consecutiveFailures = 0;
           fallbackNotified = false;
+          fallbackReason = null;
           emitUiState();
 
           reader = res.body.getReader();
@@ -823,12 +1076,14 @@
       awaitingFreshSnapshot = true;
 
       if (!allowFileOrigin && typeof location !== 'undefined' && location.protocol === 'file:') {
-        sseConnected = false;
+        transportConnected = false;
+        transportMode = 'none';
         loading = false;
+        fallbackReason = 'file_origin';
         const errInfo = {
           category: 'file_origin',
           retryable: false,
-          message: 'file:// オリジンでは OBS Hub SSE を利用できません。',
+          message: 'file:// オリジンでは OBS Hub を利用できません。',
         };
         lastError = errInfo;
         emitError(errInfo);
@@ -837,12 +1092,41 @@
         return;
       }
 
-      // 接続経路の選択:
-      // 1. EventSourceImpl が明示注入された場合は既存互換で EventSource を使用
-      // 2. authFetch + ReadableStream + AbortController 対応環境では認証付き fetch ストリームを使用 (Phase 2a)
-      // 3. localhost で fetch ストリーム非対応環境では従来 EventSource へフォールバック
+      // 接続経路の選択 (Issue #197):
+      // 1. transport='sse' 指定、または EventSourceImpl が明示注入された場合は互換 SSE 経路を使用
+      // 2. それ以外（既定 transport='auto' / 'ws'）で WebSocket が利用可能なら WebSocket (/api/obs/hub/ws) を使用
+      // 3. WebSocket 非対応環境かつ transport='auto' のみ既存 SSE へフォールバック
+      const forceSse = preferredTransport === 'sse' || (preferredTransport === 'auto' && typeof EventSourceImpl === 'function');
+      if (!forceSse) {
+        const WsCtor = getWebSocketCtor();
+        if (WsCtor) {
+          loading = true;
+          transportMode = 'ws';
+          emitUiState();
+          openWebSocketStream(myConnEpoch, WsCtor);
+          return;
+        }
+        if (preferredTransport === 'ws') {
+          transportConnected = false;
+          transportMode = 'none';
+          loading = false;
+          fallbackReason = 'ws_unsupported';
+          const errInfo = {
+            category: 'ws_unsupported',
+            retryable: false,
+            message: 'この環境は WebSocket に対応していません。',
+          };
+          lastError = errInfo;
+          emitError(errInfo);
+          emitUiState();
+          emitFallback({ reason: 'ws_unsupported', recoverable: false, failures: 1, message: errInfo.message });
+          return;
+        }
+      }
+
       if (typeof EventSourceImpl === 'function') {
         loading = true;
+        transportMode = 'sse';
         emitUiState();
         openEventSourceStream(myConnEpoch, EventSourceImpl);
         return;
@@ -850,6 +1134,7 @@
 
       if (canUseFetchStream()) {
         loading = true;
+        transportMode = 'sse';
         emitUiState();
         openFetchStream(myConnEpoch);
         return;
@@ -859,6 +1144,7 @@
         const ESCtor = getEventSourceCtor();
         if (ESCtor) {
           loading = true;
+          transportMode = 'sse';
           emitUiState();
           openEventSourceStream(myConnEpoch, ESCtor);
           return;
@@ -867,17 +1153,20 @@
 
       if (canAttemptFetchStream()) {
         loading = true;
+        transportMode = 'sse';
         emitUiState();
         openFetchStream(myConnEpoch);
         return;
       }
 
-      sseConnected = false;
+      transportConnected = false;
+      transportMode = 'none';
       loading = false;
+      fallbackReason = 'sse_unsupported';
       const errInfo = {
         category: 'sse_unsupported',
         retryable: false,
-        message: 'この環境は SSE 受信に対応していません。',
+        message: 'この環境は SSE / WebSocket 受信に対応していません。',
       };
       lastError = errInfo;
       emitError(errInfo);
@@ -896,7 +1185,8 @@
       stateFetchEpoch += 1;
       clearReconnectTimer();
       closeActiveStream();
-      sseConnected = false;
+      transportConnected = false;
+      transportMode = 'none';
       loading = false;
       awaitingFreshSnapshot = true;
       emitUiState();
@@ -1135,8 +1425,11 @@
       runOperation,
       getUiState,
       get snapshot() { return lastSnapshot; },
-      get connected() { return Boolean(sseConnected && hubState === 'connected'); },
-      get sseConnected() { return Boolean(sseConnected); },
+      get connected() { return Boolean(transportConnected && hubState === 'connected'); },
+      get sseConnected() { return Boolean(transportConnected); },
+      get transportConnected() { return Boolean(transportConnected); },
+      get transportMode() { return transportMode; },
+      get fallbackReason() { return fallbackReason; },
       get state() { return hubState; },
       get serverEpoch() { return lastServerEpoch; },
       get serverSeq() { return lastServerSeq; },

@@ -1042,6 +1042,43 @@ class MockHubEventSource {
 }
 MockHubEventSource.instances = [];
 
+class MockHubWebSocket {
+  constructor(url) {
+    this.url = String(url);
+    this.readyState = 0;
+    this.closed = false;
+    this.sent = [];
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    if (this.url.includes('/api/obs/hub/ws')) {
+      MockHubWebSocket.instances.push(this);
+    }
+  }
+  send(data) {
+    this.sent.push(data);
+  }
+  emit(type, payload) {
+    const ev = { data: JSON.stringify({ event: type, data: payload }) };
+    if (typeof this.onmessage === 'function') this.onmessage(ev);
+  }
+  triggerOpen() {
+    this.readyState = 1;
+    if (typeof this.onopen === 'function') this.onopen();
+  }
+  triggerClose(code = 1006, reason = '') {
+    this.readyState = 3;
+    this.closed = true;
+    if (typeof this.onclose === 'function') this.onclose({ code, reason });
+  }
+  close() {
+    this.readyState = 3;
+    this.closed = true;
+  }
+}
+MockHubWebSocket.instances = [];
+
 function createHubStreamerHarness({
   search = '?mode=streamer',
   configReadyData = {},
@@ -1050,6 +1087,7 @@ function createHubStreamerHarness({
   sseStatus = 200,
 } = {}) {
   MockHubEventSource.instances = [];
+  MockHubWebSocket.instances = [];
   const { doc, body, stage } = createMockDocument();
   const cmdCalls = [];
   const sharedObsCalls = [];
@@ -1120,7 +1158,7 @@ function createHubStreamerHarness({
     localStorage: { getItem: () => null, setItem() {} },
     BroadcastChannel: class { constructor() {} postMessage() {} close() {} },
     Audio: class { play() { return Promise.resolve(); } pause() {} removeAttribute() {} load() {} },
-    WebSocket: class { constructor() { this.readyState = 1; } send() {} close() {} },
+    WebSocket: MockHubWebSocket,
     fetch: mockFetch,
     authFetch: mockFetch,
     EventSource: MockHubEventSource,
@@ -1187,9 +1225,9 @@ test('Phase 2a: Hub mode ignores shared CommentViewerObsClient events (no double
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
 
-  assert.equal(MockHubEventSource.instances.length, 1);
+  assert.equal(MockHubWebSocket.instances.length, 1);
   assert.equal(h.ctx.StreamerMode.getState().obsTransportMode, 'hub');
-  const es = MockHubEventSource.instances[0];
+  const es = MockHubWebSocket.instances[0];
   es.triggerOpen();
   es.emit('snapshot', {
     ok: true,
@@ -1281,8 +1319,9 @@ test('Phase 2a: Hub mode ignores shared CommentViewerObsClient events (no double
   assert.equal(es.closed, true);
 });
 
-test('Phase 2a: ?obs_hub=0 rolls back immediately and 401 unauthorized falls back to shared direct client', async () => {
+test('Phase 2a: ?obs_hub=0 rolls back immediately and 4001 unauthorized WS falls back to shared direct client', async () => {
   const hRollback = createHubStreamerHarness({ search: '?mode=streamer&obs_hub=0' });
+  assert.equal(MockHubWebSocket.instances.length, 0);
   assert.equal(MockHubEventSource.instances.length, 0);
   assert.equal(hRollback.ctx.StreamerMode.getState().obsTransportMode, 'direct');
   hRollback.triggerSharedConnect();
@@ -1290,8 +1329,12 @@ test('Phase 2a: ?obs_hub=0 rolls back immediately and 401 unauthorized falls bac
   assert.equal(hRollback.ctx.StreamerMode.getState().obsConnected, true);
   hRollback.ctx.StreamerMode.destroy();
 
-  const hAuthFail = createHubStreamerHarness({ useFetchSse: true, sseStatus: 401 });
-  await new Promise(r => setTimeout(r, 20));
+  const hAuthFail = createHubStreamerHarness({ configReadyData: { obs_hub_enabled: true } });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(MockHubWebSocket.instances.length, 1);
+  MockHubWebSocket.instances[0].triggerClose(4001, 'unauthorized');
+  await new Promise(r => setImmediate(r));
   assert.equal(hAuthFail.ctx.StreamerMode.getState().obsTransportMode, 'direct');
   hAuthFail.triggerSharedConnect();
   await new Promise(r => setImmediate(r));
@@ -1313,7 +1356,7 @@ test('Phase 2a ST-3: failed Hub command releases intermissionInFlight and stopIn
     },
   });
   await new Promise(r => setImmediate(r));
-  const es = MockHubEventSource.instances[0];
+  const es = MockHubWebSocket.instances[0];
   es.triggerOpen();
   es.emit('snapshot', {
     ok: true,
@@ -1348,13 +1391,13 @@ test('Phase 2a ST-3: failed Hub command releases intermissionInFlight and stopIn
   h.ctx.StreamerMode.destroy();
 });
 
-test('Phase 2a: beforeunload invokes destroy(), closing Hub SSE and stopping timers', async () => {
+test('Phase 2a: beforeunload invokes destroy(), closing Hub WS and stopping timers', async () => {
   const h = createHubStreamerHarness({ configReadyData: { obs_hub_enabled: true } });
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
 
-  assert.equal(MockHubEventSource.instances.length, 1);
-  const es = MockHubEventSource.instances[0];
+  assert.equal(MockHubWebSocket.instances.length, 1);
+  const es = MockHubWebSocket.instances[0];
   es.triggerOpen();
   es.emit('snapshot', {
     ok: true,
@@ -1416,7 +1459,7 @@ test('Phase 2a ST-3: disconnect/generation bump while awaiting GetOutputList abo
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
 
-  const es = MockHubEventSource.instances[0];
+  const es = MockHubWebSocket.instances[0];
   es.triggerOpen();
   es.emit('snapshot', {
     ok: true,
