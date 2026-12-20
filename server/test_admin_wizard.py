@@ -2293,8 +2293,8 @@ assert.strictEqual(sb.byId['tab-integrations'].hidden, false, '#integrations has
             "btn-common-obs-names-save",
         ):
             self.assertIn(f'id="{dom_id}"', html)
-        self.assertIn("既定 OFF", html)
-        self.assertIn("?obs_hub=1", html)
+        self.assertIn("既定 ON", html)
+        self.assertIn("?obs_hub=0", html)
 
         self._run_admin_script(r"""
 // Part 1: Normal load, diff save, empty reset, obs_hub_enabled strict bool toggle

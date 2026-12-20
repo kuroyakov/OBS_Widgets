@@ -592,8 +592,8 @@ test('Phase 2a: resolveObsHubEnabled precedence and strict boolean handling (T3)
   assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: false } }), false);
   assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: 'true' } }), false);
   assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: 'false' } }), false);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: {} }), false);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: null }), false);
+  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: {} }), true);
+  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: null }), true);
   assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: true } }), true);
   assert.equal(resolve({ search: '', localEnv: {}, serverConfig: null, defaultEnabled: null }), null);
   void _unused;

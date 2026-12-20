@@ -6,7 +6,7 @@
  *     （URL クエリへトークンを出さない）
  * - 互換トランスポート: transport: 'sse' 指定時や WebSocket 非対応環境では既存 SSE (/api/obs/hub/stream) へフォールバック
  * - コマンド実行: POST /api/obs/hub/command によるホワイトリストコマンド実行 (sendCommand) を維持
- * - 共通モード解決ヘルパー (resolveObsHubEnabled): ?obs_hub=0/1 > OBS_LOCAL_ENV > /api/config > 既定 false (opt-in, Issue #196)
+ * - 共通モード解決ヘルパー (resolveObsHubEnabled): ?obs_hub=0/1 > OBS_LOCAL_ENV > /api/config > 既定 true (Issue #204)
  * - 接続世代 epoch / 連番 seq 検証およびサーバー再起動後の再アンカー同期 (T1 / ST-3)
  * - await 前 epoch 採番と UI 無効化カウンタ分離 (hubConnected vs inFlightCount, ST-3)
  * - 初期ロード失敗→復帰 (ST-1) / corrupt→修復→復帰 (ST-2) でのエラー・ローディング非残留
@@ -101,7 +101,7 @@
     search = (typeof location !== 'undefined' && typeof location.search === 'string') ? location.search : '',
     localEnv: localEnvArg = (typeof window !== 'undefined' && isPlainObject(window.OBS_LOCAL_ENV)) ? window.OBS_LOCAL_ENV : null,
     serverConfig = (typeof window !== 'undefined' && isPlainObject(window.OBS_SERVER_CONFIG)) ? window.OBS_SERVER_CONFIG : null,
-    defaultEnabled = false,
+    defaultEnabled = true,
   } = {}) {
     if (typeof search === 'string' && search) {
       try {

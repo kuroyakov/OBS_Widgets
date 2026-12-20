@@ -105,7 +105,7 @@
 - `shared/page-ready.js`: ページの読み込み完了をサーバーへ知らせる合図。
   サーバーはこの合図を 200 で受け流し、拡張モジュールが順次再読み込み等に利用できます。
 - `shared/obs-client.js`: OBS WebSocket への安全な接続ラッパー。
-- `shared/obs-hub-client.js`: OBS Hub 共通クライアント（既定 WebSocket `/api/obs/hub/ws`、LAN 時 first-message auth、コマンド送信は `POST /api/obs/hub/command`、`obs_hub_enabled` 既定 `false`、SSE 互換および `ui.sseConnected` エイリアス維持）。
+- `shared/obs-hub-client.js`: OBS Hub 共通クライアント（既定 WebSocket `/api/obs/hub/ws`、LAN 時 first-message auth、コマンド送信は `POST /api/obs/hub/command`、`obs_hub_enabled` 既定 `true`、SSE 互換および `ui.sseConnected` エイリアス維持）。
 
 ## 6. 配布パッケージ
 

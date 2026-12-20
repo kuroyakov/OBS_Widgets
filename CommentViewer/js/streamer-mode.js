@@ -1386,7 +1386,7 @@
     env.configReady
       .then((sData) => {
         if (initEpoch !== state.obsTransportInitEpoch) return;
-        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: false })) {
+        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
           activateHubMode();
         } else {
           activateDirectMode();
@@ -1394,10 +1394,10 @@
       })
       .catch(() => {
         if (initEpoch !== state.obsTransportInitEpoch) return;
-        activateDirectMode();
+        activateHubMode();
       });
   } else {
-    activateDirectMode();
+    activateHubMode();
   }
 
   // /api/config の非同期解決後に OBS_SCENE_NAMES.intermission を再評価

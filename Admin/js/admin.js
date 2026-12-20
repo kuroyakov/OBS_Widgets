@@ -296,7 +296,7 @@
     dashboardRefreshEpoch: 0,
     commonSnapshot: {
       obs_ws_port: 4455,
-      obs_hub_enabled: false,
+      obs_hub_enabled: true,
       obs_audio_desktop: '',
       obs_media_bgm: '',
       obs_filter_bgm_fade_in: '',
@@ -1239,7 +1239,7 @@
     const pwNote = pwConfigured
       ? '設定済みです（変更する場合のみ新しいパスワードを入力してください）'
       : '未設定です（OBS 側でパスワード認証が有効な場合は入力してください）';
-    const hubEnabled = Boolean(cfg && cfg.obs_hub_enabled === true);
+    const hubEnabled = (cfg && typeof cfg.obs_hub_enabled === 'boolean') ? cfg.obs_hub_enabled : true;
     const audioDesktop = (cfg && cfg.obs_audio_sources && typeof cfg.obs_audio_sources.desktop === 'string')
       ? cfg.obs_audio_sources.desktop : '';
     const mediaBgm = (cfg && cfg.obs_media_sources && typeof cfg.obs_media_sources.bgm === 'string')
@@ -2826,7 +2826,7 @@
         channel_name: document.getElementById('common-channel-name').value.trim(),
         youtube_handle: document.getElementById('common-youtube-handle').value.trim(),
       };
-      const snap = state.commonSnapshot || { obs_ws_port: 4455, obs_hub_enabled: false, streamer_name: '', channel_name: '', youtube_handle: '' };
+      const snap = state.commonSnapshot || { obs_ws_port: 4455, obs_hub_enabled: true, streamer_name: '', channel_name: '', youtube_handle: '' };
       const payload = {};
       let obsChanged = false;
       if (port !== snap.obs_ws_port) {
