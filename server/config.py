@@ -1567,19 +1567,21 @@ def save_twitch_config(
                     ws[wkey].update(wval)
             sanitized["widget_styles"] = ws
 
-        # obs_scene_names は _CONFIG_LOCK 下でキー単位マージし、他キー (verticalMain / verticalChat 等) を保全 (Issue #187, T2)。
-        # 他 OBS 名マップ (obs_media_sources 等) は本 Issue の対象外。
-        if "obs_scene_names" in sanitized and isinstance(sanitized["obs_scene_names"], dict):
-            merged_scenes = (
-                dict(current.get("obs_scene_names"))
-                if isinstance(current.get("obs_scene_names"), dict)
-                else {}
-            )
-            merged_scenes.update(sanitized["obs_scene_names"])
-            if len(merged_scenes) > MAX_OBS_NAME_MAP_ENTRIES:
-                raise ValueError(f"obs_scene_names は最大 {MAX_OBS_NAME_MAP_ENTRIES} 件までです")
-            validate_public_obs_scene_names_unique(merged_scenes)
-            sanitized["obs_scene_names"] = merged_scenes
+        # _OBS_NAME_CONFIG_FIELDS 全4フィールドを _CONFIG_LOCK 下でキー単位マージし、
+        # 部分保存時に未指定キー (Private 固有キー等) を保全する (Issue #187, #199, T2)。
+        for field in _OBS_NAME_CONFIG_FIELDS:
+            if field in sanitized and isinstance(sanitized[field], dict):
+                merged_map = (
+                    dict(current.get(field))
+                    if isinstance(current.get(field), dict)
+                    else {}
+                )
+                merged_map.update(sanitized[field])
+                if len(merged_map) > MAX_OBS_NAME_MAP_ENTRIES:
+                    raise ValueError(f"{field} は最大 {MAX_OBS_NAME_MAP_ENTRIES} 件までです")
+                if field == "obs_scene_names":
+                    validate_public_obs_scene_names_unique(merged_map)
+                sanitized[field] = merged_map
 
         if "ticker_presets" in sanitized and isinstance(sanitized["ticker_presets"], list):
             effective_preset_count = len(sanitized["ticker_presets"])

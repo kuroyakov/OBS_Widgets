@@ -222,7 +222,7 @@ class TestTickerSceneConfigApi(_TickerSceneServerBase):
             {"starting": 0, "live": [1], "intermission": 2, "ending": 3},
         )
 
-        # スコープ限定確認: 他 OBS 名マップ (obs_media_sources) はキー単位マージ横展開しない
+        # Issue #199: obs_media_sources 等もキー単位マージで既存固有キーを保全する
         with mock.patch.object(server_handler, "validate_twitch_token", return_value={"valid": False}):
             st2, _, _ = _http_request(
                 self.port,
@@ -232,7 +232,103 @@ class TestTickerSceneConfigApi(_TickerSceneServerBase):
             )
         self.assertEqual(st2, 200)
         saved2 = json.loads(self._read_cfg_raw())
-        self.assertEqual(saved2["obs_media_sources"], {"bgm": "BGM2"})
+        self.assertEqual(saved2["obs_media_sources"], {"bgm": "BGM2", "intro": "Intro1"})
+
+    def test_obs_name_maps_key_merge_preserves_private_keys_and_allows_empty_and_duplicates(self):
+        self._write_cfg(
+            {
+                "api_token": "tok",
+                "obs_media_sources": {
+                    "bgm": "OldBGM",
+                    "intro": "IntroVideo",
+                    "outro": "OutroVideo",
+                },
+                "obs_filter_names": {
+                    "bgmFadeIn": "OldIn",
+                    "bgmFadeOut": "OldOut",
+                    "introMove": "IntroMove",
+                    "splatoonResultBlur": "ResultBlur",
+                },
+                "obs_audio_sources": {
+                    "desktop": "OldDesktop",
+                    "keyboardVisualizer": "KeyboardSrc",
+                    "pngtuber": "PngTuberSrc",
+                },
+            }
+        )
+        with mock.patch.object(server_handler, "validate_twitch_token", return_value={"valid": False}):
+            st, _, _ = _http_request(
+                self.port,
+                "POST",
+                "/api/twitch/save-config",
+                body={
+                    "obs_media_sources": {"bgm": "NewBGM"},
+                    "obs_filter_names": {"bgmFadeIn": "SameFilter", "bgmFadeOut": "SameFilter"},
+                    "obs_audio_sources": {"desktop": ""},
+                },
+            )
+        self.assertEqual(st, 200)
+        saved = json.loads(self._read_cfg_raw())
+        # 部分保存で未指定キー（Private 固有キー）が保持される
+        self.assertEqual(
+            saved["obs_media_sources"],
+            {"bgm": "NewBGM", "intro": "IntroVideo", "outro": "OutroVideo"},
+        )
+        # 重複値は obs_scene_names 以外では許可される
+        self.assertEqual(
+            saved["obs_filter_names"],
+            {
+                "bgmFadeIn": "SameFilter",
+                "bgmFadeOut": "SameFilter",
+                "introMove": "IntroMove",
+                "splatoonResultBlur": "ResultBlur",
+            },
+        )
+        # 空文字上書きが保持され、他キーも消えない
+        self.assertEqual(
+            saved["obs_audio_sources"],
+            {
+                "desktop": "",
+                "keyboardVisualizer": "KeyboardSrc",
+                "pngtuber": "PngTuberSrc",
+            },
+        )
+
+        # 空文字へのクリア（bgm）でも他キー保全
+        with mock.patch.object(server_handler, "validate_twitch_token", return_value={"valid": False}):
+            st2, _, _ = _http_request(
+                self.port,
+                "POST",
+                "/api/twitch/save-config",
+                body={"obs_media_sources": {"bgm": ""}},
+            )
+        self.assertEqual(st2, 200)
+        saved2 = json.loads(self._read_cfg_raw())
+        self.assertEqual(
+            saved2["obs_media_sources"],
+            {"bgm": "", "intro": "IntroVideo", "outro": "OutroVideo"},
+        )
+
+    def test_obs_name_maps_merged_entry_limit_64_rejected_400_with_no_side_effects(self):
+        limit = server_config.MAX_OBS_NAME_MAP_ENTRIES
+        for field in (
+            "obs_scene_names",
+            "obs_media_sources",
+            "obs_filter_names",
+            "obs_audio_sources",
+        ):
+            with self.subTest(field=field):
+                existing = {f"existing_{i}": f"Val{i}" for i in range(limit)}
+                self._write_cfg({"api_token": "tok", field: existing})
+                before_raw = self._read_cfg_raw()
+                st, _, body = _http_request(
+                    self.port,
+                    "POST",
+                    "/api/twitch/save-config",
+                    body={field: {"overflow_key": "OverflowVal"}},
+                )
+                self.assertEqual(st, 400, f"{field}: expected 400, got {st} ({body})")
+                self.assertEqual(self._read_cfg_raw(), before_raw)
 
     def test_duplicate_public_scene_names_rejected_with_no_side_effects_but_vertical_and_empty_allowed(self):
         self._write_cfg(

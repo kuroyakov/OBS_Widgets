@@ -372,6 +372,24 @@ code {
   justify-content: flex-end;
 }
 
+.checkbox-field {
+  margin-top: 4px;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.checkbox-label input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .field label {
   font-size: 12px;
   font-weight: 700;
