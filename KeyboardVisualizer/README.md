@@ -49,7 +49,7 @@ flowchart LR
     - BGM ソース名: 既定 `BGM`
     - フィルタ名: 既定 `Fade Out` / `Fade In`（Move Value フィルタ等）
     - 無音監視対象オーディオソース名: 既定 `Desktop Audio`
-  - 自分の OBS の名前が異なる場合は、`data/twitch_config.json`（または設定 API）の `obs_media_sources.bgm`、`obs_filter_names.bgmFadeOut` / `bgmFadeIn`、`obs_audio_sources.desktop` で上書きできます（`/api/config` 経由で自動反映）。
+  - 自分の OBS の名前が異なる場合は、統合管理画面（`http://localhost:8080/Admin/`）の「共通設定」タブ（OBS ソース・フィルタ名設定）、または `data/twitch_config.json` / 設定 API の `obs_media_sources.bgm`、`obs_filter_names.bgmFadeOut` / `bgmFadeIn`、`obs_audio_sources.desktop` で上書きできます（`/api/config` 経由で自動反映。空欄保存時は既定値を使用）。
 
 ## トラブル切り分け
 

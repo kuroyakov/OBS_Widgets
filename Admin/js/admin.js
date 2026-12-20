@@ -296,6 +296,11 @@
     dashboardRefreshEpoch: 0,
     commonSnapshot: {
       obs_ws_port: 4455,
+      obs_hub_enabled: false,
+      obs_audio_desktop: '',
+      obs_media_bgm: '',
+      obs_filter_bgm_fade_in: '',
+      obs_filter_bgm_fade_out: '',
       streamer_name: '',
       channel_name: '',
       youtube_handle: '',
@@ -1234,6 +1239,15 @@
     const pwNote = pwConfigured
       ? '設定済みです（変更する場合のみ新しいパスワードを入力してください）'
       : '未設定です（OBS 側でパスワード認証が有効な場合は入力してください）';
+    const hubEnabled = Boolean(cfg && cfg.obs_hub_enabled === true);
+    const audioDesktop = (cfg && cfg.obs_audio_sources && typeof cfg.obs_audio_sources.desktop === 'string')
+      ? cfg.obs_audio_sources.desktop : '';
+    const mediaBgm = (cfg && cfg.obs_media_sources && typeof cfg.obs_media_sources.bgm === 'string')
+      ? cfg.obs_media_sources.bgm : '';
+    const filterFadeIn = (cfg && cfg.obs_filter_names && typeof cfg.obs_filter_names.bgmFadeIn === 'string')
+      ? cfg.obs_filter_names.bgmFadeIn : '';
+    const filterFadeOut = (cfg && cfg.obs_filter_names && typeof cfg.obs_filter_names.bgmFadeOut === 'string')
+      ? cfg.obs_filter_names.bgmFadeOut : '';
     const streamerName = (cfg && cfg.streamer_name) || '';
     const channelName = (cfg && cfg.channel_name) || '';
     const youtubeHandle = (cfg && cfg.youtube_handle) || '';
@@ -1241,6 +1255,11 @@
     const elPort = document.getElementById('common-obs-port');
     const elPw = document.getElementById('common-obs-password');
     const elPwStatus = document.getElementById('common-obs-pw-status');
+    const elHub = document.getElementById('common-obs-hub-enabled');
+    const elAudioDesktop = document.getElementById('common-obs-audio-desktop');
+    const elMediaBgm = document.getElementById('common-obs-media-bgm');
+    const elFilterFadeIn = document.getElementById('common-obs-filter-bgm-fade-in');
+    const elFilterFadeOut = document.getElementById('common-obs-filter-bgm-fade-out');
     const elStreamer = document.getElementById('common-streamer-name');
     const elChannel = document.getElementById('common-channel-name');
     const elYt = document.getElementById('common-youtube-handle');
@@ -1248,12 +1267,22 @@
     if (elPort) elPort.value = String(port);
     if (elPw) elPw.value = '';
     if (elPwStatus) elPwStatus.textContent = pwNote;
+    if (elHub) elHub.checked = hubEnabled;
+    if (elAudioDesktop) elAudioDesktop.value = audioDesktop;
+    if (elMediaBgm) elMediaBgm.value = mediaBgm;
+    if (elFilterFadeIn) elFilterFadeIn.value = filterFadeIn;
+    if (elFilterFadeOut) elFilterFadeOut.value = filterFadeOut;
     if (elStreamer) elStreamer.value = streamerName;
     if (elChannel) elChannel.value = channelName;
     if (elYt) elYt.value = youtubeHandle;
 
     state.commonSnapshot = {
       obs_ws_port: port,
+      obs_hub_enabled: hubEnabled,
+      obs_audio_desktop: audioDesktop.trim(),
+      obs_media_bgm: mediaBgm.trim(),
+      obs_filter_bgm_fade_in: filterFadeIn.trim(),
+      obs_filter_bgm_fade_out: filterFadeOut.trim(),
       streamer_name: String(streamerName).trim(),
       channel_name: String(channelName).trim(),
       youtube_handle: String(youtubeHandle).trim(),
@@ -2687,9 +2716,14 @@
       btnCommonObsSave.addEventListener('click', async () => {
         const port = parseObsPortInput(document.getElementById('common-obs-port').value);
         const pw = document.getElementById('common-obs-password').value;
+        const elHub = document.getElementById('common-obs-hub-enabled');
         const payload = { obs_ws_port: port };
         if (pw !== '') {
           payload.obs_password = pw;
+        }
+        const snapHub = Boolean(state.commonSnapshot && state.commonSnapshot.obs_hub_enabled);
+        if (elHub && Boolean(elHub.checked) !== snapHub) {
+          payload.obs_hub_enabled = Boolean(elHub.checked);
         }
         try {
           await apiSaveConfig(payload);
@@ -2697,15 +2731,85 @@
           if (state.config) {
             state.config.obs_ws_port = port;
             if (pw !== '') state.config.obs_password_configured = true;
+            if ('obs_hub_enabled' in payload) state.config.obs_hub_enabled = payload.obs_hub_enabled;
           }
           state.commonSnapshot.obs_ws_port = port;
+          if ('obs_hub_enabled' in payload) {
+            state.commonSnapshot.obs_hub_enabled = payload.obs_hub_enabled;
+          }
           if (pw !== '') {
             const note = '設定済みです（変更する場合のみ新しいパスワードを入力してください）';
             const elCommonPwStatus = document.getElementById('common-obs-pw-status');
             if (elCommonPwStatus) elCommonPwStatus.textContent = note;
           }
-          showToast('OBS 接続設定を保存しました');
+          showToast(
+            'obs_hub_enabled' in payload
+              ? 'OBS 接続設定を保存しました（OBS Hub の切替は対象ウィジェットの再読込で反映されます）'
+              : 'OBS 接続設定を保存しました'
+          );
           refreshObsStatus({ force: true });
+          refreshDashboardConfig();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const btnCommonObsNamesSave = document.getElementById('btn-common-obs-names-save');
+    if (btnCommonObsNamesSave) {
+      btnCommonObsNamesSave.addEventListener('click', async () => {
+        const elAudioDesktop = document.getElementById('common-obs-audio-desktop');
+        const elMediaBgm = document.getElementById('common-obs-media-bgm');
+        const elFilterFadeIn = document.getElementById('common-obs-filter-bgm-fade-in');
+        const elFilterFadeOut = document.getElementById('common-obs-filter-bgm-fade-out');
+
+        const desktop = String((elAudioDesktop && elAudioDesktop.value) || '').trim();
+        const bgm = String((elMediaBgm && elMediaBgm.value) || '').trim();
+        const bgmFadeIn = String((elFilterFadeIn && elFilterFadeIn.value) || '').trim();
+        const bgmFadeOut = String((elFilterFadeOut && elFilterFadeOut.value) || '').trim();
+
+        const snap = state.commonSnapshot || {};
+        if (
+          desktop === (snap.obs_audio_desktop || '')
+          && bgm === (snap.obs_media_bgm || '')
+          && bgmFadeIn === (snap.obs_filter_bgm_fade_in || '')
+          && bgmFadeOut === (snap.obs_filter_bgm_fade_out || '')
+        ) {
+          showToast('変更された項目はありません');
+          return;
+        }
+
+        const payload = {
+          obs_audio_sources: { desktop },
+          obs_media_sources: { bgm },
+          obs_filter_names: { bgmFadeIn, bgmFadeOut },
+        };
+        try {
+          await apiSaveConfig(payload);
+          if (state.config) {
+            state.config.obs_audio_sources = Object.assign(
+              {},
+              state.config.obs_audio_sources && typeof state.config.obs_audio_sources === 'object' ? state.config.obs_audio_sources : {},
+              payload.obs_audio_sources
+            );
+            state.config.obs_media_sources = Object.assign(
+              {},
+              state.config.obs_media_sources && typeof state.config.obs_media_sources === 'object' ? state.config.obs_media_sources : {},
+              payload.obs_media_sources
+            );
+            state.config.obs_filter_names = Object.assign(
+              {},
+              state.config.obs_filter_names && typeof state.config.obs_filter_names === 'object' ? state.config.obs_filter_names : {},
+              payload.obs_filter_names
+            );
+          }
+          if (state.commonSnapshot) {
+            state.commonSnapshot.obs_audio_desktop = desktop;
+            state.commonSnapshot.obs_media_bgm = bgm;
+            state.commonSnapshot.obs_filter_bgm_fade_in = bgmFadeIn;
+            state.commonSnapshot.obs_filter_bgm_fade_out = bgmFadeOut;
+          }
+          showToast('OBS ソース・フィルタ名を保存しました（対象ウィジェットの再読込で反映されます）');
           refreshDashboardConfig();
         } catch (err) {
           showToast(err.message, true);
@@ -2716,12 +2820,13 @@
     document.getElementById('btn-common-save').addEventListener('click', async () => {
       const port = parseObsPortInput(document.getElementById('common-obs-port').value);
       const pw = document.getElementById('common-obs-password').value;
+      const elHub = document.getElementById('common-obs-hub-enabled');
       const current = {
         streamer_name: document.getElementById('common-streamer-name').value.trim(),
         channel_name: document.getElementById('common-channel-name').value.trim(),
         youtube_handle: document.getElementById('common-youtube-handle').value.trim(),
       };
-      const snap = state.commonSnapshot || { obs_ws_port: 4455, streamer_name: '', channel_name: '', youtube_handle: '' };
+      const snap = state.commonSnapshot || { obs_ws_port: 4455, obs_hub_enabled: false, streamer_name: '', channel_name: '', youtube_handle: '' };
       const payload = {};
       let obsChanged = false;
       if (port !== snap.obs_ws_port) {
@@ -2731,6 +2836,9 @@
       if (pw !== '') {
         payload.obs_password = pw;
         obsChanged = true;
+      }
+      if (elHub && Boolean(elHub.checked) !== Boolean(snap.obs_hub_enabled)) {
+        payload.obs_hub_enabled = Boolean(elHub.checked);
       }
       for (const key of ['streamer_name', 'channel_name', 'youtube_handle']) {
         if (current[key] !== snap[key]) {
@@ -2752,11 +2860,13 @@
         if (state.config) {
           if ('obs_ws_port' in payload) state.config.obs_ws_port = port;
           if (pw !== '') state.config.obs_password_configured = true;
+          if ('obs_hub_enabled' in payload) state.config.obs_hub_enabled = payload.obs_hub_enabled;
           if ('streamer_name' in payload) state.config.streamer_name = payload.streamer_name;
           if ('channel_name' in payload) state.config.channel_name = payload.channel_name;
           if ('youtube_handle' in payload) state.config.youtube_handle = payload.youtube_handle;
         }
         if ('obs_ws_port' in payload) state.commonSnapshot.obs_ws_port = port;
+        if ('obs_hub_enabled' in payload) state.commonSnapshot.obs_hub_enabled = payload.obs_hub_enabled;
         for (const key of ['streamer_name', 'channel_name', 'youtube_handle']) {
           if (key in payload) state.commonSnapshot[key] = payload[key];
         }
