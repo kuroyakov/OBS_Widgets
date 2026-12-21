@@ -6,7 +6,7 @@
  *     （URL クエリへトークンを出さない）
  * - 互換トランスポート: transport: 'sse' 指定時や WebSocket 非対応環境では既存 SSE (/api/obs/hub/stream) へフォールバック
  * - コマンド実行: POST /api/obs/hub/command によるホワイトリストコマンド実行 (sendCommand) を維持
- * - 共通モード解決ヘルパー (resolveObsHubEnabled): ?obs_hub=0/1 > OBS_LOCAL_ENV > /api/config > 既定 true (Issue #204)
+ * - Phase 3 (#211): 全移行済み UI は OBS Hub 専任（旧 resolveObsHubEnabled / ?obs_hub=0 切替仕様および file:// 単独運用は廃止）
  * - 接続世代 epoch / 連番 seq 検証およびサーバー再起動後の再アンカー同期 (T1 / ST-3)
  * - await 前 epoch 採番と UI 無効化カウンタ分離 (hubConnected vs inFlightCount, ST-3)
  * - 初期ロード失敗→復帰 (ST-1) / corrupt→修復→復帰 (ST-2) でのエラー・ローディング非残留
@@ -30,10 +30,7 @@
 
   function resolveDefaultApiBase() {
     if (typeof env.API_BASE === 'string') return env.API_BASE;
-    if (typeof location !== 'undefined' && (location.protocol === 'http:' || location.protocol === 'https:')) {
-      return '';
-    }
-    return `http://localhost:${resolveFallbackPort()}`;
+    return '';
   }
 
   function isPlainObject(val) {
@@ -95,35 +92,6 @@
       }
     }
     return true;
-  }
-
-  function resolveObsHubEnabled({
-    search = (typeof location !== 'undefined' && typeof location.search === 'string') ? location.search : '',
-    localEnv: localEnvArg = (typeof window !== 'undefined' && isPlainObject(window.OBS_LOCAL_ENV)) ? window.OBS_LOCAL_ENV : null,
-    serverConfig = (typeof window !== 'undefined' && isPlainObject(window.OBS_SERVER_CONFIG)) ? window.OBS_SERVER_CONFIG : null,
-    defaultEnabled = true,
-  } = {}) {
-    if (typeof search === 'string' && search) {
-      try {
-        const params = new URLSearchParams(search);
-        if (params.has('obs_hub')) {
-          const raw = String(params.get('obs_hub') || '').trim().toLowerCase();
-          if (raw === '1' || raw === 'true') return true;
-          if (raw === '0' || raw === 'false') return false;
-        }
-      } catch (_) {}
-    }
-    if (isPlainObject(localEnvArg) && typeof localEnvArg.OBS_HUB_ENABLED === 'boolean') {
-      return localEnvArg.OBS_HUB_ENABLED;
-    }
-    if (
-      isPlainObject(serverConfig) &&
-      Object.prototype.hasOwnProperty.call(serverConfig, 'obs_hub_enabled')
-    ) {
-      // T3: 明示キーが存在する場合のみ bool 評価（文字列 "true"/"false" 等は安全側 false）
-      return serverConfig.obs_hub_enabled === true;
-    }
-    return defaultEnabled;
   }
 
   function createSseParser(onEvent) {
@@ -1083,9 +1051,12 @@
         const errInfo = {
           category: 'file_origin',
           retryable: false,
-          message: 'file:// オリジンでは OBS Hub を利用できません。',
+          message: 'file:// 単独運用はサポートされていません。統合サーバー経由（http://localhost:<PORT>/... または https://<host>:8443/...）で開いてください。',
         };
         lastError = errInfo;
+        try {
+          console.error(`[OBSWidgetsHubClient] ${errInfo.message}`);
+        } catch (_) {}
         emitError(errInfo);
         emitUiState();
         emitFallback({ reason: 'file_origin', recoverable: false, failures: 1, message: errInfo.message });
@@ -1439,6 +1410,5 @@
 
   window.OBSWidgetsHubClient = {
     createObsHubClient,
-    resolveObsHubEnabled,
   };
 })();

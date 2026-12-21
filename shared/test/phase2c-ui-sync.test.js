@@ -307,7 +307,6 @@ test('Phase 2c CommentViewer: translator-jimaku and StreamerMode share ONE Hub W
   await flushMicrotasks();
 
   // StreamerMode が共有 Hub から状態を受け取る
-  assert.equal(h.sandbox.StreamerMode.getState().obsTransportMode, 'hub');
   assert.equal(h.sandbox.StreamerMode.getState().obsConnected, true);
   assert.equal(h.sandbox.document.getElementById('sm-scene').textContent, 'Scene: Live Main');
   ws.emit('scene_changed', { epoch: 1, seq: 2, scene_name: 'Chat Scene' });
@@ -350,12 +349,11 @@ test('Phase 2c CommentViewer: translator-jimaku and StreamerMode share ONE Hub W
   assert.equal(ws.closed, true);
 });
 
-test('Phase 2c CommentViewer: ?obs_hub=0 rolls back and 4001 falls back to direct mode', async () => {
+test('Phase 3 CommentViewer: ?obs_hub=0 is ignored and 4001 does not fall back to direct mode', async () => {
   const hRoll = createCommentViewerHarness({ search: '?mode=streamer&obs_hub=0' });
   await flushMicrotasks();
-  assert.equal(MockHubWebSocket.instances.length, 0);
-  assert.equal(hRoll.getDirectConnectCount(), 1);
-  assert.equal(hRoll.sandbox.StreamerMode.getState().obsTransportMode, 'direct');
+  assert.equal(MockHubWebSocket.instances.length, 1);
+  assert.equal(hRoll.getDirectConnectCount(), 0);
 
   const hFallback = createCommentViewerHarness({ search: '?mode=streamer' });
   await flushMicrotasks();
@@ -363,8 +361,8 @@ test('Phase 2c CommentViewer: ?obs_hub=0 rolls back and 4001 falls back to direc
   assert.equal(hFallback.getDirectConnectCount(), 0);
   MockHubWebSocket.instances[0].triggerClose(4001, 'unauthorized');
   await flushMicrotasks();
-  assert.equal(hFallback.getDirectConnectCount(), 1);
-  assert.equal(hFallback.sandbox.StreamerMode.getState().obsTransportMode, 'direct');
+  assert.equal(hFallback.getDirectConnectCount(), 0);
+  assert.equal(hFallback.sandbox.StreamerMode.getState().obsConnected, false);
 });
 
 function createChatCanvasPadHarness({
@@ -582,7 +580,7 @@ test('Phase 2c ChatCanvas/pad: Hub mode routes GetInputList/Broadcast via Hub an
   assert.equal(ws.closed, true);
 });
 
-test('Phase 2c ChatCanvas/pad: screenshot 401 opens token modal and ?obs_hub=0 rolls back to direct', async () => {
+test('Phase 3 ChatCanvas/pad: screenshot 401 opens token modal and ?obs_hub=0 stays on Hub', async () => {
   const hAuth = createChatCanvasPadHarness({
     screenshotHandler: async () => ({
       ok: false,
@@ -601,9 +599,9 @@ test('Phase 2c ChatCanvas/pad: screenshot 401 opens token modal and ?obs_hub=0 r
 
   const hRoll = createChatCanvasPadHarness({ search: '?obs_hub=0' });
   await flushMicrotasks();
-  assert.equal(MockHubWebSocket.instances.length, 0);
-  assert.equal(hRoll.getDirectConnectCount(), 1);
-  assert.ok(hRoll.directCalls.some((c) => c.method === 'GetInputList'));
+  assert.equal(MockHubWebSocket.instances.length, 1);
+  assert.equal(hRoll.getDirectConnectCount(), 0);
+  assert.equal(hRoll.directCalls.length, 0);
 });
 
 test('Phase 2c ChatCanvas/pad: Hub WS 4001 stays in hub mode, opens token modal, and retries hub on submit', async () => {

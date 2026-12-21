@@ -416,6 +416,58 @@ function createHarness({
     }, obsSceneNames),
     configReady: Promise.resolve(null)
   };
+  let hubCallbacks = null;
+  const mockHubClient = {
+    connect() {
+      if (autoConnectObs) {
+        obsConnected = true;
+        if (hubCallbacks && hubCallbacks.onSnapshot) {
+          hubCallbacks.onSnapshot({
+            ok: true,
+            state: 'connected',
+            epoch: 1,
+            seq: 1,
+            current_program_scene: 'Live Main',
+            scenes: ['Live Main', 'Intermission'],
+            stream: { active: false, duration_ms: 0 },
+            last_error: null,
+          });
+        }
+      }
+    },
+    disconnect() {
+      obsConnected = false;
+    },
+    getUiState() {
+      return { hubConnected: obsConnected, transportConnected: obsConnected, hubState: obsConnected ? 'connected' : 'disconnected' };
+    },
+    async sendCommand(method, params) {
+      if (!obsConnected) return { ok: false, error: { message: 'not connected' } };
+      const data = await mockObsInstance.call(method, params);
+      return { ok: true, epoch: 1, data: data || {} };
+    },
+    get connected() { return obsConnected; },
+    get sseConnected() { return obsConnected; },
+    get transportConnected() { return obsConnected; },
+  };
+  sandbox.OBSWidgetsHubClient = {
+    createObsHubClient(opts) {
+      hubCallbacks = opts;
+      return mockHubClient;
+    },
+  };
+  const origEmit = mockObsInstance.emit.bind(mockObsInstance);
+  mockObsInstance.emit = (event, data) => {
+    origEmit(event, data);
+    if (!hubCallbacks) return;
+    if (event === 'StreamStateChanged' && hubCallbacks.onStreamStateChanged) {
+      hubCallbacks.onStreamStateChanged({ active: Boolean(data && data.outputActive) });
+    } else if (event === 'CurrentProgramSceneChanged' && hubCallbacks.onSceneChanged) {
+      hubCallbacks.onSceneChanged({ scene_name: data && data.sceneName });
+    } else if (event === 'SceneListChanged' && hubCallbacks.onSceneListChanged) {
+      hubCallbacks.onSceneListChanged({ scenes: (data && data.scenes) || [] });
+    }
+  };
   sandbox.OBSWidgetsClient = {
     createManagedObsClient(opts) {
       obsCallbacks = opts;
@@ -463,11 +515,24 @@ function createHarness({
     mockObsInstance,
     triggerObsConnect() {
       obsConnected = true;
+      if (hubCallbacks && hubCallbacks.onSnapshot) {
+        hubCallbacks.onSnapshot({
+          ok: true,
+          state: 'connected',
+          epoch: 1,
+          seq: 1,
+          current_program_scene: 'Live Main',
+          scenes: ['Live Main', 'Intermission'],
+          stream: { active: true, duration_ms: 65000 },
+          last_error: null,
+        });
+      }
       if (obsCallbacks && obsCallbacks.setupListeners) obsCallbacks.setupListeners(mockObsInstance);
       if (obsCallbacks && obsCallbacks.onConnected) obsCallbacks.onConnected(mockObsInstance);
     },
     triggerObsDisconnect() {
       obsConnected = false;
+      if (hubCallbacks && hubCallbacks.onStateChange) hubCallbacks.onStateChange('disconnected', { snapshot: false });
       if (obsCallbacks && obsCallbacks.onDisconnected) obsCallbacks.onDisconnected();
     },
     loadScripts
@@ -646,9 +711,11 @@ test('?mode=streamer suppresses all forbidden side-effect endpoints, OBS broadca
   assert.equal(h.localStorageWrites.length, 0);
   assert.equal(h.broadcastChannelsCreated.includes('obs_widgets_comment_viewer_v1'), false);
   assert.equal(h.broadcastMessages.length, 0);
-  // pagehide TTS unload listener not registered; beforeunload only registers StreamerMode.destroy
+  // pagehide TTS unload listener not registered; beforeunload includes StreamerMode.destroy (and shared Hub cleanup)
   assert.equal((h.windowListeners.get('pagehide') || []).length, 0);
-  assert.deepEqual(h.windowListeners.get('beforeunload') || [], [h.ctx.StreamerMode.destroy]);
+  const unloadListeners = h.windowListeners.get('beforeunload') || [];
+  assert.equal(unloadListeners.includes(h.ctx.StreamerMode.destroy), true);
+  assert.equal(unloadListeners.length, 2);
   // clear_feed remote command did NOT clear streamer timeline
   assert.ok(h.stage.querySelectorAll('.feed-item').length >= 3);
 
@@ -1226,7 +1293,6 @@ test('Phase 2a: Hub mode ignores shared CommentViewerObsClient events (no double
   await new Promise(r => setImmediate(r));
 
   assert.equal(MockHubWebSocket.instances.length, 1);
-  assert.equal(h.ctx.StreamerMode.getState().obsTransportMode, 'hub');
   const es = MockHubWebSocket.instances[0];
   es.triggerOpen();
   es.emit('snapshot', {
@@ -1322,14 +1388,13 @@ test('Phase 2a: Hub mode ignores shared CommentViewerObsClient events (no double
   assert.equal(es.closed, true);
 });
 
-test('Phase 2a: ?obs_hub=0 rolls back immediately and 4001 unauthorized WS falls back to shared direct client', async () => {
+test('Phase 3: ?obs_hub=0 is ignored and 4001 unauthorized WS does not fall back to direct client', async () => {
   const hRollback = createHubStreamerHarness({ search: '?mode=streamer&obs_hub=0' });
-  assert.equal(MockHubWebSocket.instances.length, 0);
+  assert.equal(MockHubWebSocket.instances.length, 1);
   assert.equal(MockHubEventSource.instances.length, 0);
-  assert.equal(hRollback.ctx.StreamerMode.getState().obsTransportMode, 'direct');
   hRollback.triggerSharedConnect();
   await new Promise(r => setImmediate(r));
-  assert.equal(hRollback.ctx.StreamerMode.getState().obsConnected, true);
+  assert.equal(hRollback.ctx.StreamerMode.getState().obsConnected, false);
   hRollback.ctx.StreamerMode.destroy();
 
   const hAuthFail = createHubStreamerHarness({ configReadyData: { obs_hub_enabled: true } });
@@ -1338,10 +1403,9 @@ test('Phase 2a: ?obs_hub=0 rolls back immediately and 4001 unauthorized WS falls
   assert.equal(MockHubWebSocket.instances.length, 1);
   MockHubWebSocket.instances[0].triggerClose(4001, 'unauthorized');
   await new Promise(r => setImmediate(r));
-  assert.equal(hAuthFail.ctx.StreamerMode.getState().obsTransportMode, 'direct');
   hAuthFail.triggerSharedConnect();
   await new Promise(r => setImmediate(r));
-  assert.equal(hAuthFail.ctx.StreamerMode.getState().obsConnected, true);
+  assert.equal(hAuthFail.ctx.StreamerMode.getState().obsConnected, false);
   hAuthFail.ctx.StreamerMode.destroy();
 });
 

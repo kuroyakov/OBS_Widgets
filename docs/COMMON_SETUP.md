@@ -58,7 +58,7 @@
 1. OBS Studio の「ソース」パネルで **「＋」→「ブラウザ」** を選択し、任意の名前を付けて作成します。
 2. 対象ウィジェットの指定方法に合わせて入力します。
    - **ローカルファイル指定のウィジェット**: 「ローカルファイル」にチェックを入れ、「参照」から該当の `.html` ファイルを選択します。
-     - **注意**: 「ローカルファイル」にチェックを入れた状態では、ファイルパス末尾に `?channel=...` などの URL パラメータは付けられません。URL パラメータを使いたい場合は、チェックを外して `file:///...` または `http://localhost:8080/...` の URL 形式で指定してください。
+     - **注意**: 「ローカルファイル」にチェックを入れた状態では、ファイルパス末尾に `?channel=...` などの URL パラメータは付けられません。URL パラメータを使いたい場合は、チェックを外して `http://localhost:8080/...` の URL 形式で指定してください（`EndRoll` 以外のウィジェットは統合サーバー経由が必須です。`file://` 単独運用は廃止されました）。
    - **ローカルサーバー経由のウィジェット**: 「ローカルファイル」のチェックを外したまま、URL 欄に `http://localhost:8080/...` を入力します。
 3. **幅 / 高さ**: 各ウィジェットの `README.md` に記載された推奨サイズ（多くは `1920` × `1080`）を設定します。
 4. **「表示されていないときにソースをシャットダウンする」**:
@@ -92,7 +92,7 @@ OBS と連携するウィジェット（シーン連動・BGM 自動ダッキン
 OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `Live Chat` / `Ending`、`BGM`、`Fade In` / `Fade Out`、`Desktop Audio` 等）と異なる場合は、サーバー設定 API（`POST /api/twitch/save-config`）または統合管理画面（`http://localhost:8080/Admin/`）から `obs_scene_names` / `obs_media_sources` / `obs_filter_names` / `obs_audio_sources` を保存して上書きできます（各マップはキー単位でマージされるため、未指定のキーは保持されます。`shared/env-config.local.js` の手動編集は不要です。なお `shared/env-config.local.js` に明示定義されたキーがある場合は引き続きローカル設定が優先されます）。
 
 - **ソース名・フィルタ名設定（「共通設定」タブ）**: `obs_audio_sources.desktop`（監視対象オーディオソース名）・`obs_media_sources.bgm`（BGM メディアソース名）・`obs_filter_names.bgmFadeIn` / `bgmFadeOut`（BGM フェードフィルタ名）を「OBS ソース・フィルタ名設定」カードから編集・保存できます。空欄のまま保存すると各ウィジェットの既定値が使われ、変更の反映には対象ウィジェット（OBS ブラウザソース等）の再読込が必要です。
-- **OBS Hub 共有接続（「共通設定」タブ）**: 「OBS WebSocket 接続設定」カード内の「OBS Hub 共有接続を有効にする（既定 ON）」トグルから `obs_hub_enabled` を切り替えられます。既定でサーバー側 OBS Hub（WebSocket `/api/obs/hub/ws`）経由で各ウィジェットと状態を共有します。切り戻しが必要な場合は OFF にするか、個別ウィジェットの URL クエリ `?obs_hub=0` を指定してください（切替後は OBS ブラウザソースの再読込で反映されます）。
+- **OBS Hub 共有接続（常時有効・Phase 3 移行案内）**: 移行済みウィジェットは常時サーバー側 OBS Hub（WebSocket `/api/obs/hub/ws`）経由で状態を共有します（Admin の切替トグル・`?obs_hub=0`・`obs_hub_enabled` 切替仕様および `wss://<host>:8443/obs-ws` トンネルは廃止されました）。URL に `?obs_hub=0` や `data/twitch_config.json` に古い `"obs_hub_enabled"` キーが残っていても無害に無視されますが、URL の `?obs_hub=0` は削除を推奨します。なお、`KeyboardVisualizer/keyboard.html`（20Hz メーター・BGM 自動ダッキング）および Chrome 拡張 `jimakuChan-auto-lang` は引き続き OBS WebSocket へ直接接続するため、OBS 側の WebSocket サーバー設定（ポート・パスワード）はそのまま維持してください。
 - **お知らせバーのシーン連動設定（「お知らせバー」タブ）**: 横配信側 OBS のシーン一覧を取得し、**Starting（1件）・Live（1〜5件可変・初期2件: `liveMain`/`liveChat`/`live3`〜`live5`）・Intermission（1件: `intermission`）・Ending（1件: `ending`）** ごとのシーン名と割り当てプリセット（`ticker_scene_map`）を設定・保存できます（Aitum Vertical 側のシーンは対象外。Private 版 Controller は当面 Live 1・2 のみ参照します）。
 
 ---

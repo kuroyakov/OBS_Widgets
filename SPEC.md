@@ -75,7 +75,7 @@
 | `POST /api/chatcanvas/share` | ChatCanvas の焼き込み済み静止画（`image/png` / `image/jpeg`、上限 10 MiB）のインメモリ共有登録（`Origin` + `_can_write` 保護、ディスク非保存） |
 | `POST /api/chatcanvas/unshare` | ChatCanvas の共有解除（メモリ上の画像破棄・`active=false` 通知、`Origin` + `_can_write` 保護） |
 | `GET /api/obs/hub/ws` | OBS Hub 状態配信の RFC 6455 WebSocket エンドポイント（HTTP `:8080` / TLS `:8443` 両対応。URL クエリへのトークン付与は `400` 拒否、`Origin: null` および多値 `Origin` を含む非同一オリジンは `403` 拒否。ローカル同一オリジンは即時購読、非ローカルは 3 秒以内の first-message auth 必須、未マスク `1002`・64 KiB 超 `1009` 拒否） |
-| `GET /api/obs/hub/state` | OBS Hub の最新スナップショットと観測可能性メトリクス（`ws`/`sse` 接続数、`obs` セッション状態、`obs_ws_tunnels`、`server.http_slots`/`active_threads`/`config_requests`）の取得（`Origin` + `_can_write` 保護） |
+| `GET /api/obs/hub/state` | OBS Hub の最新スナップショットと観測可能性メトリクス（`ws`/`sse` 接続数、`obs` セッション状態、`server.http_slots`/`active_threads`/`config_requests`）の取得（`Origin` + `_can_write` 保護） |
 | `GET /api/obs/hub/stream` | OBS Hub 状態配信の互換 SSE エンドポイント（移行期間中維持・廃止時期未定、`Origin` + `_can_write` 保護） |
 | `POST /api/obs/hub/command` / `POST /api/obs/hub/reconnect` | OBS Hub ホワイトリスト 9 コマンド送信 / 再接続要求（既存 HTTP 経路を維持、`Origin` + `_can_write` 保護） |
 
@@ -104,8 +104,8 @@
 - `shared/api-token.js`: 状態変更系 API 用トークンの付与。
 - `shared/page-ready.js`: ページの読み込み完了をサーバーへ知らせる合図。
   サーバーはこの合図を 200 で受け流し、拡張モジュールが順次再読み込み等に利用できます。
-- `shared/obs-client.js`: OBS WebSocket への安全な接続ラッパー。
-- `shared/obs-hub-client.js`: OBS Hub 共通クライアント（既定 WebSocket `/api/obs/hub/ws`、LAN 時 first-message auth、コマンド送信は `POST /api/obs/hub/command`、`obs_hub_enabled` 既定 `true`、SSE 互換および `ui.sseConnected` エイリアス維持）。
+- `shared/obs-client.js`: `KeyboardVisualizer/keyboard.html`（20Hz `InputVolumeMeters` 専用直接接続）向けの OBS WebSocket 安全接続ラッパー。
+- `shared/obs-hub-client.js`: OBS Hub 共通クライアント（既定 WebSocket `/api/obs/hub/ws`、LAN 時 first-message auth、コマンド送信は `POST /api/obs/hub/command`、Hub 専任［Phase 3 で `resolveObsHubEnabled` / `obs_hub_enabled` 切替・`file://` 単独運用を廃止］、SSE 互換および `ui.sseConnected` エイリアス維持）。
 
 ## 6. 配布パッケージ
 

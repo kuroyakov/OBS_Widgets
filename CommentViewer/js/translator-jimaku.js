@@ -648,16 +648,10 @@ let jimakuLangState = {
   lastForeignCommentMs: 0
 };
 
-// OBS WebSocket 接続（jimakuChan v2 への通知 ＆ Chrome内蔵翻訳ブリッジ送受信）
-// - Hub 有効時 (既定 ON): CommentViewer 内で単一の OBSWidgetsHubClient を共有し直接 WS 接続を張らない (Issue #208)
-// - ?obs_hub=0 / obs_hub_enabled: false / 非回復フォールバック時のみ旧 createManagedObsClient を起動する
-let obsForJimaku = null;
-let obsForJimakuConnected = false;
-let jimakuObsTransportMode = 'pending'; // 'pending' | 'hub' | 'direct'
-let jimakuObsTransportInitEpoch = 0;
+// OBS Hub 接続（jimakuChan v2 への通知 ＆ Chrome内蔵翻訳ブリッジ送受信）
+// - Issue #211 Phase 3: CommentViewer 内で単一の OBSWidgetsHubClient を共有し、Hub 専任で動作する
 let jimakuHubClient = null;
 let jimakuHubStarted = false;
-let jimakuDirectStarted = false;
 let jimakuBeforeUnloadRegistered = false;
 let jimakuHubConnected = false;
 let jimakuLastSnapshot = null;
@@ -676,31 +670,22 @@ function handleJimakuCustomEvent(raw) {
 }
 
 function isJimakuObsConnected() {
-  if (jimakuObsTransportMode === 'hub') {
-    return Boolean(jimakuHubClient && jimakuHubConnected);
-  }
-  return Boolean(obsForJimakuConnected && obsForJimaku);
+  return Boolean(jimakuHubClient && jimakuHubConnected);
 }
 
 function sendJimakuBroadcastCustomEvent(eventData, { timeoutMs } = {}) {
-  if (jimakuObsTransportMode === 'hub') {
-    if (!jimakuHubClient || !jimakuHubConnected) {
-      return Promise.reject(new Error('OBS Hub is not connected'));
+  if (!jimakuHubClient || !jimakuHubConnected) {
+    return Promise.reject(new Error('OBS Hub is not connected'));
+  }
+  const opts = Number.isFinite(timeoutMs) ? { timeoutMs } : undefined;
+  return jimakuHubClient.sendCommand('BroadcastCustomEvent', { eventData }, opts).then((res) => {
+    if (!res || !res.ok) {
+      const err = new Error((res && res.error && res.error.message) || 'BroadcastCustomEvent failed');
+      err.hubError = res && res.error ? res.error : null;
+      throw err;
     }
-    const opts = Number.isFinite(timeoutMs) ? { timeoutMs } : undefined;
-    return jimakuHubClient.sendCommand('BroadcastCustomEvent', { eventData }, opts).then((res) => {
-      if (!res || !res.ok) {
-        const err = new Error((res && res.error && res.error.message) || 'BroadcastCustomEvent failed');
-        err.hubError = res && res.error ? res.error : null;
-        throw err;
-      }
-      return res.data;
-    });
-  }
-  if (!obsForJimakuConnected || !obsForJimaku) {
-    return Promise.reject(new Error('OBS is not connected'));
-  }
-  return obsForJimaku.call('BroadcastCustomEvent', { eventData });
+    return res.data;
+  });
 }
 
 function emitSharedHubListener(methodName, ...args) {
@@ -714,83 +699,50 @@ function emitSharedHubListener(methodName, ...args) {
   }
 }
 
-const jimakuObsClient = window.OBSWidgetsClient.createManagedObsClient({
-  reconnectDelayMs: 5000,
-  setupListeners: (instance) => {
-    instance.on('CustomEvent', handleJimakuCustomEvent);
-    if (window.StreamerMode && typeof window.StreamerMode.onObsSetupListeners === 'function') {
-      try { window.StreamerMode.onObsSetupListeners(instance); } catch (e) {}
-    }
-  },
-  onConnected: (instance) => {
-    obsForJimaku = instance;
-    obsForJimakuConnected = true;
-    if (window.StreamerMode && typeof window.StreamerMode.onObsConnected === 'function') {
-      try { window.StreamerMode.onObsConnected(instance); } catch (e) {}
-    }
-  },
-  onDisconnected: (err) => {
-    obsForJimakuConnected = false;
-    if (window.StreamerMode && typeof window.StreamerMode.onObsDisconnected === 'function') {
-      try { window.StreamerMode.onObsDisconnected(err); } catch (e) {}
-    }
-  }
-});
-window.CommentViewerObsClient = jimakuObsClient;
-
-function activateJimakuDirectMode() {
-  if (jimakuDirectStarted) return;
-  jimakuObsTransportMode = 'direct';
-  jimakuDirectStarted = true;
-  if (window.CommentViewerSharedHub && window.CommentViewerSharedHub.client === jimakuHubClient) {
-    window.CommentViewerSharedHub = null;
-  }
-  jimakuObsClient.connect();
-}
-
 function activateJimakuHubMode() {
   if (jimakuHubStarted) return;
   const hubApi = window.OBSWidgetsHubClient;
   if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
-    activateJimakuDirectMode();
+    try {
+      console.error('[CommentViewer] OBSWidgetsHubClient is not loaded; OBS Hub connection is unavailable.');
+    } catch (_) {}
     return;
   }
-  jimakuObsTransportMode = 'hub';
   jimakuHubStarted = true;
   const hc = hubApi.createObsHubClient({
     events: ['scene_changed', 'scene_list_changed', 'stream_state_changed', 'custom_event'],
     onSnapshot: (snap) => {
-      if (jimakuHubClient !== hc || jimakuObsTransportMode !== 'hub') return;
+      if (jimakuHubClient !== hc) return;
       jimakuLastSnapshot = snap;
       const ui = typeof hc.getUiState === 'function' ? hc.getUiState() : null;
       jimakuHubConnected = Boolean(ui ? ui.hubConnected : (snap && snap.state === 'connected'));
       emitSharedHubListener('onSnapshot', snap);
     },
     onStateChange: (nextState, meta) => {
-      if (jimakuHubClient !== hc || jimakuObsTransportMode !== 'hub') return;
+      if (jimakuHubClient !== hc) return;
       const ui = typeof hc.getUiState === 'function' ? hc.getUiState() : null;
       jimakuHubConnected = Boolean(nextState === 'connected' && (!ui || ui.transportConnected !== false));
       emitSharedHubListener('onStateChange', nextState, meta);
     },
     onUiStateChange: (ui) => {
-      if (jimakuHubClient !== hc || jimakuObsTransportMode !== 'hub') return;
+      if (jimakuHubClient !== hc) return;
       jimakuHubConnected = Boolean(ui && ui.hubConnected);
       emitSharedHubListener('onUiStateChange', ui);
     },
     onSceneChanged: (data) => {
-      if (jimakuHubClient !== hc || jimakuObsTransportMode !== 'hub') return;
+      if (jimakuHubClient !== hc) return;
       emitSharedHubListener('onSceneChanged', data);
     },
     onSceneListChanged: (data) => {
-      if (jimakuHubClient !== hc || jimakuObsTransportMode !== 'hub') return;
+      if (jimakuHubClient !== hc) return;
       emitSharedHubListener('onSceneListChanged', data);
     },
     onStreamStateChanged: (data) => {
-      if (jimakuHubClient !== hc || jimakuObsTransportMode !== 'hub') return;
+      if (jimakuHubClient !== hc) return;
       emitSharedHubListener('onStreamStateChanged', data);
     },
     onCustomEvent: (eventData, meta) => {
-      if (jimakuHubClient !== hc || jimakuObsTransportMode !== 'hub') return;
+      if (jimakuHubClient !== hc) return;
       handleJimakuCustomEvent(eventData);
       emitSharedHubListener('onCustomEvent', eventData, meta);
     },
@@ -798,7 +750,7 @@ function activateJimakuHubMode() {
       const reason = (info && info.reason) || 'unknown';
       const detail = info && info.message ? `: ${info.message}` : '';
       try {
-        console.warn(`[CommentViewer] OBS Hub fallback (${reason})${detail}`);
+        console.error(`[CommentViewer] OBS Hub unavailable (${reason})${detail}`);
       } catch (_) {}
       if (info && info.recoverable === false) {
         if (jimakuHubClient === hc) {
@@ -808,7 +760,6 @@ function activateJimakuHubMode() {
           jimakuLastSnapshot = null;
         }
         emitSharedHubListener('onFallback', info);
-        activateJimakuDirectMode();
       } else {
         emitSharedHubListener('onFallback', info);
       }
@@ -822,7 +773,6 @@ function activateJimakuHubMode() {
   ) {
     jimakuBeforeUnloadRegistered = true;
     window.addEventListener('beforeunload', () => {
-      jimakuObsTransportInitEpoch += 1;
       if (jimakuHubClient && typeof jimakuHubClient.disconnect === 'function') {
         try { jimakuHubClient.disconnect(); } catch (e) {}
       }
@@ -837,7 +787,7 @@ function activateJimakuHubMode() {
   }
   window.CommentViewerSharedHub = {
     client: hc,
-    isActive: () => Boolean(jimakuObsTransportMode === 'hub' && jimakuHubClient === hc),
+    isActive: () => Boolean(jimakuHubClient === hc),
     getLastSnapshot: () => jimakuLastSnapshot,
     subscribe: (handlers) => {
       if (!handlers || typeof handlers !== 'object') return () => {};
@@ -851,37 +801,7 @@ function activateJimakuHubMode() {
 }
 
 (function initJimakuObsTransport() {
-  const hubApi = window.OBSWidgetsHubClient;
-  const hasHubClient = Boolean(
-    hubApi &&
-    typeof hubApi.createObsHubClient === 'function' &&
-    typeof hubApi.resolveObsHubEnabled === 'function'
-  );
-  const explicitHubOptIn = hasHubClient ? hubApi.resolveObsHubEnabled({ defaultEnabled: null }) : false;
-  const env = window.OBSWidgetsEnv || {};
-
-  if (!hasHubClient || explicitHubOptIn === false) {
-    activateJimakuDirectMode();
-  } else if (explicitHubOptIn === true) {
-    activateJimakuHubMode();
-  } else if (env.configReady && typeof env.configReady.then === 'function') {
-    const initEpoch = ++jimakuObsTransportInitEpoch;
-    env.configReady
-      .then((sData) => {
-        if (initEpoch !== jimakuObsTransportInitEpoch) return;
-        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
-          activateJimakuHubMode();
-        } else {
-          activateJimakuDirectMode();
-        }
-      })
-      .catch(() => {
-        if (initEpoch !== jimakuObsTransportInitEpoch) return;
-        activateJimakuHubMode();
-      });
-  } else {
-    activateJimakuHubMode();
-  }
+  activateJimakuHubMode();
 })();
 
 function normalizeJimakuLang(rawCode) {

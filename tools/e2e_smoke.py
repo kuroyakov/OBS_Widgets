@@ -68,7 +68,7 @@ CONSOLE_ERROR_ALLOWLIST = {
     "obs-widgets": [
         (
             re.compile(r"Failed to load resource: net::ERR_FAILED"),
-            "外部 Google Fonts / CDN (obs-websocket-js) リクエストをテスト側で意図的に遮断しているため",
+            "外部 Google Fonts / CDN (KeyboardVisualizer/keyboard.html の obs-websocket-js 等) リクエストをテスト側で意図的に遮断しているため",
         ),
         (
             re.compile(r"Failed to load resource: net::ERR_CONNECTION_REFUSED"),
@@ -81,7 +81,7 @@ CONSOLE_ERROR_ALLOWLIST = {
     ],
 }
 
-# ローカル file:// / localhost リソースの読み込み失敗許容リスト
+# ローカル localhost リソースの読み込み失敗許容リスト
 LOCAL_RESOURCE_FAILURE_ALLOWLIST = {
     "endroll": [
         (

@@ -695,6 +695,13 @@ function createTickerHarness(opts = {}) {
     BroadcastChannel: class { constructor() {} close() {} },
     addEventListener: () => {},
     OBSWidgetsEnv: envObj,
+    OBSWidgetsHubClient: {
+      createObsHubClient: (cfg) => {
+        obsListeners.CurrentProgramSceneChanged = (d) => cfg.onSceneChanged({ scene_name: d && d.sceneName });
+        onConnectedFn = () => cfg.onSnapshot({ ok: true, state: 'connected', current_program_scene: 'Starting' });
+        return { connect() {}, disconnect() {} };
+      },
+    },
     OBSWidgetsClient: {
       createManagedObsClient: (cfg) => {
         cfg.setupListeners(obsMock);
@@ -911,13 +918,9 @@ function createTickerHarness(opts = {}) {
     'stale syncServerTicker response must not roll back scene ticker'
   );
 
-  // 4. T1 (Round 1 Fix 3): onConnected が GetCurrentProgramScene 待ち中に syncServerTicker が
-  // current_ticker を反映した場合、tickerTextEpoch が進み onConnected がサーバー文面を上書きしない
-  let resolveGetScene = null;
+  // 4. T1 (Round 1 Fix 3): Hub onSnapshot が env.configReady 待ち中に syncServerTicker が
+  // current_ticker を反映した場合、tickerTextEpoch が進み onSnapshot がサーバー文面を上書きしない
   const h4 = createTickerHarness({
-    getCurrentSceneImpl: () => new Promise((resolve) => {
-      resolveGetScene = () => resolve({ currentProgramSceneName: 'Starting' });
-    }),
     authFetchImpl: async () => ({
       ok: true,
       status: 200,
@@ -928,18 +931,18 @@ function createTickerHarness(opts = {}) {
       }),
     }),
   });
-  h4.resolveConfigReady(null);
   const onConnPromise = h4.triggerOnConnected();
   await new Promise((r) => setTimeout(r, 10));
-  // GetCurrentProgramScene 解決前に syncServerTicker が完了してサーバー文面を反映
+  // configReady 解決前に syncServerTicker が完了してサーバー文面を反映
   await h4.runSync();
   assert.ok(h4.item.textContent.includes('離席中です（サーバー優先）'));
-  // 直後に onConnected の GetCurrentProgramScene が返っても上書きされない
-  resolveGetScene();
+  // 直後に configReady が解決して onSnapshot が続行しても上書きされない
+  h4.resolveConfigReady(null);
   await onConnPromise;
+  await new Promise((r) => setTimeout(r, 10));
   assert.ok(
     h4.item.textContent.includes('離席中です（サーバー優先）'),
-    'onConnected must not overwrite current_ticker applied by syncServerTicker'
+    'onSnapshot must not overwrite current_ticker applied by syncServerTicker'
   );
 
   // 5. T1 (Round 1 Fix 3): syncServerTicker が設定適用後に遅れて解決した env.configReady が設定を上書きしない

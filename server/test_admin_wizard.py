@@ -1595,7 +1595,6 @@ function makeSandbox(fetchFn, opts = {}) {
     'btn-ticker-add-preset', 'btn-ticker-save-presets', 'ticker-presets-list',
     'common-obs-card', 'common-obs-names-card', 'common-basic-card',
     'common-obs-port', 'common-obs-password', 'common-obs-pw-status',
-    'common-obs-hub-enabled',
     'common-obs-audio-desktop', 'common-obs-media-bgm',
     'common-obs-filter-bgm-fade-in', 'common-obs-filter-bgm-fade-out',
     'common-streamer-name', 'common-channel-name', 'common-youtube-handle',
@@ -2279,12 +2278,11 @@ sb.emitWin('hashchange');
 assert.strictEqual(sb.byId['tab-integrations'].hidden, false, '#integrations hash should activate integrations tab');
 """)
 
-    def test_common_obs_names_and_obs_hub_toggle(self):
+    def test_common_obs_names_and_hub_toggle_removed(self):
         html_path = os.path.join(REPO_ROOT, "Admin", "index.html")
         with open(html_path, "r", encoding="utf-8") as f:
             html = f.read()
         for dom_id in (
-            "common-obs-hub-enabled",
             "common-obs-names-card",
             "common-obs-audio-desktop",
             "common-obs-media-bgm",
@@ -2293,11 +2291,11 @@ assert.strictEqual(sb.byId['tab-integrations'].hidden, false, '#integrations has
             "btn-common-obs-names-save",
         ):
             self.assertIn(f'id="{dom_id}"', html)
-        self.assertIn("既定 ON", html)
-        self.assertIn("?obs_hub=0", html)
+        self.assertNotIn('id="common-obs-hub-enabled"', html)
+        self.assertNotIn("?obs_hub=0", html)
 
         self._run_admin_script(r"""
-// Part 1: Normal load, diff save, empty reset, obs_hub_enabled strict bool toggle
+// Part 1: Normal load, diff save, empty reset (obs_hub_enabled toggle removed in Phase 3)
 const saves = [];
 const sb = makeSandbox(async (url, opts) => {
   if (url === '/api/twitch/save-config') {
@@ -2308,7 +2306,6 @@ const sb = makeSandbox(async (url, opts) => {
   if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
   return { ok: true, status: 200, json: async () => defaultCfg({
     obs_ws_port: 4455,
-    obs_hub_enabled: false,
     obs_audio_sources: { desktop: 'MyDesktop', keyboardVisualizer: 'KeepKB' },
     obs_media_sources: { bgm: 'MyBGM', intro: 'KeepIntro' },
     obs_filter_names: { bgmFadeIn: 'MyIn', bgmFadeOut: 'MyOut', introMove: 'KeepMove' },
@@ -2317,7 +2314,6 @@ const sb = makeSandbox(async (url, opts) => {
 vm.runInNewContext(code, sb, { filename: jsPath });
 await flush();
 
-assert.strictEqual(sb.byId['common-obs-hub-enabled'].checked, false);
 assert.strictEqual(sb.byId['common-obs-audio-desktop'].value, 'MyDesktop');
 assert.strictEqual(sb.byId['common-obs-media-bgm'].value, 'MyBGM');
 assert.strictEqual(sb.byId['common-obs-filter-bgm-fade-in'].value, 'MyIn');
@@ -2351,25 +2347,11 @@ sb.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(saves.length, 2);
 
-// Toggle obs_hub_enabled ON and save via #btn-common-obs-save
-sb.byId['common-obs-hub-enabled'].checked = true;
+// #btn-common-obs-save does not send obs_hub_enabled
 sb.byId['btn-common-obs-save'].click();
 await flush();
 assert.strictEqual(saves.length, 3);
-assert.deepStrictEqual(saves[2], { obs_ws_port: 4455, obs_hub_enabled: true });
-
-// Unchanged obs_hub_enabled -> omitted on subsequent #btn-common-obs-save
-sb.byId['btn-common-obs-save'].click();
-await flush();
-assert.strictEqual(saves.length, 4);
-assert.deepStrictEqual(saves[3], { obs_ws_port: 4455 });
-
-// Toggle obs_hub_enabled OFF via #btn-common-save
-sb.byId['common-obs-hub-enabled'].checked = false;
-sb.byId['btn-common-save'].click();
-await flush();
-assert.strictEqual(saves.length, 5);
-assert.deepStrictEqual(saves[4], { obs_hub_enabled: false });
+assert.deepStrictEqual(saves[2], { obs_ws_port: 4455 });
 
 // Part 2: LAN unauthenticated (obs_* maps omitted/undefined) must not throw and defaults to empty strings
 const sbLan = makeSandbox(async (url) => {
@@ -2378,7 +2360,6 @@ const sbLan = makeSandbox(async (url) => {
   return { ok: true, status: 200, json: async () => ({
     config_status: { status: 'ok' },
     obs_ws_port: 4455,
-    obs_hub_enabled: false,
   }) };
 });
 vm.runInNewContext(code, sbLan, { filename: jsPath });
@@ -2387,7 +2368,6 @@ assert.strictEqual(sbLan.byId['common-obs-audio-desktop'].value, '');
 assert.strictEqual(sbLan.byId['common-obs-media-bgm'].value, '');
 assert.strictEqual(sbLan.byId['common-obs-filter-bgm-fade-in'].value, '');
 assert.strictEqual(sbLan.byId['common-obs-filter-bgm-fade-out'].value, '');
-assert.strictEqual(sbLan.byId['common-obs-hub-enabled'].checked, false);
 
 // Part 3: Server unavailable blocks #btn-common-obs-names-save; focus recovery restores values
 let down = true;
@@ -2401,7 +2381,6 @@ const sbRec = makeSandbox(async (url, opts) => {
   if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
   if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
   return { ok: true, status: 200, json: async () => defaultCfg({
-    obs_hub_enabled: true,
     obs_audio_sources: { desktop: 'RecDesktop' },
     obs_media_sources: { bgm: 'RecBGM' },
     obs_filter_names: { bgmFadeIn: 'RecIn', bgmFadeOut: 'RecOut' },
@@ -2416,7 +2395,6 @@ assert.strictEqual(recSaves.length, 0, 'server unavailable must block obs names 
 down = false;
 sbRec.emitWin('focus');
 await flush();
-assert.strictEqual(sbRec.byId['common-obs-hub-enabled'].checked, true);
 assert.strictEqual(sbRec.byId['common-obs-audio-desktop'].value, 'RecDesktop');
 assert.strictEqual(sbRec.byId['common-obs-media-bgm'].value, 'RecBGM');
 assert.strictEqual(sbRec.byId['common-obs-filter-bgm-fade-in'].value, 'RecIn');

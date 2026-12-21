@@ -12,7 +12,8 @@ iPad の Safari やブラウザから OBS の映像ソースをキャプチャ�
 
 ```mermaid
 flowchart LR
-  Pad["iPad / ブラウザ<br/>ChatCanvas/pad.html?mode=annotate<br/>(WebCanvas/pad.html から自動リダイレクト)"] -->|"HTTPS :8443 (/obs-ws)<br/>または OBS WebSocket :4455"| OBS["OBS Studio<br/>(obs-websocket:4455)"]
+  Pad["iPad / ブラウザ<br/>ChatCanvas/pad.html?mode=annotate<br/>(WebCanvas/pad.html から自動リダイレクト)"] -->|"HTTPS :8443 (/api/obs/hub/ws)<br/>または HTTP :8080"| Hub["OBS Hub<br/>(server.py)"]
+  Hub -->|"obs-websocket:4455"| OBS["OBS Studio<br/>(obs-websocket:4455)"]
   OBS -->|"BroadcastCustomEvent"| Overlay["WebCanvas/overlay.html<br/>(OBS ブラウザソース 1920x1080)"]
 ```
 
@@ -23,7 +24,7 @@ flowchart LR
 ### 1. OBS WebSocket を有効にし、パスワードを設定する
 
 1. OBS Studio の **「ツール → WebSocket サーバー設定」** で WebSocket サーバーを有効にします（既定ポート `4455`）。
-   - **セキュリティ注意**: iPad 等から LAN 経由（HTTPS ポート `8443` / `/obs-ws` トンネル）で利用する場合は、**OBS 側でパスワード認証を必ず有効**にし、ポート `8443` をインターネット側へ公開せず自宅 LAN 内のみで使用してください。
+   - **セキュリティ注意**: iPad 等から LAN 経由（HTTPS ポート `8443` / OBS Hub）で利用する場合は、**OBS 側でパスワード認証を必ず有効**にし、ポート `8443` をインターネット側へ公開せず自宅 LAN 内のみで使用してください。
 2. 設定したパスワードを `data/twitch_config.json` の `obs_password` に保存します（`/api/config` 経由で自動反映されます。旧 `shared/env-config.local.js` の手動編集は不要です）。
 
 ### 2. 利用パターンに合わせて起動・配置する
@@ -80,10 +81,10 @@ WebCanvas/
 │   └── overlay.css    # OBS 透過オーバーレイ用スタイル
 └── js/
     ├── shapes.js      # 矢印（先端突き抜け防止）・矩形・楕円の共通 Canvas 描画関数
-    └── overlay.js     # OBS 側 BroadcastCustomEvent 受信＆リアルタイム描画 (shared/obs-client.js 使用)
+    └── overlay.js     # OBS Hub 経由 BroadcastCustomEvent 受信＆リアルタイム描画 (shared/obs-hub-client.js 使用)
 ```
 
 ### 動作の仕組み
 
-- `WebCanvas/pad.html` へのアクセスはサーバー（HTTP 302）およびページ内のリダイレクトにより統合版 `ChatCanvas/pad.html?mode=annotate` へ誘導されます。HTTPS で開かれた統合版編集画面は `shared/env-config.js` により混合コンテンツ回避のため `wss://<host>:8443/obs-ws` トンネル経由で OBS WebSocket へ接続し、描画データを `BroadcastCustomEvent` で `overlay.html` へ配信します。
-- `overlay.html` は `shared/obs-client.js` で OBS WebSocket に常時接続し、受信した描画命令を 1920×1080 透過キャンバスへ即座に反映します。
+- `WebCanvas/pad.html` へのアクセスはサーバー（HTTP 302）およびページ内のリダイレクトにより統合版 `ChatCanvas/pad.html?mode=annotate` へ誘導されます。編集画面は `shared/obs-hub-client.js`（`/api/obs/hub/ws`・`POST /api/obs/hub/command`・`POST /api/obs/screenshot`）経由で OBS Hub と連携し、描画データを `BroadcastCustomEvent` で `overlay.html` へ配信します（Phase 3 で旧 `/obs-ws` トンネルは廃止されました）。
+- `overlay.html` は `shared/obs-hub-client.js` で OBS Hub に常時接続し、受信した描画命令を 1920×1080 透過キャンバスへ即座に反映します。

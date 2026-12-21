@@ -8,8 +8,8 @@
  *   - 単調増加する世代カウンタ (stateEpoch) と (seq, updated_at) 複合キーにより、
  *     古い同期結果・古い画像読み込み完了・再起動後の同一 seq 衝突による上書きを防ぐ。
  *
- * レイヤー 2 (z-index: 2): OBS WebSocket (BroadcastCustomEvent) による 1920x1080 注記キャンバス。
- *   - CDN (obs-websocket-js) 遮断・OBS 未接続・認証失敗時は無害に無効化し、
+ * レイヤー 2 (z-index: 2): OBS Hub (BroadcastCustomEvent) による 1920x1080 注記キャンバス。
+ *   - Hub 未接続・認証失敗時は無害に無効化し、
  *     レイヤー 1 の SSE 共有画像および Fail-Closed 動作へ一切影響を与えない。
  */
 (() => {
@@ -247,12 +247,10 @@
   }
 
   /* ========================================================
-   * Layer 2: OBS WebSocket 注記レイヤー（完全障害分離・Phase 2a Hub 既定 ON）
+   * Layer 2: OBS Hub 注記レイヤー（完全障害分離・Issue #211 Phase 3: Hub 専任）
    * ======================================================== */
   let obsClient = null;
-  let directClientStarted = false;
   let hubClientStarted = false;
-  let obsTransportInitEpoch = 0;
 
   function initAnnotationLayer() {
     try {
@@ -273,28 +271,13 @@
         } catch (_) {}
       };
 
-      const startDirectObsClient = () => {
-        if (directClientStarted) return;
-        // CDN 遮断等で OBSWebSocket または OBSWidgetsClient が利用不可なら無害に無効化
-        if (typeof window.OBSWebSocket !== 'function') return;
-        if (!window.OBSWidgetsClient || typeof window.OBSWidgetsClient.createManagedObsClient !== 'function') return;
-        directClientStarted = true;
-        obsClient = window.OBSWidgetsClient.createManagedObsClient({
-          reconnectDelayMs: 3000,
-          setupListeners: (obs) => {
-            obs.on('CustomEvent', handleCustomEvent);
-          }
-        });
-        if (obsClient && typeof obsClient.connect === 'function') {
-          obsClient.connect();
-        }
-      };
-
       const startHubObsClient = () => {
         if (hubClientStarted) return;
         const hubApi = window.OBSWidgetsHubClient;
         if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
-          startDirectObsClient();
+          try {
+            console.error('[ChatCanvas] OBSWidgetsHubClient is not loaded; annotation layer is disabled.');
+          } catch (_) {}
           return;
         }
         hubClientStarted = true;
@@ -307,12 +290,11 @@
             const reason = (info && info.reason) || 'unknown';
             const detail = info && info.message ? `: ${info.message}` : '';
             try {
-              console.warn(`[ChatCanvas] OBS Hub fallback (${reason})${detail}`);
+              console.error(`[ChatCanvas] OBS Hub unavailable (${reason})${detail}`);
             } catch (_) {}
             if (info && info.recoverable === false) {
               hubClient.disconnect();
               if (obsClient === hubClient) obsClient = null;
-              startDirectObsClient();
             }
           }
         });
@@ -320,37 +302,7 @@
         hubClient.connect();
       };
 
-      const hubApi = window.OBSWidgetsHubClient;
-      const hasHubClient = Boolean(
-        hubApi &&
-        typeof hubApi.createObsHubClient === 'function' &&
-        typeof hubApi.resolveObsHubEnabled === 'function'
-      );
-      const explicitHubOptIn = hasHubClient ? hubApi.resolveObsHubEnabled({ defaultEnabled: null }) : false;
-      const env = window.OBSWidgetsEnv || {};
-
-      if (!hasHubClient || explicitHubOptIn === false) {
-        startDirectObsClient();
-      } else if (explicitHubOptIn === true) {
-        startHubObsClient();
-      } else if (env.configReady && typeof env.configReady.then === 'function') {
-        const initEpoch = ++obsTransportInitEpoch;
-        env.configReady
-          .then((sData) => {
-            if (initEpoch !== obsTransportInitEpoch) return;
-            if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
-              startHubObsClient();
-            } else {
-              startDirectObsClient();
-            }
-          })
-          .catch(() => {
-            if (initEpoch !== obsTransportInitEpoch) return;
-            startHubObsClient();
-          });
-      } else {
-        startHubObsClient();
-      }
+      startHubObsClient();
     } catch (_) {
       // 注記レイヤー初期化失敗時は共有画像レイヤーへ影響させず黙って無効化する
       obsClient = null;
@@ -358,7 +310,6 @@
   }
 
   window.addEventListener('beforeunload', () => {
-    obsTransportInitEpoch += 1;
     closeStream();
     revokeCurrentUrl();
     if (obsClient && typeof obsClient.disconnect === 'function') {

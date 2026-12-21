@@ -317,13 +317,9 @@ const OBS_CONFIG = {
     chordMode: 'pops',
     keySignature: 0
   };
-  let obsInstance = null;
-  let directClient = null;
   let hubClient = null;
   let hubConnected = false;
-  let directClientStarted = false;
   let hubClientStarted = false;
-  let obsTransportInitEpoch = 0;
 
   // 表示状態の送出と制御の受信で共有する BroadcastChannel (同一ブラウザ検証用)。
   // keyboard.js の midiBroadcastChannel と同じ方式で、送受信に同一インスタンスを
@@ -365,10 +361,6 @@ const OBS_CONFIG = {
     const payload = Object.assign({ type: 'KEYBOARD_DISPLAY_STATE' }, displaySettings);
     if (hubClient && hubConnected && typeof hubClient.sendCommand === 'function') {
       hubClient.sendCommand('BroadcastCustomEvent', {
-        eventData: payload
-      }).catch(() => {});
-    } else if (obsInstance) {
-      obsInstance.call('BroadcastCustomEvent', {
         eventData: payload
       }).catch(() => {});
     }
@@ -496,36 +488,15 @@ const OBS_CONFIG = {
   }
 
   /* ========================================================
-   * 1. OBS WebSocket / Hub 連携 (Phase 2a 既定 ON・?obs_hub=0 切り戻し対応)
+   * 1. OBS Hub 連携 (Issue #211 Phase 3: Hub 専任)
    * ======================================================== */
-  function startDirectObsClient() {
-    if (directClientStarted) return;
-    if (!window.OBSWidgetsClient || typeof window.OBSWidgetsClient.createManagedObsClient !== 'function') {
-      return;
-    }
-    directClientStarted = true;
-    directClient = window.OBSWidgetsClient.createManagedObsClient({
-      reconnectDelayMs: 3000,
-      setupListeners: (obs) => {
-        obs.on('CustomEvent', handleCustomEvent);
-      },
-      onConnected: (instance) => {
-        obsInstance = instance;
-        broadcastDisplayState();
-      },
-      onDisconnected: () => {
-        obsInstance = null;
-        allNotesOff();
-      }
-    });
-    directClient.connect();
-  }
-
   function startHubObsClient() {
     if (hubClientStarted) return;
     const hubApi = window.OBSWidgetsHubClient;
     if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
-      startDirectObsClient();
+      try {
+        console.error('[KeyboardVisualizer] OBSWidgetsHubClient is not loaded; OBS Hub connection is unavailable.');
+      } catch (_) {}
       return;
     }
     hubClientStarted = true;
@@ -568,14 +539,13 @@ const OBS_CONFIG = {
         const reason = (info && info.reason) || 'unknown';
         const detail = info && info.message ? `: ${info.message}` : '';
         try {
-          console.warn(`[KeyboardVisualizer] OBS Hub fallback (${reason})${detail}`);
+          console.error(`[KeyboardVisualizer] OBS Hub unavailable (${reason})${detail}`);
         } catch (_) {}
         if (info && info.recoverable === false) {
           client.disconnect();
           if (hubClient === client) hubClient = null;
           hubConnected = false;
           allNotesOff();
-          startDirectObsClient();
         }
       }
     });
@@ -583,46 +553,12 @@ const OBS_CONFIG = {
     client.connect();
   }
 
-  const hubApi = window.OBSWidgetsHubClient;
-  const hasHubClient = Boolean(
-    hubApi &&
-    typeof hubApi.createObsHubClient === 'function' &&
-    typeof hubApi.resolveObsHubEnabled === 'function'
-  );
-  const explicitHubOptIn = hasHubClient ? hubApi.resolveObsHubEnabled({ defaultEnabled: null }) : false;
-  const env = window.OBSWidgetsEnv || {};
-
-  if (!hasHubClient || explicitHubOptIn === false) {
-    startDirectObsClient();
-  } else if (explicitHubOptIn === true) {
-    startHubObsClient();
-  } else if (env.configReady && typeof env.configReady.then === 'function') {
-    const initEpoch = ++obsTransportInitEpoch;
-    env.configReady
-      .then((sData) => {
-        if (initEpoch !== obsTransportInitEpoch) return;
-        if (hubApi.resolveObsHubEnabled({ serverConfig: sData, defaultEnabled: true })) {
-          startHubObsClient();
-        } else {
-          startDirectObsClient();
-        }
-      })
-      .catch(() => {
-        if (initEpoch !== obsTransportInitEpoch) return;
-        startHubObsClient();
-      });
-  } else {
-    startHubObsClient();
-  }
+  startHubObsClient();
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('beforeunload', () => {
-      obsTransportInitEpoch += 1;
       if (hubClient && typeof hubClient.disconnect === 'function') {
         try { hubClient.disconnect(); } catch (_) {}
-      }
-      if (directClient && typeof directClient.disconnect === 'function') {
-        try { directClient.disconnect(); } catch (_) {}
       }
     });
   }

@@ -151,7 +151,7 @@ test('ChatCanvas/overlay: Hub mode works without window.OBSWebSocket, ?obs_hub=0
   for (const fn of winListeners.get('beforeunload') || []) fn();
   assert.equal(hubEs.closed, true);
 
-  // ?obs_hub=0 で直接接続経路へ切り戻し（OBSWebSocket 有りなら direct 接続）
+  // Phase 3: ?obs_hub=0 は無害に無視され、常に Hub 接続（直接接続しない）
   MockEventSource.instances = [];
   let rollbackDirect = 0;
   sandbox.location.search = '?obs_hub=0';
@@ -160,8 +160,8 @@ test('ChatCanvas/overlay: Hub mode works without window.OBSWebSocket, ?obs_hub=0
     createManagedObsClient: () => ({ connect: () => { rollbackDirect += 1; }, disconnect() {} }),
   };
   vm.runInNewContext(CHATCANVAS_OVERLAY_CODE, sandbox, { filename: 'ChatCanvas/js/overlay.js' });
-  assert.equal(MockEventSource.instances.filter((es) => es.url.startsWith('/api/obs/hub/stream')).length, 0);
-  assert.equal(rollbackDirect, 1);
+  assert.equal(MockEventSource.instances.filter((es) => es.url.startsWith('/api/obs/hub/stream')).length, 1);
+  assert.equal(rollbackDirect, 0);
 });
 
 test('WebCanvas/overlay: Hub mode handles custom_event (draw_line/clear) and ?obs_hub=0 rolls back', async () => {
@@ -216,8 +216,8 @@ test('WebCanvas/overlay: Hub mode handles custom_event (draw_line/clear) and ?ob
   MockEventSource.instances = [];
   sandbox.location.search = '?obs_hub=0';
   vm.runInNewContext(WEBCANVAS_OVERLAY_CODE, sandbox, { filename: 'WebCanvas/js/overlay.js' });
-  assert.equal(MockEventSource.instances.length, 0);
-  assert.equal(directConnected, 1);
+  assert.equal(MockEventSource.instances.length, 1);
+  assert.equal(directConnected, 0);
 });
 
 test('KeyboardVisualizer/viewer: Hub mode broadcasts display state via command API + BroadcastChannel and clears notes on disconnect', async () => {
@@ -289,7 +289,7 @@ test('KeyboardVisualizer/viewer: Hub mode broadcasts display state via command A
   es.emit('connection_state', { epoch: 2, seq: 1, state: 'reconnecting', error: null });
   assert.equal(c4.classList.contains('active'), false);
 
-  // ?obs_hub=0 切り戻し (別 VM コンテキストで const OBS_CONFIG 再宣言を回避)
+  // Phase 3: ?obs_hub=0 は無害に無視され、常に Hub 接続（別 VM コンテキストで const OBS_CONFIG 再宣言を回避）
   MockEventSource.instances = [];
   let rollbackDirect = 0;
   const rbSandbox = {
@@ -304,7 +304,7 @@ test('KeyboardVisualizer/viewer: Hub mode broadcasts display state via command A
     addEventListener: () => {},
     document: { getElementById: (id) => makeEl(id), createElement: () => makeEl('div') },
     location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', origin: 'http://localhost:8080', search: '?obs_hub=0' },
-    OBSWidgetsEnv: { configReady: Promise.resolve({ obs_hub_enabled: true }) },
+    OBSWidgetsEnv: { configReady: Promise.resolve({ obs_hub_enabled: false }) },
     OBSWidgetsClient: {
       createManagedObsClient: () => ({ connect: () => { rollbackDirect += 1; }, disconnect() {} }),
     },
@@ -313,8 +313,8 @@ test('KeyboardVisualizer/viewer: Hub mode broadcasts display state via command A
   rbSandbox.globalThis = rbSandbox;
   vm.runInNewContext(HUB_CLIENT_CODE, rbSandbox, { filename: 'shared/obs-hub-client.js' });
   vm.runInNewContext(KEYBOARD_VIEWER_CODE, rbSandbox, { filename: 'KeyboardVisualizer/js/viewer.js' });
-  assert.equal(MockEventSource.instances.length, 0);
-  assert.equal(rollbackDirect, 1);
+  assert.equal(MockEventSource.instances.length, 1);
+  assert.equal(rollbackDirect, 0);
 });
 
 test('Admin ticker live sync: updates live view without clobbering dirty/focused draft, polls only on active visible ticker tab, handles ST-3 epoch', async () => {

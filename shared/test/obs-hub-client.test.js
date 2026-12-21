@@ -569,7 +569,7 @@ test('Phase 2a: sendCommand handles success, errors, stale epoch discard, and in
   assert.equal(client.getUiState().inFlightCount, 0);
 });
 
-test('Phase 2a: resolveObsHubEnabled precedence and strict boolean handling (T3)', () => {
+test('Phase 3: resolveObsHubEnabled is removed from OBSWidgetsHubClient', () => {
   const { createObsHubClient: _unused, ...rest } = loadHubClient();
   const sandbox = {
     URLSearchParams,
@@ -583,19 +583,8 @@ test('Phase 2a: resolveObsHubEnabled precedence and strict boolean handling (T3)
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
-  const resolve = sandbox.OBSWidgetsHubClient.resolveObsHubEnabled;
-
-  assert.equal(resolve({ search: '?obs_hub=0', localEnv: { OBS_HUB_ENABLED: true }, serverConfig: { obs_hub_enabled: true } }), false);
-  assert.equal(resolve({ search: '?obs_hub=1', localEnv: { OBS_HUB_ENABLED: false }, serverConfig: { obs_hub_enabled: false } }), true);
-  assert.equal(resolve({ search: '', localEnv: { OBS_HUB_ENABLED: false }, serverConfig: { obs_hub_enabled: true } }), false);
-  assert.equal(resolve({ search: '', localEnv: { OBS_HUB_ENABLED: true }, serverConfig: { obs_hub_enabled: false } }), true);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: false } }), false);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: 'true' } }), false);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: 'false' } }), false);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: {} }), true);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: null }), true);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: { obs_hub_enabled: true } }), true);
-  assert.equal(resolve({ search: '', localEnv: {}, serverConfig: null, defaultEnabled: null }), null);
+  assert.equal(sandbox.OBSWidgetsHubClient.resolveObsHubEnabled, undefined);
+  assert.equal(typeof sandbox.OBSWidgetsHubClient.createObsHubClient, 'function');
   void _unused;
   void rest;
 });

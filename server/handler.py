@@ -49,7 +49,6 @@ from .config import (
     REQUIRED_SCOPES,
     CATEGORY_PRESETS,
     DEFAULT_COMMENT_VIEWER_SETTINGS,
-    OBS_WS_TUNNEL_PATH,
     OBS_WS_UPSTREAM_HOST,
     OBS_WS_UPSTREAM_PORT,
     CLIENT_WRITABLE_CONFIG_KEYS,
@@ -69,7 +68,6 @@ from .config import (
     DEFAULT_ENABLED_WIDGETS,
     DEFAULT_WIDGET_STYLES,
 )
-_DEFAULT_OBS_WS_UPSTREAM_PORT = OBS_WS_UPSTREAM_PORT
 
 try:
     from .obs_ws import (
@@ -1170,15 +1168,6 @@ def _is_migrated_segment(segment):
     lower = segment.lower()
     return lower.endswith(".migrated") or ".migrated-" in lower
 
-# /obs-ws トンネル保護設定 (Issue #52 / #197 観測メトリクス)
-OBS_WS_MAX_TUNNELS = 6
-OBS_WS_IDLE_TIMEOUT = 300
-OBS_WS_SOCKET_TIMEOUT = 30
-_OBS_WS_TUNNEL_SEMAPHORE = threading.Semaphore(OBS_WS_MAX_TUNNELS)
-_OBS_WS_TUNNEL_METRICS_LOCK = threading.Lock()
-_obs_ws_tunnel_active = 0
-_obs_ws_tunnel_rejected = 0
-
 # OBS Hub WebSocket 配信設定 (Issue #197)
 _OBS_HUB_WS_AUTH_TIMEOUT_SEC = 3.0
 _OBS_HUB_WS_MAX_MISSED_PONGS = 2
@@ -1196,16 +1185,6 @@ _config_request_metrics = {
     "max_duration_ms": 0.0,
     "last_error_at": None,
 }
-
-
-def get_obs_ws_tunnel_metrics():
-    """/obs-ws トンネルの同時接続数・上限・拒否数をスレッドセーフに返す。"""
-    with _OBS_WS_TUNNEL_METRICS_LOCK:
-        return {
-            "active": _obs_ws_tunnel_active,
-            "limit": OBS_WS_MAX_TUNNELS,
-            "rejected": _obs_ws_tunnel_rejected,
-        }
 
 
 def _record_config_request_metric(duration_ms, *, is_error=False):
@@ -1384,7 +1363,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         """
         if (
             isinstance(getattr(self, "connection", None), ssl.SSLSocket)
-            or getattr(self.server, "obs_ws_tunnel_enabled", False)
+            or getattr(self.server, "is_tls_server", False)
         ):
             return True
         raw_host = (self.headers.get("Host") or "").strip().lower()
@@ -1447,7 +1426,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "https"
             if (
                 isinstance(getattr(self, "connection", None), ssl.SSLSocket)
-                or getattr(self.server, "obs_ws_tunnel_enabled", False)
+                or getattr(self.server, "is_tls_server", False)
             )
             else "http"
         )
@@ -1520,153 +1499,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             },
             409,
         )
-
-    def _is_valid_obs_ws_origin(self):
-        """/obs-ws トンネル接続時の Origin を厳密に検証する (Issue #52 / #98)。
-
-        CORS 用の _origin_is_allowed() とは異なり、以下をすべて満たす場合のみ許可する:
-        1. Origin ヘッダ必須（未指定・空文字・"null" は拒否）
-        2. スキームが https のみ
-        3. ポートが自サーバーの待受ポートと一致（明示なし時は 443）
-        4. ホストが localhost / *.local / ループバック・プライベート・リンクローカル IP のいずれか
-        5. Origin がリクエスト先 (https + Host ヘッダ) と同一オリジンであること (_is_same_request_origin による照合、Issue #98)
-        """
-        origin = (self.headers.get("Origin") or "").strip()
-        if not origin or origin.lower() == "null":
-            return False
-        if not self._is_same_request_origin(origin):
-            return False
-        try:
-            parsed = urllib.parse.urlparse(origin)
-            port = parsed.port
-        except ValueError:
-            return False
-        if parsed.scheme.lower() != "https":
-            return False
-        if (
-            parsed.username
-            or parsed.password
-            or parsed.path not in ("", "/")
-            or parsed.params
-            or parsed.query
-            or parsed.fragment
-        ):
-            return False
-        server_port = getattr(self.server, "server_port", None) or TLS_PORT
-        origin_port = port if port is not None else 443
-        if origin_port != server_port:
-            return False
-        host = (parsed.hostname or "").lower()
-        if not host:
-            return False
-        if host == "localhost":
-            return True
-        if host.endswith(".local") and len(host) > len(".local"):
-            return True
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            return False
-        return ip.is_loopback or ip.is_private or ip.is_link_local
-
-    def _handle_obs_ws_tunnel(self):
-        """wss://<host>:8443/obs-ws を OBS WebSocket (ws://127.0.0.1:4455) へ中継する (Issue #115 / #52)。
-
-        HTTPS ページから平文 ws:// への接続は混合コンテンツとしてブラウザに
-        遮断されるため、TLS の終端をこのサーバーが担い、WebSocket の
-        ハンドシェイクとフレームは一切解釈せずバイト列のまま双方向に流す。
-        OBS のパスワード認証もエンドツーエンドでそのまま効くので、
-        サーバーは資格情報を扱わない。中継中はこのハンドラのスレッドと
-        同時接続上限 (Issue #95 / #52) の枠を1つ占有し続ける。
-        """
-        if not self._is_valid_obs_ws_origin():
-            self.send_json({"error": "Forbidden"}, 403)
-            return
-        upgrade = (self.headers.get("Upgrade") or "").lower()
-        connection_hdr = (self.headers.get("Connection") or "").lower()
-        if "websocket" not in upgrade or "upgrade" not in connection_hdr:
-            self.send_json({"error": "WebSocket upgrade required"}, 400)
-            return
-        if not _OBS_WS_TUNNEL_SEMAPHORE.acquire(blocking=False):
-            global _obs_ws_tunnel_rejected
-            with _OBS_WS_TUNNEL_METRICS_LOCK:
-                _obs_ws_tunnel_rejected += 1
-            self.close_connection = True
-            self.send_json({"error": "Too many OBS WebSocket tunnels"}, 503)
-            return
-        global _obs_ws_tunnel_active
-        with _OBS_WS_TUNNEL_METRICS_LOCK:
-            _obs_ws_tunnel_active += 1
-        upstream = None
-        try:
-            upstream_port = OBS_WS_UPSTREAM_PORT
-            if upstream_port == _DEFAULT_OBS_WS_UPSTREAM_PORT:
-                cfg_port = load_twitch_config().get("obs_ws_port")
-                if isinstance(cfg_port, int) and not isinstance(cfg_port, bool) and 1 <= cfg_port <= 65535:
-                    upstream_port = cfg_port
-            try:
-                upstream = socket.create_connection(
-                    (OBS_WS_UPSTREAM_HOST, upstream_port), timeout=10
-                )
-            except OSError:
-                self.send_json({"error": "OBS WebSocket unreachable"}, 502)
-                return
-            # この接続は HTTP としてはここで終わり、以降は素通しの中継になる
-            self.close_connection = True
-            client = self.connection
-            try:
-                client.settimeout(OBS_WS_SOCKET_TIMEOUT)
-            except OSError:
-                pass
-            peer = self.client_address[0] if self.client_address else "?"
-            try:
-                head = [self.requestline]
-                head.extend(f"{key}: {value}" for key, value in self.headers.items())
-                upstream.sendall(
-                    ("\r\n".join(head) + "\r\n\r\n").encode("iso-8859-1", "replace")
-                )
-                print(f"[obs-ws] tunnel open from {peer}", flush=True)
-                sockets = [client, upstream]
-                last_activity = time.monotonic()
-                while True:
-                    remaining = OBS_WS_IDLE_TIMEOUT - (time.monotonic() - last_activity)
-                    if remaining <= 0:
-                        break
-                    readable, _, _ = select.select(sockets, [], [], min(30, remaining))
-                    # TLS の復号バッファ内に残っている分は select に見えないため補う
-                    if (
-                        isinstance(client, ssl.SSLSocket)
-                        and client.pending()
-                        and client not in readable
-                    ):
-                        readable = [*readable, client]
-                    if not readable:
-                        if time.monotonic() - last_activity >= OBS_WS_IDLE_TIMEOUT:
-                            break
-                        continue
-                    closed = False
-                    for src in readable:
-                        data = src.recv(65536)
-                        if not data:
-                            closed = True
-                            break
-                        last_activity = time.monotonic()
-                        (upstream if src is client else client).sendall(data)
-                    if closed:
-                        break
-            except OSError:
-                pass
-            finally:
-                print(f"[obs-ws] tunnel close from {peer}", flush=True)
-                if upstream is not None:
-                    try:
-                        upstream.close()
-                    except OSError:
-                        pass
-        finally:
-            with _OBS_WS_TUNNEL_METRICS_LOCK:
-                _obs_ws_tunnel_active = max(0, _obs_ws_tunnel_active - 1)
-            _OBS_WS_TUNNEL_SEMAPHORE.release()
 
     def _is_static_blocked(self, unquoted_path):
         # 静的ファイルガードの判定 (do_GET の 0-0 / 0-0B と do_HEAD で共用)。
@@ -1783,7 +1615,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         localhost からの GET/HEAD に空の JS スタブ (200) を返す (Issue #177)。
 
         Issue #153 以降、通常運用では shared/env-config.local.js は存在せず
-        /api/config から設定を取得する。各 HTML の file:// フォールバック用
+        /api/config から設定を取得する。各 HTML の任意ローカル上書き用
         <script src="../shared/env-config.local.js"> が 404 でコンソールエラーや
         E2E スモーク失敗を起こさないよう、ファイル不在時のみ 200 を返す。
         LAN クライアントは事前に _is_static_blocked() で 403 遮断済み。
@@ -1880,13 +1712,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         unquoted_path = urllib.parse.unquote(parsed.path)
 
-        # 0-T. OBS WebSocket トンネル (Issue #115)。TLS リスナーでのみ有効で、
-        #   それ以外のリスナーでは通常の 404 として扱う。
-        if unquoted_path == OBS_WS_TUNNEL_PATH:
-            if getattr(self.server, "obs_ws_tunnel_enabled", False):
-                self._handle_obs_ws_tunnel()
-            else:
-                self.send_json({"error": "Not Found"}, 404)
+        # 旧 /obs-ws トンネルは Phase 3 (Issue #211) で撤去済みのため、HTTP/TLS ともに明示的に 404 を返す
+        if unquoted_path == "/obs-ws":
+            self.send_json({"error": "Not Found"}, 404)
             return
 
         # 0-0. セキュリティ保護: 設定ファイル・秘密鍵・ログ・Python ソース等への直接HTTPアクセスを遮断
@@ -2025,11 +1853,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     "obs_password": self._visible_obs_password(config),
                     "obs_password_configured": bool(config.get("obs_password") or read_env_local_obs_password()),
                     "obs_ws_port": config.get("obs_ws_port", OBS_WS_UPSTREAM_PORT),
-                    "obs_hub_enabled": (
-                        config["obs_hub_enabled"]
-                        if isinstance(config.get("obs_hub_enabled"), bool)
-                        else (False if "obs_hub_enabled" in config else True)
-                    ),
                     "streamer_name": config.get("streamer_name", ""),
                     "pngtuber_source_name": config.get("pngtuber_source_name", ""),
                     "current_ticker": config.get("current_ticker", ""),
@@ -3120,7 +2943,6 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "OBS Hub is unavailable"}, 503)
                 return
             snap = _get_obs_hub_snapshot()
-            snap["obs_ws_tunnels"] = get_obs_ws_tunnel_metrics()
             snap["server"] = {
                 "http_slots": self._get_http_slot_metrics(),
                 "active_threads": threading.active_count(),

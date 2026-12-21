@@ -176,7 +176,7 @@ def render_release_notes(pkg, version, repo=None, prev_tag=None, target="HEAD"):
         win_zip_name = f"{tag}-win64.zip"
         install_steps = [
             f"1. 下部のアセットから、Windows (64-bit) をお使いの方は `{win_zip_name}`（Python 同梱）、"
-            f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、**固定フォルダ**（例: `C:\\OBS_Widgets\\`）へ展開してください（登録後はフォルダを移動しないでください）。",
+            f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、展開してください（展開場所は自由です。例: `C:\\OBS_Widgets\\`。登録後はフォルダを移動・リネームしないでください）。",
             "2. OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）を開いて、ダッシュボードの「はじめてガイド」に沿って設定します（Lua 導入 3 ステップの詳細は "
             f"{readme_ref} / {common_setup_ref} を参照）。",
             "3. アップデート時は OBS を終了してから旧フォルダの `data/` を新しい展開フォルダへコピーしてください。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
