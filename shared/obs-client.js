@@ -1,5 +1,7 @@
 /**
  * OBS WebSocket 安全接続ラッパー (/shared/obs-client.js)
+ * - 用途: KeyboardVisualizer/keyboard.html（20Hz InputVolumeMeters 専用直接接続）専用（Issue #211 Phase 3）
+ * - その他の移行済みウィジェットは shared/obs-hub-client.js（OBS Hub）を使用します
  * - パスワード未設定時の /api/config 自動解決フォールバック
  * - 再接続タイマーの多重起動防止（排他制御）
  * - 再接続ごとのイベントリスナー重複登録（メモリリーク）防止

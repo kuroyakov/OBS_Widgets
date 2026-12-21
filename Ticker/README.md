@@ -69,7 +69,7 @@ Ticker/
 
 ### 同期の仕組み
 
-- **OBS WebSocket / Hub（`shared/obs-hub-client.js` / `shared/obs-client.js`）**: Phase 2a 以降は既定 ON でサーバー側 OBS Hub（`GET /api/obs/hub/stream`、`authFetch` + `ReadableStream`）経由でシーン切替や `realm: 'obs-stream-ticker-v1'` の `UPDATE_TICKER` カスタムイベントを受信します。切り戻しが必要な場合は URL クエリ `?obs_hub=0`（個別ウィジェット単位）または `data/twitch_config.json` の `"obs_hub_enabled": false`（移行済み UI 一括）でサーバー再起動なしに旧 `shared/obs-client.js` 直接接続へ戻せます（`file://` や未認証・スクリプト未読込時も直接接続へ自動フォールバックします）。
+- **OBS Hub（`shared/obs-hub-client.js`）**: サーバー側 OBS Hub（WebSocket `GET /api/obs/hub/ws`、非対応環境では互換 SSE `GET /api/obs/hub/stream`）経由でシーン切替や `realm: 'obs-stream-ticker-v1'` の `UPDATE_TICKER` カスタムイベントを受信します（Phase 3 で旧直接接続・`?obs_hub=0`・`obs_hub_enabled` 切替仕様および `file://` 単独運用は廃止されました）。
 - **シーン連動**: `CurrentProgramSceneChanged` イベントを受けて対応するプリセット文面へ更新し、サーバー稼働時は `POST /api/twitch/save-config` へも保存します。
 - **サーバー永続化同期（任意・`GET /api/config`）**: 統合サーバー稼働時は `current_ticker`・`ticker_speed`・`ticker_presets`・`obs_scene_names`・`ticker_scene_map` を定期同期するため、管理画面でシーン連動設定を変更したあとも OBS ブラウザソースの再読込なしで追従します（サーバー未起動でも単体動作に影響しません）。
 - **`BroadcastChannel` ＆ `storage` イベント**: 同一ブラウザ内のカスタムドック等からは `BroadcastChannel('stream_ticker_broadcast_v1')` と `storage` イベントでも即時同期されます。

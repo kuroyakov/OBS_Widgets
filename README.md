@@ -105,11 +105,11 @@ python3 server.py
 - OBS 共通設定（パスワード・ポート・シーン名・ソース名・フィルタ名等）: 正本は `data/twitch_config.json` に一元保存され、各ウィジェットへ `GET /api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要。既存ファイルは初回起動時に `data/twitch_config.json` へ自動移行されます）。
 - **待ち受けポートの変更（既定 `8080` / TLS `8443` と競合する場合）**:
   - サーバー側: 環境変数 `OBS_WIDGETS_PORT`（HTTP）と `OBS_WIDGETS_TLS_PORT`（HTTPS）で変更できます（例: `OBS_WIDGETS_PORT=18080 python3 server.py`）。不正値（非数値・`1〜65535` 範囲外・TLS 有効時の HTTP と TLS の重複）を指定した場合はエラーを出して起動を中止します。
-  - サーバー経由（`http://localhost:<PORT>/...`）で開くウィジェットは接続先ポートを自動追従するため追加設定は不要です（`file://` 直接起動時のみ既定 `8080` へ接続します）。
+  - サーバー経由（`http://localhost:<PORT>/...`）で開くウィジェットは接続先ポートを自動追従するため追加設定は不要です（`file://` 単独起動は非サポートです）。
   - Chrome 拡張 `jimakuChan-auto-lang`: `chrome://extensions` から対象拡張機能の「拡張機能のオプション」を開き、統合サーバーのポート番号を変更・保存してください（既定値 `8080`）。
   - **ポート `8080` 固定の制約（YouTube OAuth 認可）**: YouTube Live 枠作成 API の Google OAuth 2.0 認可リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback`（ポート `8080`）固定です。`OBS_WIDGETS_PORT` を `8080` 以外に変更している場合は `/api/youtube/auth` / `/api/youtube/callback` による YouTube 認可は利用できず、管理画面の YouTube 連携箇所にも警告が表示されます。YouTube 認可を行う場合は既定ポート `8080` で起動してください。
   - **別端末からアクセスする場合（TLS ポート `8443`）**: iPad等の別端末ブラウザから自宅LAN経由でpad等へアクセスする場合は、HTTPS（ポート `8443`）を使います。同一PCのlocalhostアクセスはHTTP（`8080`）で完結し、TLSは不要です。
-    - 別端末からTLS（ポート `8443`）および `/obs-ws` トンネルを利用する場合は、**OBS 側の「ツール → WebSocket サーバー設定」でパスワード認証を必ず有効にしてください**（設定したパスワードを `data/twitch_config.json` の `obs_password` または設定 API 経由で保存します）。
+    - 別端末からTLS（ポート `8443`）を利用する場合は、**OBS 側の「ツール → WebSocket サーバー設定」でパスワード認証を必ず有効にしてください**（設定したパスワードを `data/twitch_config.json` の `obs_password` または設定 API 経由で保存します）。
     - ポート `8443` をルーターのポート開放等でインターネット側へ公開せず、信頼された自宅 LAN 内でのみ使用してください。
 
 - **TLS 証明書ストアの警告 (`CERTIFICATE_VERIFY_FAILED` / `tls_store_ok: false`) が出る場合**:
@@ -117,6 +117,13 @@ python3 server.py
   - macOS（python.org 版 Python）の場合は `/Applications/Python 3.x/Install Certificates.command` を実行してください。その他の環境では `pip3 install certifi` を実行するか、環境変数 `SSL_CERT_FILE` に CA バンドル（`.pem`）を指定してください。
 
 設定ファイルの実物（トークン等を含むもの）は `.gitignore` で除外されており、リポジトリには含まれません。
+
+### OBS Hub Phase 3 移行案内（破壊的変更）
+
+- **`file://` 単独起動の廃止**: 各ウィジェット HTML をローカルファイル（`file:///`）として直接開く運用は廃止しました。OBS ブラウザソースは統合サーバー経由（`http://localhost:8080/...` または `https://<host>:8443/...`）へ変更してください。静的版が必要な場合は過去 Release（`v1.0.x` / `v1.1.0`）をご利用ください。
+- **`?obs_hub=0` および `obs_hub_enabled: false` の廃止**: 移行済み UI は常時 OBS Hub 経由で動作します。URL に `?obs_hub=0` が残っている場合は削除して再読込してください（残っていても無害に無視されます）。`data/twitch_config.json` に古い `"obs_hub_enabled"` キーが残っていても起動・読込は継続します（自動無視）。
+- **`wss://<host>:8443/obs-ws` トンネルの廃止**: `/obs-ws` は `404 Not Found` を返します（HTTPS 編集画面・拡張機能は `/api/obs/hub/ws`・`POST /api/obs/hub/command`・`POST /api/obs/hub/batch`・`POST /api/obs/screenshot` を使用します）。
+- **OBS WebSocket 設定の維持**: `KeyboardVisualizer/keyboard.html`（20Hz 音量メーター・BGM 自動ダッキング）および Chrome 拡張 `jimakuChan-auto-lang` は引き続き OBS WebSocket へ直接接続するため、OBS 側の WebSocket サーバー設定（ポート・パスワード）はそのまま維持してください。
 
 ## 設計
 

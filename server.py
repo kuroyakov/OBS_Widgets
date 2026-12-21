@@ -539,8 +539,8 @@ def _start_tls_server_if_configured():
         httpd_tls.socket = context.wrap_socket(
             httpd_tls.socket, server_side=True, do_handshake_on_connect=False
         )
-        # OBS WebSocket トンネル (Issue #115) は TLS リスナーでのみ有効にする
-        httpd_tls.obs_ws_tunnel_enabled = True
+        # TLS リスナーであることを明示する（Host / Origin 検証で使用）
+        httpd_tls.is_tls_server = True
     except Exception as e:
         print(f"[TLS] HTTPS listener on port {TLS_PORT} failed to start: {e}", flush=True)
         if httpd_tls is not None:

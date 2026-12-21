@@ -1,6 +1,6 @@
 /**
  * Ticker 表示メインスクリプト (Ticker/js/info.js)
- * - OBS WebSocket 経由の CustomEvent (UPDATE_TICKER) 受信 (shared/obs-client.js 使用)
+ * - OBS Hub 経由の CustomEvent (UPDATE_TICKER) 受信 (shared/obs-hub-client.js 使用)
  * - シーン切替連動 (CurrentProgramSceneChanged) による定型文自動反映
  * - BroadcastChannel / localStorage / HTTP API (/api/config) による多重同期
  */
@@ -325,16 +325,11 @@
   }
 
   /* ========================================================
-   * 1. OBS WebSocket 連携 (Issue #192 Phase 1 / #194 Phase 2a 既定 ON)
-   * - 解決順: ?obs_hub=0/1 > OBS_LOCAL_ENV.OBS_HUB_ENABLED > /api/config obs_hub_enabled > 既定 true (Issue #204)
-   * - ?obs_hub=0 または data/twitch_config.json の obs_hub_enabled: false で即時直接接続へ切り戻し可能
-   * - file://・unauthorized・obs-hub-client.js 未読込時は旧 createManagedObsClient へ自動フォールバック
+   * 1. OBS Hub 連携 (Issue #211 Phase 3: Hub 専任)
    * ======================================================== */
-  let directClientStarted = false;
   let hubClientStarted = false;
   let activeHubClient = null;
   let hubSnapshotEpoch = 0;
-  let obsTransportInitEpoch = 0;
 
   function handleCustomTickerEvent(raw) {
     if (!raw) return;
@@ -351,59 +346,17 @@
     }
   }
 
-  function startDirectObsClient() {
-    if (directClientStarted) return;
-    if (!window.OBSWidgetsClient || typeof window.OBSWidgetsClient.createManagedObsClient !== 'function') {
-      return;
-    }
-    directClientStarted = true;
-    const client = window.OBSWidgetsClient.createManagedObsClient({
-      addresses: CONFIG.wsAddresses,
-      password: CONFIG.wsPassword,
-      reconnectDelayMs: 3000,
-      setupListeners: (obs) => {
-        obs.on('CurrentProgramSceneChanged', (data) => {
-          if (data && data.sceneName) {
-            applySceneTicker(data.sceneName);
-          }
-        });
-
-        obs.on('CustomEvent', (raw) => {
-          handleCustomTickerEvent(raw);
-        });
-      },
-      onConnected: async (obs) => {
-        // 接続時は表示だけ合わせ、サーバーへは保存しない (Issue #180)。
-        // リロード時にサーバー側の離席文面・カスタム文面をシーン定型文で
-        // 潰さないためで、保存はシーン切替イベント (applySceneTicker) 側で行う。
-        const connEpoch = tickerTextEpoch;
-        try {
-          if (env.configReady && typeof env.configReady.then === 'function') {
-            await env.configReady.catch(() => {});
-          }
-          const cur = await obs.call('GetCurrentProgramScene');
-          if (connEpoch !== tickerTextEpoch) return;
-          if (cur && cur.currentProgramSceneName) {
-            const sceneMsg = getTextForScene(cur.currentProgramSceneName);
-            if (sceneMsg) {
-              updateTicker(sceneMsg);
-            }
-          }
-        } catch (e) {}
-      }
-    });
-
-    client.connect();
-  }
-
   function startHubObsClient() {
     if (hubClientStarted) return;
-    if (!window.OBSWidgetsHubClient || typeof window.OBSWidgetsHubClient.createObsHubClient !== 'function') {
-      startDirectObsClient();
+    const hubApi = window.OBSWidgetsHubClient;
+    if (!hubApi || typeof hubApi.createObsHubClient !== 'function') {
+      try {
+        console.error('[Ticker] OBSWidgetsHubClient is not loaded; OBS Hub connection is unavailable.');
+      } catch (_) {}
       return;
     }
     hubClientStarted = true;
-    const hubClient = window.OBSWidgetsHubClient.createObsHubClient({
+    const hubClient = hubApi.createObsHubClient({
       events: ['scene_changed', 'custom_event'],
       onSnapshot: async (snap) => {
         if (!snap || snap.state !== 'connected') return;
@@ -435,12 +388,11 @@
         const reason = (info && info.reason) || 'unknown';
         const detail = info && info.message ? `: ${info.message}` : '';
         try {
-          console.warn(`[Ticker] OBS Hub fallback (${reason})${detail}`);
+          console.error(`[Ticker] OBS Hub unavailable (${reason})${detail}`);
         } catch (_) {}
         if (info && info.recoverable === false) {
           hubClient.disconnect();
           if (activeHubClient === hubClient) activeHubClient = null;
-          startDirectObsClient();
         }
       },
     });
@@ -448,44 +400,11 @@
     hubClient.connect();
   }
 
-  const hubApi = window.OBSWidgetsHubClient;
-  const hasHubClient = Boolean(
-    hubApi &&
-    typeof hubApi.createObsHubClient === 'function' &&
-    typeof hubApi.resolveObsHubEnabled === 'function'
-  );
-  const explicitHubOptIn = hasHubClient ? hubApi.resolveObsHubEnabled({ defaultEnabled: null }) : false;
-
-  if (!hasHubClient || explicitHubOptIn === false) {
-    startDirectObsClient();
-  } else if (explicitHubOptIn === true) {
-    startHubObsClient();
-  } else if (env.configReady && typeof env.configReady.then === 'function') {
-    const initEpoch = ++obsTransportInitEpoch;
-    env.configReady
-      .then((sData) => {
-        if (initEpoch !== obsTransportInitEpoch) return;
-        const enabled = hubApi.resolveObsHubEnabled({
-          serverConfig: sData,
-          defaultEnabled: true,
-        });
-        if (enabled) {
-          startHubObsClient();
-        } else {
-          startDirectObsClient();
-        }
-      })
-      .catch(() => {
-        if (initEpoch !== obsTransportInitEpoch) return;
-        startHubObsClient();
-      });
-  } else {
-    startHubObsClient();
-  }
+  startHubObsClient();
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('beforeunload', () => {
-      obsTransportInitEpoch += 1;
+      hubSnapshotEpoch += 1;
       if (activeHubClient && typeof activeHubClient.disconnect === 'function') {
         try { activeHubClient.disconnect(); } catch (_) {}
       }

@@ -375,10 +375,6 @@ def resolve_ports(environ=None, tls_enabled=None):
 
 PORT, TLS_PORT = resolve_ports(tls_enabled=is_tls_configured(migrate=False))
 
-# OBS WebSocket トンネル (Issue #115)。HTTPS で開いたページからは平文 ws:// へ
-# 接続できない (混合コンテンツ) ため、TLS リスナーにだけ WebSocket トンネルの
-# パスを用意し、サーバーが OBS WebSocket (ループバック) へバイト列を中継する。
-OBS_WS_TUNNEL_PATH = "/obs-ws"
 OBS_WS_UPSTREAM_HOST = "127.0.0.1"
 OBS_WS_UPSTREAM_PORT = 4455
 CONFIG_FILE = os.path.join(DATA_DIR, "twitch_config.json")
@@ -935,13 +931,6 @@ def validate_obs_password(value, *, max_len=MAX_OBS_PASSWORD_LEN):
     return value
 
 
-def validate_obs_hub_enabled(value):
-    """obs_hub_enabled を厳密な真偽値として検証する (文字列 'false' 等を拒否)。"""
-    if not isinstance(value, bool):
-        raise ValueError("obs_hub_enabled は真偽値 (true/false) で指定してください")
-    return value
-
-
 def _has_css_control_chars(text):
     return any((ord(ch) < 0x20 and ch not in ("\n", "\r", "\t")) or ord(ch) == 0x7F for ch in text)
 
@@ -1266,8 +1255,6 @@ def validate_client_obs_config_updates(data):
         validated["streamer_name"] = validate_streamer_name(validated["streamer_name"])
     if "obs_password" in validated:
         validated["obs_password"] = validate_obs_password(validated["obs_password"])
-    if "obs_hub_enabled" in validated:
-        validated["obs_hub_enabled"] = validate_obs_hub_enabled(validated["obs_hub_enabled"])
     if "wizard_completed" in validated:
         validated["wizard_completed"] = validate_wizard_completed(validated["wizard_completed"])
     if "enabled_widgets" in validated:
@@ -1298,10 +1285,6 @@ def _normalize_loaded_obs_fields(cfg):
     port = cfg.get("obs_ws_port")
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         cfg["obs_ws_port"] = OBS_WS_UPSTREAM_PORT
-    # 未設定時は GET /api/config 側で既定 ON (True) を返す (Issue #204)。
-    # 明示的 false は切り戻しとして保持し、非 bool の破損値は安全側 (False=直接接続) へ倒す。
-    if "obs_hub_enabled" in cfg and not isinstance(cfg.get("obs_hub_enabled"), bool):
-        cfg["obs_hub_enabled"] = False
     for field in _OBS_NAME_CONFIG_FIELDS:
         raw_map = cfg.get(field)
         if not isinstance(raw_map, dict):
@@ -1482,7 +1465,6 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "channel_name",
     "obs_password",
     "obs_ws_port",
-    "obs_hub_enabled",
     "obs_scene_names",
     "obs_media_sources",
     "obs_filter_names",

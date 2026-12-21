@@ -250,6 +250,13 @@ function createHarness(options = {}) {
     window: {
       Translator: options.Translator || undefined,
       LanguageDetector: options.LanguageDetector || undefined,
+      OBSWidgetsHubClient: {
+        createObsHubClient: () => ({
+          connect() {},
+          disconnect() {},
+          sendCommand: async (method, params) => ({ ok: true, data: await obsCallImpl(method, params) }),
+        }),
+      },
       OBSWidgetsClient: {
         createManagedObsClient: () => ({
           connect() {},
@@ -264,7 +271,7 @@ function createHarness(options = {}) {
   vm.createContext(sandbox);
   vm.runInContext(code, sandbox, { filename: 'CommentViewer/js/translator-jimaku.js' });
   if (options.obsConnected) {
-    vm.runInContext('obsForJimakuConnected = true; obsForJimaku = { call: window.OBSWidgetsClient.createManagedObsClient().call };', sandbox);
+    vm.runInContext('jimakuHubConnected = true;', sandbox);
   }
   return { sandbox, calls };
 }

@@ -195,7 +195,7 @@ function createTickerEnv({
   };
 }
 
-test('Issue #204: default ON connects via Hub when obs_hub_enabled is omitted or configReady fails, explicit false stays direct', async () => {
+test('Phase 3: Ticker always connects via Hub regardless of obs_hub_enabled or configReady failure', async () => {
   const hDefault = createTickerEnv();
   hDefault.resolveConfigReady({});
   await new Promise((r) => setImmediate(r));
@@ -217,18 +217,18 @@ test('Issue #204: default ON connects via Hub when obs_hub_enabled is omitted or
   const hOff = createTickerEnv();
   hOff.resolveConfigReady({ obs_hub_enabled: false });
   await new Promise((r) => setImmediate(r));
-  assert.equal(hOff.getDirectClientCount(), 1);
-  assert.equal(hOff.getDirectConnectedCount(), 1);
-  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(hOff.getDirectClientCount(), 0);
+  assert.equal(hOff.getDirectConnectedCount(), 0);
+  assert.equal(MockEventSource.instances.length, 1);
 });
 
-test('non-boolean obs_hub_enabled string "true" stays OFF (T3)', async () => {
+test('Phase 3: legacy non-boolean obs_hub_enabled string "true" is ignored and stays on Hub', async () => {
   const h = createTickerEnv();
   h.resolveConfigReady({ obs_hub_enabled: 'true' });
   await new Promise((r) => setImmediate(r));
 
-  assert.equal(h.getDirectClientCount(), 1);
-  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(h.getDirectClientCount(), 0);
+  assert.equal(MockEventSource.instances.length, 1);
 });
 
 test('?obs_hub=1 connects via Hub SSE, applies snapshot/scene_changed/UPDATE_TICKER and skips direct client', async () => {
@@ -307,29 +307,27 @@ test('ST-3: stale initial Hub snapshot awaiting configReady does not overwrite n
   assert.ok(h.item.textContent.includes('優先カスタム文面'));
 });
 
-test('config obs_hub_enabled=true enables Hub, while ?obs_hub=0 forces immediate rollback to direct client', async () => {
-  // 1. config obs_hub_enabled=true -> Hub SSE
+test('Phase 3: ?obs_hub=0 and OBS_HUB_ENABLED=false are ignored and Ticker stays on Hub', async () => {
   const h1 = createTickerEnv();
   h1.resolveConfigReady({ obs_hub_enabled: true });
   await new Promise((r) => setImmediate(r));
   assert.equal(h1.getDirectClientCount(), 0);
   assert.equal(MockEventSource.instances.length, 1);
 
-  // 2. ?obs_hub=0 overrides server/local config -> immediate direct client
   const h2 = createTickerEnv({
     search: '?obs_hub=0',
-    localEnv: { OBS_HUB_ENABLED: true },
-    serverConfig: { obs_hub_enabled: true },
+    localEnv: { OBS_HUB_ENABLED: false },
+    serverConfig: { obs_hub_enabled: false },
   });
-  assert.equal(h2.getDirectClientCount(), 1);
-  assert.equal(MockEventSource.instances.length, 0);
+  assert.equal(h2.getDirectClientCount(), 0);
+  assert.equal(MockEventSource.instances.length, 1);
 });
 
-test('non-recoverable Hub fallback on file:// falls back cleanly to createManagedObsClient', () => {
+test('Phase 3: file:// origin does NOT fall back to createManagedObsClient and reports unsupported error', () => {
   const h = createTickerEnv({ search: '?obs_hub=1', protocol: 'file:' });
   assert.equal(MockEventSource.instances.length, 0);
-  assert.equal(h.getDirectClientCount(), 1);
-  assert.equal(h.getDirectConnectedCount(), 1);
+  assert.equal(h.getDirectClientCount(), 0);
+  assert.equal(h.getDirectConnectedCount(), 0);
 });
 
 test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream SSE and falls back on 401/403', async () => {
@@ -338,6 +336,7 @@ test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream SSE and falls 
 
   function createLanTickerEnv(authFetchImpl) {
     const warns = [];
+    const errors = [];
     const storage = new Map();
     let directClientCount = 0;
     let directConnectedCount = 0;
@@ -353,7 +352,7 @@ test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream SSE and falls 
     const track = makeEl('ticker-track');
     const item = makeEl('ticker-item');
     const sandbox = {
-      console: { log() {}, warn(...args) { warns.push(args.join(' ')); }, error() {} },
+      console: { log() {}, warn(...args) { warns.push(args.join(' ')); }, error(...args) { errors.push(args.join(' ')); } },
       Promise, URL, URLSearchParams, encodeURIComponent,
       AbortController, TextDecoder, ReadableStream,
       localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)) },
@@ -388,7 +387,7 @@ test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream SSE and falls 
     sandbox.globalThis = sandbox;
     vm.runInNewContext(HUB_CLIENT_CODE, sandbox, { filename: 'shared/obs-hub-client.js' });
     vm.runInNewContext(TICKER_CODE, sandbox, { filename: 'Ticker/js/info.js' });
-    return { item, warns, getDirectClientCount: () => directClientCount, getDirectConnectedCount: () => directConnectedCount };
+    return { item, warns, errors, getDirectClientCount: () => directClientCount, getDirectConnectedCount: () => directConnectedCount };
   }
 
   // 1. 認証成功時は fetch SSE で受信し直接接続は開かない
@@ -416,10 +415,10 @@ test('Phase 2a: LAN / iPad Safari uses authFetch + ReadableStream SSE and falls 
   assert.equal(hOk.getDirectClientCount(), 0);
   assert.ok(hOk.item.textContent.includes('LAN受信OK'));
 
-  // 2. 401 未認証時は理由を警告して直接接続へ非回復フォールバック
+  // 2. 401 未認証時は理由をエラーログに出し、直接接続へフォールバックしない
   const h401 = createLanTickerEnv(async () => ({ ok: false, status: 401, headers: { get: () => null } }));
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(h401.getDirectClientCount(), 1);
-  assert.equal(h401.getDirectConnectedCount(), 1);
-  assert.ok(h401.warns.some((w) => w.includes('unauthorized')));
+  assert.equal(h401.getDirectClientCount(), 0);
+  assert.equal(h401.getDirectConnectedCount(), 0);
+  assert.ok(h401.errors.some((w) => w.includes('unauthorized')));
 });

@@ -1,6 +1,6 @@
 /**
  * OBS Widgets 共通環境・定数定義モジュール (/shared/env-config.js)
- * - 接続先ホストの自動判別（Mac ローカル / iPad Safari LAN 経由 / file:// のすべてに対応）
+ * - 接続先ホストの自動判別（Mac ローカル / iPad Safari LAN 経由の HTTP/HTTPS サーバー配信に対応。file:// 単独運用は非サポート）
  * - OBS WebSocket 接続情報・シーン名・ソース名・BroadcastChannel 名の一元管理
  * - Git管理ファイルには機密情報（実パスワード等）をハードコードせず、env-config.local.js または /api/config から解決
  * - OBS CEF のメインスレッドフリーズを防止するため、同期 XMLHttpRequest (async=false) を使用せず非同期で補完
@@ -17,27 +17,18 @@
 
   let OBS_DEFAULT_PORT = localEnv.OBS_DEFAULT_PORT || 4455;
 
-  // HTTPS ページからは平文 ws:// へ接続できない (混合コンテンツ) ため、
-  // HTTPS で開かれたページは TLS リスナーの WebSocket トンネル (/obs-ws) を
-  // 経由して OBS WebSocket へ接続する (Issue #115)。location.host は
-  // ポート (8443) を含むため、そのままトンネルの接続先になる。
-  const isHttpsPage = (typeof location !== 'undefined' && location.protocol === 'https:');
-  const OBS_TUNNEL_ADDRESS = isHttpsPage ? `wss://${location.host}/obs-ws` : null;
-
-  const OBS_DEFAULT_ADDRESS = OBS_TUNNEL_ADDRESS || `ws://${WS_HOST}:${OBS_DEFAULT_PORT}`;
+  const OBS_DEFAULT_ADDRESS = `ws://${WS_HOST}:${OBS_DEFAULT_PORT}`;
 
   // アクセス元（Macローカル or iPad等LAN経由）に応じた最適なフォールバック順序
   // ※ iPad (LAN経由) の場合は 127.0.0.1 / localhost は iPad 自身を指してしまうため絶対に候補に含めず、
   //    現在アクセス中のホスト名と Mac の有効な LAN IP (有線 en0 / Wi-Fi en1 等) のみを候補にする。
-  // ※ トンネル利用時は候補はトンネル1本のみ (平文 ws:// の候補は遮断されるだけなので含めない)。
+  // ※ KeyboardVisualizer/keyboard.html（20Hz InputVolumeMeters 専用直接接続）等で参照される。
   const isLocalHost = (WS_HOST === 'localhost' || WS_HOST === '127.0.0.1' || WS_HOST === '::1');
   const serverLanAddrs = Array.isArray(serverCfg.lan_ips)
     ? serverCfg.lan_ips.map(ip => `ws://${ip}:${OBS_DEFAULT_PORT}`)
     : [];
 
-  const OBS_FALLBACK_ADDRESSES = OBS_TUNNEL_ADDRESS
-    ? [OBS_TUNNEL_ADDRESS]
-    : isLocalHost
+  const OBS_FALLBACK_ADDRESSES = isLocalHost
     ? [`ws://127.0.0.1:${OBS_DEFAULT_PORT}`, `ws://localhost:${OBS_DEFAULT_PORT}`]
     : Array.from(new Set([
         OBS_DEFAULT_ADDRESS,
@@ -64,9 +55,8 @@
 
   const SERVER_PORT = resolveServerPort(localEnv.SERVER_PORT);
 
-  const API_BASE = (typeof location !== 'undefined' && (location.protocol === 'http:' || location.protocol === 'https:'))
-    ? ''
-    : `http://localhost:${SERVER_PORT}`;
+  const isFilePage = (typeof location !== 'undefined' && location.protocol === 'file:');
+  const API_BASE = '';
 
   const VOICEVOX_DIRECT_URL = 'http://127.0.0.1:50021';
 
@@ -161,7 +151,6 @@
     WS_HOST,
     OBS_DEFAULT_PORT,
     OBS_DEFAULT_ADDRESS,
-    OBS_TUNNEL_ADDRESS,
     OBS_FALLBACK_ADDRESSES,
     OBS_DEFAULT_PASSWORD,
     SERVER_PORT,
@@ -182,7 +171,21 @@
 
   // 非同期で /api/config からサーバー設定・LAN IP一覧を補完（CEFメインスレッドを一切ブロックしない）
   // タイムアウト (既定 5000ms) と失敗理由を記録し、ハングを防止・可視化する (Issue #197)
-  if (typeof window !== 'undefined' && typeof fetch === 'function') {
+  if (isFilePage) {
+    const errObj = {
+      reason: 'unsupported_origin',
+      message: 'file:// 単独運用はサポートされていません。統合サーバー経由（http://localhost:<PORT>/... または https://<host>:8443/...）で開いてください。',
+      durationMs: 0,
+    };
+    window.OBSWidgetsEnv.configStatus = 'unsupported';
+    window.OBSWidgetsEnv.configError = errObj;
+    configMetrics.lastStatus = 'unsupported';
+    configMetrics.lastError = errObj;
+    try {
+      console.error(`[env-config] ${errObj.message}`);
+    } catch (_) {}
+    resolveConfigReady(null);
+  } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
     const apiUrl = `${API_BASE}/api/config`;
     const doFetch = (typeof window.authFetch === 'function') ? window.authFetch : fetch;
     const startedAt = Date.now();
@@ -284,14 +287,12 @@
         ) {
           OBS_DEFAULT_PORT = sData.obs_ws_port;
           window.OBSWidgetsEnv.OBS_DEFAULT_PORT = OBS_DEFAULT_PORT;
-          if (!OBS_TUNNEL_ADDRESS) {
-            const nextDefaultAddr = `ws://${WS_HOST}:${OBS_DEFAULT_PORT}`;
-            window.OBSWidgetsEnv.OBS_DEFAULT_ADDRESS = nextDefaultAddr;
-            const nextFallbacks = isLocalHost
-              ? [`ws://127.0.0.1:${OBS_DEFAULT_PORT}`, `ws://localhost:${OBS_DEFAULT_PORT}`]
-              : [nextDefaultAddr];
-            OBS_FALLBACK_ADDRESSES.splice(0, OBS_FALLBACK_ADDRESSES.length, ...nextFallbacks);
-          }
+          const nextDefaultAddr = `ws://${WS_HOST}:${OBS_DEFAULT_PORT}`;
+          window.OBSWidgetsEnv.OBS_DEFAULT_ADDRESS = nextDefaultAddr;
+          const nextFallbacks = isLocalHost
+            ? [`ws://127.0.0.1:${OBS_DEFAULT_PORT}`, `ws://localhost:${OBS_DEFAULT_PORT}`]
+            : [nextDefaultAddr];
+          OBS_FALLBACK_ADDRESSES.splice(0, OBS_FALLBACK_ADDRESSES.length, ...nextFallbacks);
         }
         if (sData.channel_name && !window.OBS_LOCAL_ENV.TWITCH_CHANNEL) {
           window.OBS_LOCAL_ENV.TWITCH_CHANNEL = sData.channel_name;
@@ -330,7 +331,7 @@
           sData.obs_audio_sources,
           window.OBS_LOCAL_ENV.OBS_AUDIO_SOURCES || localEnv.OBS_AUDIO_SOURCES
         );
-        if (!isLocalHost && !OBS_TUNNEL_ADDRESS && Array.isArray(sData.lan_ips)) {
+        if (!isLocalHost && Array.isArray(sData.lan_ips)) {
           for (const ip of sData.lan_ips) {
             const candidate = `ws://${ip}:${OBS_DEFAULT_PORT}`;
             if (ip && !OBS_FALLBACK_ADDRESSES.includes(candidate)) {

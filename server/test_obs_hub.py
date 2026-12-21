@@ -1266,36 +1266,38 @@ class TestObsHubHttpAndSseEndpoints(unittest.TestCase):
             self.hub.close_sse_stream(slow_sub)
         self.assertEqual(self.hub.active_sse_stream_count(), 0)
 
-    def test_save_config_notifies_hub_reconnect_and_obs_hub_enabled_validation(self):
+    def test_save_config_notifies_hub_reconnect_and_ignores_legacy_obs_hub_enabled(self):
         self.hub.start()
         self.assertTrue(_wait_until(lambda: self.hub.get_snapshot()["state"] == "connected"))
 
-        # GET /api/config の obs_hub_enabled は未設定時 True (既定 ON, Issue #204)
+        # Phase 3: GET /api/config は obs_hub_enabled を返さない
         st_cfg, _, raw_cfg = _http_request(self.port, "GET", "/api/config")
         self.assertEqual(st_cfg, 200)
-        self.assertIs(json.loads(raw_cfg.decode("utf-8"))["obs_hub_enabled"], True)
+        self.assertNotIn("obs_hub_enabled", json.loads(raw_cfg.decode("utf-8")))
 
-        # 明示的 false は切り戻しとして保持され、非 bool 破損値は読込時に安全側 False へ正規化される
+        # ST-2: 既存 twitch_config.json に旧 obs_hub_enabled キーが残存していても corrupt にならず無害に無視される
         with open(self.cfg_path, "r", encoding="utf-8") as f:
             base_cfg = json.load(f)
-        for disk_val, expected in ((False, False), ("false", False), ("true", False), (1, False), (True, True)):
+        for disk_val in (False, "false", "true", 1, True):
             with open(self.cfg_path, "w", encoding="utf-8") as f:
                 json.dump(dict(base_cfg, obs_hub_enabled=disk_val), f)
             server_config._CONFIG_CACHE["key"] = None
             server_config._CONFIG_CACHE["value"] = None
             server_config._CONFIG_CACHE["status"] = None
             st_c, _, raw_c = _http_request(self.port, "GET", "/api/config")
-            self.assertEqual(st_c, 200)
-            self.assertIs(json.loads(raw_c.decode("utf-8"))["obs_hub_enabled"], expected, f"disk_val={disk_val!r}")
+            self.assertEqual(st_c, 200, f"disk_val={disk_val!r}")
+            c_json = json.loads(raw_c.decode("utf-8"))
+            self.assertNotIn("obs_hub_enabled", c_json)
+            self.assertEqual(c_json.get("config_status", {}).get("status"), "ok")
         with open(self.cfg_path, "w", encoding="utf-8") as f:
             json.dump(base_cfg, f)
         server_config._CONFIG_CACHE["key"] = None
         server_config._CONFIG_CACHE["value"] = None
         server_config._CONFIG_CACHE["status"] = None
 
-        # T3: 非 bool の obs_hub_enabled は 400 で拒否され副作用なし
+        # POST /api/twitch/save-config での obs_hub_enabled 指定は許可外キーとして 400 で拒否され副作用なし
         epoch_before = self.hub.get_snapshot()["epoch"]
-        for bad_val in ("true", "false", 1, 0):
+        for bad_val in (True, False, "true", "false", 1, 0):
             st_bad, _, _ = _http_request(
                 self.port,
                 "POST",
@@ -2429,7 +2431,7 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
             ("127.0.0.1", 0), server_handler.UnifiedWidgetHandler
         )
         tls_httpd.socket = tls_ctx.wrap_socket(tls_httpd.socket, server_side=True, do_handshake_on_connect=False)
-        tls_httpd.obs_ws_tunnel_enabled = True
+        tls_httpd.is_tls_server = True
         tls_port = tls_httpd.server_address[1]
         tls_thread = threading.Thread(target=tls_httpd.serve_forever, daemon=True)
         tls_thread.start()
@@ -2460,12 +2462,13 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
             tls_httpd.server_close()
             tls_thread.join(timeout=3.0)
 
-    def test_observability_four_streams_integrated_in_hub_state_and_default_on(self):
-        # 1. obs_hub_enabled 既定 ON を GET /api/config で確認 (Issue #204)
+    def test_observability_streams_integrated_in_hub_state_and_phase3_boundaries(self):
+        # 1. GET /api/config は obs_hub_enabled を含まず、obs_password は維持する (keyboard / jimakuChan 境界)
         st_cfg, _h, body_cfg = _http_request(self.port, "GET", "/api/config")
         self.assertEqual(st_cfg, 200)
         cfg_json = json.loads(body_cfg.decode("utf-8"))
-        self.assertIs(cfg_json["obs_hub_enabled"], True)
+        self.assertNotIn("obs_hub_enabled", cfg_json)
+        self.assertIn("obs_password", cfg_json)
 
         # 2. /api/config の遅延・エラーカウントが実際に加算されることを確認 (監査観点 5: 死蔵経路禁止)
         before_state = json.loads(_http_request(self.port, "GET", "/api/obs/hub/state")[2].decode("utf-8"))
@@ -2480,7 +2483,7 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
             st_err, _h, _b = _http_request(self.port, "GET", "/api/config")
             self.assertEqual(st_err, 500)
 
-        # 3. WS 1 本接続中の状態で GET /api/obs/hub/state の 4 系統メトリクスを検証
+        # 3. WS 1 本接続中の状態で GET /api/obs/hub/state のメトリクスを検証 (obs_ws_tunnels 廃止)
         st_ws, _h, cli = _RawWsTestClient.connect(self.port, "/api/obs/hub/ws")
         self.assertEqual(st_ws, 101)
         try:
@@ -2495,13 +2498,10 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
             self.assertEqual(state["sse"]["active"], 0)
             self.assertEqual(state["sse"]["limit"], 12)
 
-            # 系統 2: OBS WS セッション & /obs-ws トンネル
+            # 系統 2: OBS WS セッション (obs_ws_tunnels は Phase 3 で削除)
             self.assertIs(state["obs"]["connected"], True)
             self.assertIsInstance(state["obs"]["reconnect_attempts"], int)
-            self.assertIn("obs_ws_tunnels", state)
-            self.assertEqual(state["obs_ws_tunnels"]["limit"], server_handler.OBS_WS_MAX_TUNNELS)
-            self.assertGreaterEqual(state["obs_ws_tunnels"]["active"], 0)
-            self.assertGreaterEqual(state["obs_ws_tunnels"]["rejected"], 0)
+            self.assertNotIn("obs_ws_tunnels", state)
 
             # 系統 3: サーバー HTTP スロット / スレッド数
             slots = state["server"]["http_slots"]
@@ -2519,24 +2519,36 @@ class TestObsHubWebSocketAndObservability(unittest.TestCase):
         finally:
             cli.close()
 
-        # 4. /obs-ws トンネル上限超過時に rejected カウンタが加算されること
-        before_tun = server_handler.get_obs_ws_tunnel_metrics()["rejected"]
-        orig_sem = server_handler._OBS_WS_TUNNEL_SEMAPHORE
-        zero_sem = threading.Semaphore(0)
-        self.httpd.obs_ws_tunnel_enabled = True
+        # 4. /obs-ws は Phase 3 で撤去済みのため 404 を返す
+        self.httpd.is_tls_server = True
         try:
-            with mock.patch.object(server_handler, "_OBS_WS_TUNNEL_SEMAPHORE", zero_sem):
-                st_tun, _h, _b = _RawWsTestClient.connect(
-                    self.port,
-                    "/obs-ws",
-                    headers=[("Origin", f"https://localhost:{self.port}")],
-                )
-            self.assertEqual(st_tun, 503)
-            after_tun = server_handler.get_obs_ws_tunnel_metrics()
-            self.assertEqual(after_tun["rejected"], before_tun + 1)
+            st_tun, _h, _b = _RawWsTestClient.connect(
+                self.port,
+                "/obs-ws",
+                headers=[("Origin", f"https://localhost:{self.port}")],
+            )
+            self.assertEqual(st_tun, 404)
         finally:
-            self.httpd.obs_ws_tunnel_enabled = False
-            server_handler._OBS_WS_TUNNEL_SEMAPHORE = orig_sem
+            self.httpd.is_tls_server = False
+
+        # 5. T7: 移行済み 6 HTML から CDN / obs-client.js が削除され、keyboard.html には残存していること
+        removed_htmls = (
+            "ChatCanvas/overlay.html",
+            "ChatCanvas/pad.html",
+            "CommentViewer/index.html",
+            "KeyboardVisualizer/viewer.html",
+            "Ticker/info.html",
+            "WebCanvas/overlay.html",
+        )
+        for rel in removed_htmls:
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
+                html_text = f.read()
+            self.assertNotIn("obs-websocket-js", html_text, rel)
+            self.assertNotIn("obs-client.js", html_text, rel)
+        with open(os.path.join(REPO_ROOT, "KeyboardVisualizer", "keyboard.html"), "r", encoding="utf-8") as f:
+            kb_html = f.read()
+        self.assertIn("obs-websocket-js", kb_html)
+        self.assertIn("obs-client.js", kb_html)
 
         self.assertTrue(_wait_until(lambda: self.hub.active_ws_stream_count() == 0, timeout=2.0))
 

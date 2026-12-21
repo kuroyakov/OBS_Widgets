@@ -400,10 +400,10 @@ async function runCase(locationObj, envObj, targetUrl, expectToken) {
     origin: 'null',
     href: 'file:///path/to/OBS_Widgets/WebCanvas/pad.html',
   };
-  await runCase(fileLoc, null, 'http://localhost:8080/api/config', true);
-  await runCase(fileLoc, null, 'http://127.0.0.1:8080/api/config', true);
-  await runCase(fileLoc, null, 'http://[::1]:8080/api/config', true);
-  await runCase(fileLoc, { API_BASE: 'https://198.51.100.10:8443' }, 'https://198.51.100.10:8443/api/config', true);
+  await runCase(fileLoc, null, 'http://localhost:8080/api/config', false);
+  await runCase(fileLoc, null, 'http://127.0.0.1:8080/api/config', false);
+  await runCase(fileLoc, null, 'http://[::1]:8080/api/config', false);
+  await runCase(fileLoc, { API_BASE: 'https://198.51.100.10:8443' }, 'https://198.51.100.10:8443/api/config', false);
   await runCase(fileLoc, null, 'https://evil.example/api/config', false);
 })().catch((e) => { console.error(e); process.exit(1); });
 """

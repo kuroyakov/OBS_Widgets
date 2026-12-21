@@ -13,7 +13,6 @@ window.OBS_LOCAL_ENV = {
   // OBS_MEDIA_SOURCES: { intro: 'イントロ', bgm: 'BGMソース', outro: 'アウトロ', keyboardVisualizer: 'KeyboardVisualizer' },
   // OBS_FILTER_NAMES: { bgmFadeIn: 'フェードイン', bgmFadeOut: 'フェードアウト' },
   // OBS_AUDIO_SOURCES: { desktop: 'デスクトップ音声' },
-  // 統合サーバーの待ち受けポート (OBS_WIDGETS_PORT) を 8080 から変更した場合に、
-  // file:// で開くウィジェットの接続先を合わせるための設定（省略時は 8080）:
+  // 統合サーバーの待ち受けポート (OBS_WIDGETS_PORT) を 8080 から変更した場合のローカル上書き例（省略時は 8080）:
   // SERVER_PORT: 8080
 };
