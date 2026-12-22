@@ -15,7 +15,7 @@ flowchart LR
   MIDI["MIDI キーボード"] -->|Web MIDI API| Chrome["Google Chrome<br/>KeyboardVisualizer/keyboard.html<br/>(入力検知・BGM自動ダッキング)"]
   Chrome -->|OBS WebSocket<br/>BroadcastCustomEvent| OBS["OBS Studio<br/>(obs-websocket:4455)"]
   OBS -->|鍵盤・コードイベント転送| Viewer["KeyboardVisualizer/viewer.html<br/>(OBS ブラウザソース)"]
-  Chrome -.->|BGM フィルタ切替| OBS
+  Chrome -.->|BGM 音量フェード制御 (WS)| OBS
 ```
 
 ## セットアップ（配布パッケージ利用時）
@@ -45,11 +45,11 @@ flowchart LR
   - 初期状態では同梱のサンプル画像（`keyboard.example.png`）が表示されます。
   - お手持ちのキーボード写真や専用画像を使いたい場合は、同フォルダ内へ `keyboard.png` という名前で配置してください（`keyboard.png` が優先表示され、未配置時のみ `keyboard.example.png` にフォールバックします）。
 - **BGM 自動ダッキングを使う場合の OBS 側設定（任意）**:
-  - 以下の名前で OBS のソース・フィルタを用意すると、演奏開始で `Fade Out`、無音継続（既定 `-45 dB` 未満が `5000 ms` 継続）で `Fade In` が自動トリガーされます。
-    - BGM ソース名: 既定 `BGM`
-    - フィルタ名: 既定 `Fade Out` / `Fade In`（Move Value フィルタ等）
-    - 無音監視対象オーディオソース名: 既定 `Desktop Audio`
-  - 自分の OBS の名前が異なる場合は、統合管理画面（`http://localhost:8080/Admin/`）の「共通設定」タブ（OBS ソース・フィルタ名設定）、または `data/twitch_config.json` / 設定 API の `obs_media_sources.bgm`、`obs_filter_names.bgmFadeOut` / `bgmFadeIn`、`obs_audio_sources.desktop` で上書きできます（`/api/config` 経由で自動反映。空欄保存時は既定値を使用）。
+  - OBS Studio 28+ 標準の obs-websocket（`GetInputVolume` / `SetInputVolume`）による音量段階制御（`1200 ms` / `50 ms` 刻み）で動作するため、**Move Transition 等の外部プラグインや Lua スクリプトは不要**です。
+  - 以下の名前で OBS のソースを用意すると、演奏開始（5 秒以内に 5 打鍵）で完全消音へフェードアウト、無音継続（既定 `-45 dB` 未満が `5000 ms` 継続）または `S` キー／遠隔停止で元の基準音量へ自動フェードイン復帰します。
+    - BGM ソース名: 既定 `BGM`（設定キー: `obs_media_sources.keyboardBgm`）
+    - 無音監視対象オーディオソース名: 既定 `Desktop Audio`（設定キー: `obs_audio_sources.desktop`）
+  - 自分の OBS の名前が異なる場合は、統合管理画面（`http://localhost:8080/Admin/`）の「共通設定」タブ（OBS ソース名設定）、または `data/twitch_config.json` / 設定 API の `obs_media_sources.keyboardBgm`・`obs_audio_sources.desktop` で上書きできます（`/api/config` 経由で自動反映。空欄保存時は既定値 `BGM` / `Desktop Audio` を使用し、旧 `obs_media_sources.bgm` へはフォールバックしません）。
 
 ## トラブル切り分け
 
@@ -58,7 +58,7 @@ flowchart LR
 - **MIDI キーボードが認識されない**:
   - Chrome で開いているか確認し（Safari / Firefox では Web MIDI が制限される場合があります）、MIDI 権限がブロックされていないか確認してください。
 - **BGM 自動ダッキングが動かない**:
-  - BGM ソース名（既定 `BGM`）、フィルタ名（既定 `Fade Out` / `Fade In`）、監視音声ソース名（既定 `Desktop Audio`）が OBS 側と一致しているか確認してください。
+  - BGM ソース名（既定 `BGM`、`obs_media_sources.keyboardBgm`）および監視音声ソース名（既定 `Desktop Audio`、`obs_audio_sources.desktop`）が OBS 側と一致しているか確認してください。ソースが存在しない場合は画面の BGM ステータス欄およびブラウザコンソールにエラーが表示されます。
 
 ---
 

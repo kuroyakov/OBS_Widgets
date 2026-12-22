@@ -40,8 +40,7 @@ function createKeyboardSandbox({ hasConfigReady = true, initialEnv = null } = {}
   const env = initialEnv ? { ...initialEnv } : {
     OBS_DEFAULT_ADDRESS: 'ws://localhost:4455',
     OBS_DEFAULT_PASSWORD: '',
-    OBS_MEDIA_SOURCES: { bgm: 'BGM' },
-    OBS_FILTER_NAMES: { bgmFadeOut: 'Fade Out', bgmFadeIn: 'Fade In' },
+    OBS_MEDIA_SOURCES: { bgm: 'BGM', keyboardBgm: 'BGM' },
     OBS_AUDIO_SOURCES: { desktop: 'Desktop Audio' },
   };
   if (hasConfigReady) {
@@ -133,9 +132,8 @@ test('Issue #198: keyboard.js waits for configReady and resyncs custom OBS names
   // env-config が非同期マージする値をシミュレート
   h.env.OBS_DEFAULT_ADDRESS = 'ws://127.0.0.1:4466';
   h.env.OBS_DEFAULT_PASSWORD = 'merged-secret-password';
-  h.env.OBS_MEDIA_SOURCES.bgm = '作業用BGM';
-  h.env.OBS_FILTER_NAMES.bgmFadeIn = 'フェードイン';
-  h.env.OBS_FILTER_NAMES.bgmFadeOut = 'フェードアウト';
+  h.env.OBS_MEDIA_SOURCES.bgm = 'Private用BGM';
+  h.env.OBS_MEDIA_SOURCES.keyboardBgm = '鍵盤用BGM';
   h.env.OBS_AUDIO_SOURCES.desktop = 'デスクトップ音声キャプチャ';
 
   h.resolveConfigReady({});
@@ -149,10 +147,22 @@ test('Issue #198: keyboard.js waits for configReady and resyncs custom OBS names
   const cfg = h.getObsConfig();
   assert.equal(cfg.address, 'ws://127.0.0.1:4466');
   assert.equal(cfg.password, 'merged-secret-password');
-  assert.equal(cfg.bgmSource, '作業用BGM');
-  assert.equal(cfg.filterFadeIn, 'フェードイン');
-  assert.equal(cfg.filterFadeOut, 'フェードアウト');
+  assert.equal(cfg.bgmSource, '鍵盤用BGM');
+  assert.equal('filterFadeIn' in cfg, false);
+  assert.equal('filterFadeOut' in cfg, false);
   assert.equal(cfg.monitorAudioSource, 'デスクトップ音声キャプチャ');
+});
+
+test('Issue #202: empty keyboardBgm falls back to default BGM and never falls back to legacy bgm', async () => {
+  const h = createKeyboardSandbox();
+  h.env.OBS_MEDIA_SOURCES.bgm = '作業用BGM';
+  h.env.OBS_MEDIA_SOURCES.keyboardBgm = '';
+
+  h.resolveConfigReady({});
+  await new Promise((r) => setImmediate(r));
+
+  const cfg = h.getObsConfig();
+  assert.equal(cfg.bgmSource, 'BGM');
 });
 
 test('Issue #198: keyboard.js falls back to defaults and still connects when configReady rejects', async () => {
@@ -166,8 +176,8 @@ test('Issue #198: keyboard.js falls back to defaults and still connects when con
   assert.equal(h.createdClients[0].getConnectCalls(), 1);
   const cfg = h.getObsConfig();
   assert.equal(cfg.bgmSource, 'BGM');
-  assert.equal(cfg.filterFadeIn, 'Fade In');
-  assert.equal(cfg.filterFadeOut, 'Fade Out');
+  assert.equal('filterFadeIn' in cfg, false);
+  assert.equal('filterFadeOut' in cfg, false);
   assert.equal(cfg.monitorAudioSource, 'Desktop Audio');
 });
 

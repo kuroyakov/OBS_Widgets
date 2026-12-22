@@ -1595,8 +1595,7 @@ function makeSandbox(fetchFn, opts = {}) {
     'btn-ticker-add-preset', 'btn-ticker-save-presets', 'ticker-presets-list',
     'common-obs-card', 'common-obs-names-card', 'common-basic-card',
     'common-obs-port', 'common-obs-password', 'common-obs-pw-status',
-    'common-obs-audio-desktop', 'common-obs-media-bgm',
-    'common-obs-filter-bgm-fade-in', 'common-obs-filter-bgm-fade-out',
+    'common-obs-audio-desktop', 'common-obs-media-keyboard-bgm',
     'common-streamer-name', 'common-channel-name', 'common-youtube-handle',
     'btn-common-obs-test', 'btn-common-obs-save', 'btn-common-obs-names-save', 'btn-common-save', 'common-obs-result',
     'ext-twitch-redirect-uri', 'ext-tc-redirect-uri', 'ext-yt-redirect-uri',
@@ -2144,7 +2143,7 @@ const presetUseBtn = findByClass(sbCorrupt.byId['ticker-presets-list'], 'btn-sec
 assert.ok(presetUseBtn, 'ticker preset display button should exist');
 presetUseBtn.click();
 sbCorrupt.byId['btn-common-obs-save'].click();
-sbCorrupt.byId['common-obs-media-bgm'].value = 'CustomBGM';
+sbCorrupt.byId['common-obs-media-keyboard-bgm'].value = 'CustomBGM';
 sbCorrupt.byId['btn-common-obs-names-save'].click();
 sbCorrupt.byId['common-channel-name'].value = 'chan';
 sbCorrupt.byId['btn-common-save'].click();
@@ -2285,17 +2284,21 @@ assert.strictEqual(sb.byId['tab-integrations'].hidden, false, '#integrations has
         for dom_id in (
             "common-obs-names-card",
             "common-obs-audio-desktop",
-            "common-obs-media-bgm",
-            "common-obs-filter-bgm-fade-in",
-            "common-obs-filter-bgm-fade-out",
+            "common-obs-media-keyboard-bgm",
             "btn-common-obs-names-save",
         ):
             self.assertIn(f'id="{dom_id}"', html)
-        self.assertNotIn('id="common-obs-hub-enabled"', html)
+        for removed_id in (
+            "common-obs-media-bgm",
+            "common-obs-filter-bgm-fade-in",
+            "common-obs-filter-bgm-fade-out",
+            "common-obs-hub-enabled",
+        ):
+            self.assertNotIn(f'id="{removed_id}"', html)
         self.assertNotIn("?obs_hub=0", html)
 
         self._run_admin_script(r"""
-// Part 1: Normal load, diff save, empty reset (obs_hub_enabled toggle removed in Phase 3)
+// Part 1: Normal load, diff save, empty reset, Private key preservation (Issue #202)
 const saves = [];
 const sb = makeSandbox(async (url, opts) => {
   if (url === '/api/twitch/save-config') {
@@ -2307,40 +2310,40 @@ const sb = makeSandbox(async (url, opts) => {
   return { ok: true, status: 200, json: async () => defaultCfg({
     obs_ws_port: 4455,
     obs_audio_sources: { desktop: 'MyDesktop', keyboardVisualizer: 'KeepKB' },
-    obs_media_sources: { bgm: 'MyBGM', intro: 'KeepIntro' },
-    obs_filter_names: { bgmFadeIn: 'MyIn', bgmFadeOut: 'MyOut', introMove: 'KeepMove' },
+    obs_media_sources: { bgm: 'PrivateBGM', keyboardBgm: 'MyKeyboardBGM', intro: 'KeepIntro' },
+    obs_filter_names: { bgmFadeIn: 'KeepIn', bgmFadeOut: 'KeepOut', introMove: 'KeepMove' },
   }) };
 });
 vm.runInNewContext(code, sb, { filename: jsPath });
 await flush();
 
 assert.strictEqual(sb.byId['common-obs-audio-desktop'].value, 'MyDesktop');
-assert.strictEqual(sb.byId['common-obs-media-bgm'].value, 'MyBGM');
-assert.strictEqual(sb.byId['common-obs-filter-bgm-fade-in'].value, 'MyIn');
-assert.strictEqual(sb.byId['common-obs-filter-bgm-fade-out'].value, 'MyOut');
+assert.strictEqual(sb.byId['common-obs-media-keyboard-bgm'].value, 'MyKeyboardBGM');
 
 // Unchanged obs names -> no POST
 sb.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(saves.length, 0, 'unchanged obs names must not send save request');
 
-// Update bgm (with whitespace) -> sends trimmed public keys only
-sb.byId['common-obs-media-bgm'].value = '  作業BGM  ';
+// Update keyboardBgm (with whitespace) -> sends trimmed public keys only (never sends bgm / obs_filter_names)
+sb.byId['common-obs-media-keyboard-bgm'].value = '  鍵盤BGM  ';
 sb.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(saves.length, 1);
 assert.deepStrictEqual(saves[0], {
   obs_audio_sources: { desktop: 'MyDesktop' },
-  obs_media_sources: { bgm: '作業BGM' },
-  obs_filter_names: { bgmFadeIn: 'MyIn', bgmFadeOut: 'MyOut' },
+  obs_media_sources: { keyboardBgm: '鍵盤BGM' },
 });
+assert.strictEqual('obs_filter_names' in saves[0], false);
+assert.strictEqual('bgm' in saves[0].obs_media_sources, false);
+assert.strictEqual(sb.byId['btn-common-obs-names-save'].disabled, false);
 
-// Clear bgm to empty string -> sends "" (default fallback)
-sb.byId['common-obs-media-bgm'].value = '';
+// Clear keyboardBgm to empty string -> sends "" (default 'BGM', no fallback to bgm)
+sb.byId['common-obs-media-keyboard-bgm'].value = '';
 sb.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(saves.length, 2);
-assert.deepStrictEqual(saves[1].obs_media_sources, { bgm: '' });
+assert.deepStrictEqual(saves[1].obs_media_sources, { keyboardBgm: '' });
 
 // Unchanged after save -> no POST
 sb.byId['btn-common-obs-names-save'].click();
@@ -2352,6 +2355,34 @@ sb.byId['btn-common-obs-save'].click();
 await flush();
 assert.strictEqual(saves.length, 3);
 assert.deepStrictEqual(saves[2], { obs_ws_port: 4455 });
+
+// Part 1b: Legacy obs_media_sources.bgm present without keyboardBgm -> input stays empty (no fallback)
+const sbNoFallback = makeSandbox(async (url) => {
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => defaultCfg({
+    obs_media_sources: { bgm: 'LegacyPrivateBGM' },
+  }) };
+});
+vm.runInNewContext(code, sbNoFallback, { filename: jsPath });
+await flush();
+assert.strictEqual(sbNoFallback.byId['common-obs-media-keyboard-bgm'].value, '');
+
+// Part 1c: Save failure must re-enable #btn-common-obs-names-save (ST-3)
+const sbFail = makeSandbox(async (url) => {
+  if (url === '/api/twitch/save-config') {
+    return { ok: false, status: 500, json: async () => ({ error: 'disk error' }) };
+  }
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => defaultCfg({}) };
+});
+vm.runInNewContext(code, sbFail, { filename: jsPath });
+await flush();
+sbFail.byId['common-obs-media-keyboard-bgm'].value = 'FailBGM';
+sbFail.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(sbFail.byId['btn-common-obs-names-save'].disabled, false, 'save failure must not leave button disabled');
 
 // Part 2: LAN unauthenticated (obs_* maps omitted/undefined) must not throw and defaults to empty strings
 const sbLan = makeSandbox(async (url) => {
@@ -2365,9 +2396,7 @@ const sbLan = makeSandbox(async (url) => {
 vm.runInNewContext(code, sbLan, { filename: jsPath });
 await flush();
 assert.strictEqual(sbLan.byId['common-obs-audio-desktop'].value, '');
-assert.strictEqual(sbLan.byId['common-obs-media-bgm'].value, '');
-assert.strictEqual(sbLan.byId['common-obs-filter-bgm-fade-in'].value, '');
-assert.strictEqual(sbLan.byId['common-obs-filter-bgm-fade-out'].value, '');
+assert.strictEqual(sbLan.byId['common-obs-media-keyboard-bgm'].value, '');
 
 // Part 3: Server unavailable blocks #btn-common-obs-names-save; focus recovery restores values
 let down = true;
@@ -2382,13 +2411,12 @@ const sbRec = makeSandbox(async (url, opts) => {
   if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
   return { ok: true, status: 200, json: async () => defaultCfg({
     obs_audio_sources: { desktop: 'RecDesktop' },
-    obs_media_sources: { bgm: 'RecBGM' },
-    obs_filter_names: { bgmFadeIn: 'RecIn', bgmFadeOut: 'RecOut' },
+    obs_media_sources: { keyboardBgm: 'RecKeyboardBGM', bgm: 'RecPrivateBGM' },
   }) };
 });
 vm.runInNewContext(code, sbRec, { filename: jsPath });
 await flush();
-sbRec.byId['common-obs-media-bgm'].value = 'ShouldBlock';
+sbRec.byId['common-obs-media-keyboard-bgm'].value = 'ShouldBlock';
 sbRec.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(recSaves.length, 0, 'server unavailable must block obs names save');
@@ -2396,7 +2424,5 @@ down = false;
 sbRec.emitWin('focus');
 await flush();
 assert.strictEqual(sbRec.byId['common-obs-audio-desktop'].value, 'RecDesktop');
-assert.strictEqual(sbRec.byId['common-obs-media-bgm'].value, 'RecBGM');
-assert.strictEqual(sbRec.byId['common-obs-filter-bgm-fade-in'].value, 'RecIn');
-assert.strictEqual(sbRec.byId['common-obs-filter-bgm-fade-out'].value, 'RecOut');
+assert.strictEqual(sbRec.byId['common-obs-media-keyboard-bgm'].value, 'RecKeyboardBGM');
 """)

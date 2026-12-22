@@ -77,6 +77,7 @@
   const OBS_MEDIA_SOURCES = Object.assign({
     intro: 'Intro BGM',
     bgm:   'BGM',
+    keyboardBgm: 'BGM',
     outro: 'Outro BGM',
     keyboardVisualizer: 'KeyboardVisualizer',
     pngtuber: PNGTUBER_SOURCE_NAME

@@ -10,7 +10,8 @@ window.OBS_LOCAL_ENV = {
   // OBS のシーン名・ソース名・フィルタ名が既定値と異なる場合は、必要なものだけ
   // 上書きできます（例）:
   // OBS_SCENE_NAMES: { starting: '開始画面', liveMain: 'メイン', liveChat: '雑談', ending: '終了画面', intermission: '中断画面' },
-  // OBS_MEDIA_SOURCES: { intro: 'イントロ', bgm: 'BGMソース', outro: 'アウトロ', keyboardVisualizer: 'KeyboardVisualizer' },
+  // OBS_MEDIA_SOURCES: { intro: 'イントロ', bgm: 'BGMソース', keyboardBgm: 'BGMソース', outro: 'アウトロ', keyboardVisualizer: 'KeyboardVisualizer' },
+  // 拡張モジュール等（外部プラグインのフェードフィルタ等）で利用するフィルタ名の上書き例:
   // OBS_FILTER_NAMES: { bgmFadeIn: 'フェードイン', bgmFadeOut: 'フェードアウト' },
   // OBS_AUDIO_SOURCES: { desktop: 'デスクトップ音声' },
   // 統合サーバーの待ち受けポート (OBS_WIDGETS_PORT) を 8080 から変更した場合のローカル上書き例（省略時は 8080）:
