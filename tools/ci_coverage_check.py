@@ -477,8 +477,11 @@ def compute_covered_tests(
 
                 # 1) Python unittest / 直接実行
                 if cmd in ("python", "python3"):
-                    if len(tokens) >= 4 and tokens[1] == "-m" and tokens[2] == "unittest":
-                        sub = tokens[3:]
+                    py_idx = 1
+                    while py_idx < len(tokens) and tokens[py_idx] == "-u":
+                        py_idx += 1
+                    if len(tokens) >= py_idx + 3 and tokens[py_idx] == "-m" and tokens[py_idx + 1] == "unittest":
+                        sub = tokens[py_idx + 2 :]
                         if sub and sub[0] == "discover":
                             start_dir = "."
                             pattern = "test*.py"

@@ -41,6 +41,7 @@ def _git(repo, *args):
         env=env,
         capture_output=True,
         text=True,
+        timeout=10,
         check=True,
     )
 
