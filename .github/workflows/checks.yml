@@ -105,13 +105,14 @@ jobs:
           persist-credentials: false
 
       - name: Run Windows unit tests
+        timeout-minutes: 5
         env:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m unittest tools/test_windows_smoke.py tools/test_build_package.py server/test_windows_server.py
+          python -u -m unittest -v tools/test_windows_smoke.py tools/test_build_package.py server/test_windows_server.py
 
       - name: Build obs-widgets Windows ZIP (with Embeddable Python)
         env:
