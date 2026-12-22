@@ -543,10 +543,10 @@
       <div class="card" id="common-obs-names-card">
         <div class="card-head">
           <div>
-            <h2>OBS ソース名設定</h2>
-            <p class="hint">KeyboardVisualizer（BGM 自動ダッキング）が参照する OBS ソース名が既定値と異なる場合に入力します。OBS 標準の obs-websocket 音量制御で動作するため外部プラグイン・Lua スクリプトは不要です。空欄のまま保存すると各ウィジェットの既定値が使われます。</p>
+            <h2>OBS ソース名・BGM フェード設定</h2>
+            <p class="hint">KeyboardVisualizer（BGM 自動ダッキング）が参照する OBS ソース名やフェード時間を設定します。OBS 標準の obs-websocket 音量制御で動作するため外部プラグイン・Lua スクリプトは不要です。ソース名を空欄のまま保存すると各ウィジェットの既定値が使われます。</p>
           </div>
-          <button id="btn-common-obs-names-save" type="button" class="btn btn-primary">ソース名を保存</button>
+          <button id="btn-common-obs-names-save" type="button" class="btn btn-primary">ソース名・BGM 設定を保存</button>
         </div>
 
         <div class="form-grid-2">
@@ -559,6 +559,16 @@
             <label for="common-obs-media-keyboard-bgm">BGM ソース名（KeyboardVisualizer 専用）</label>
             <input id="common-obs-media-keyboard-bgm" type="text" maxlength="200" placeholder="既定: BGM">
             <span class="hint"><code>obs_media_sources.keyboardBgm</code> — 演奏時に WebSocket 経由で音量フェードする BGM ソース（空欄時は既定 <code>BGM</code>、旧 <code>obs_media_sources.bgm</code> とは独立）。</span>
+          </div>
+          <div class="field">
+            <label for="common-kb-bgm-fade-out-ms">BGM フェードアウト時間 (ms)</label>
+            <input id="common-kb-bgm-fade-out-ms" type="number" min="0" max="10000" step="1" placeholder="既定: 1200">
+            <span class="hint"><code>keyboard_bgm_fade_out_ms</code> — 演奏開始時のフェード時間（整数 0〜10000 ms、0 で即時切替、空欄保存時は既定 <code>1200</code> ms）。</span>
+          </div>
+          <div class="field">
+            <label for="common-kb-bgm-fade-in-ms">BGM フェードイン時間 (ms)</label>
+            <input id="common-kb-bgm-fade-in-ms" type="number" min="0" max="10000" step="1" placeholder="既定: 1200">
+            <span class="hint"><code>keyboard_bgm_fade_in_ms</code> — 無音 5 秒後・停止時の復帰フェード時間（整数 0〜10000 ms、0 で即時切替、空欄保存時は既定 <code>1200</code> ms）。</span>
           </div>
         </div>
 

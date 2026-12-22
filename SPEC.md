@@ -101,7 +101,7 @@
 
 - `shared/env-config.js`: 環境定数の既定値と `GET /api/config`（正本 `data/twitch_config.json`）からの
   自動反映。旧 `shared/env-config.local.js` は移行元としてのみ扱い、手動編集は不要です。
-  - **公開側 BGM ダッキング契約（`KeyboardVisualizer`）**: OBS 標準の obs-websocket（`GetInputVolume` / `SetInputVolume`）による段階音量制御（`1200 ms` / `50 ms` 刻み、完全消音⇔基準音量復帰）で動作し、外部プラグイン・Lua スクリプトは不要です。対象ソースは `obs_media_sources.keyboardBgm`（空欄時は既定 `'BGM'`、`obs_media_sources.bgm` へはフォールバックしない）および無音監視対象 `obs_audio_sources.desktop`（既定 `'Desktop Audio'`）を参照します（公開側 `KeyboardVisualizer` のみが対象で、`obs_filter_names.bgmFadeIn` / `bgmFadeOut` には依存しません）。
+  - **公開側 BGM ダッキング契約（`KeyboardVisualizer`）**: OBS 標準の obs-websocket（`GetInputVolume` / `SetInputVolume`）による段階音量制御（Web Worker ステップタイマー駆動＋実経過時間ベース補間＋Worker 失敗時 `setTimeout` フォールバック、`50 ms` 刻み、完全消音⇔基準音量復帰）で動作し、外部プラグイン・Lua スクリプトは不要です。フェード時間は `keyboard_bgm_fade_out_ms` / `keyboard_bgm_fade_in_ms`（既定各 `1200 ms`、整数 `0〜10000 ms`、`0` で即時切替）で個別設定でき、対象ソースは `obs_media_sources.keyboardBgm`（空欄時は既定 `'BGM'`、`obs_media_sources.bgm` へはフォールバックしない）および無音監視対象 `obs_audio_sources.desktop`（既定 `'Desktop Audio'`）を参照します（公開側 `KeyboardVisualizer` のみが対象で、`obs_filter_names.bgmFadeIn` / `bgmFadeOut` には依存しません）。
   - **OBS 名前マップのキー単位マージ契約**: `POST /api/twitch/save-config` における `obs_scene_names` / `obs_media_sources` / `obs_filter_names` / `obs_audio_sources` はサーバー側 `_CONFIG_LOCK` 下でキー単位マージされるため、公開側 Admin 保存により拡張側（Private Controller 等）が参照する固有キー（`obs_media_sources.bgm`・`obs_filter_names.bgmFadeIn` / `bgmFadeOut` 等）は上書き・削除されません。
 - `shared/api-token.js`: 状態変更系 API 用トークンの付与。
 - `shared/page-ready.js`: ページの読み込み完了をサーバーへ知らせる合図。

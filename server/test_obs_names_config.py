@@ -232,6 +232,8 @@ class TestApiConfigObsNamesHttp(unittest.TestCase):
         self.assertEqual(body["obs_filter_names"], {"bgmFadeIn": "フェードイン"})
         self.assertEqual(body["obs_audio_sources"], {"desktop": "デスクトップ音声"})
         self.assertEqual(body["pngtuber_source_name"], "ローカルアバター（本人）")
+        self.assertEqual(body["keyboard_bgm_fade_out_ms"], 1200)
+        self.assertEqual(body["keyboard_bgm_fade_in_ms"], 1200)
 
         # 2. Origin: null: 名前設定フィールドが返らず、pngtuber_source_name もフォールバックされない
         status, _, raw = _raw_http_request(
@@ -375,10 +377,11 @@ async function runEnvConfig({ localEnv, fetchImpl }) {
 }
 
 (async () => {
-  // 1. 認証済み応答 (ok) + localEnv 優先
+  // 1. 認証済み応答 (ok) + localEnv 優先 + BGMフェード時間反映 (Issue #218)
   const envOk = await runEnvConfig({
     localEnv: {
       OBS_SCENE_NAMES: { starting: 'ローカル優先（開始）' },
+      KEYBOARD_BGM_FADE_OUT_MS: 350,
     },
     fetchImpl: async () => ({
       ok: true,
@@ -388,6 +391,8 @@ async function runEnvConfig({ localEnv, fetchImpl }) {
         obs_media_sources: { bgm: 'BGM_JP' },
         obs_filter_names: { bgmFadeIn: 'フェードイン' },
         obs_audio_sources: { desktop: 'デスクトップ音声' },
+        keyboard_bgm_fade_out_ms: 900,
+        keyboard_bgm_fade_in_ms: 2400,
         lan_ips: ['198.51.100.10'],
       }),
     }),
@@ -398,6 +403,24 @@ async function runEnvConfig({ localEnv, fetchImpl }) {
   assert.strictEqual(envOk.OBS_MEDIA_SOURCES.bgm, 'BGM_JP');
   assert.strictEqual(envOk.OBS_FILTER_NAMES.bgmFadeIn, 'フェードイン');
   assert.strictEqual(envOk.OBS_AUDIO_SOURCES.desktop, 'デスクトップ音声');
+  assert.strictEqual(envOk.KEYBOARD_BGM_FADE_OUT_MS, 350);
+  assert.strictEqual(envOk.KEYBOARD_BGM_FADE_IN_MS, 2400);
+
+  // 1b. サーバーから不正なフェード時間が返った場合は既定 1200 にフォールバック
+  const envInvalidFade = await runEnvConfig({
+    localEnv: null,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        obs_media_sources: { keyboardBgm: 'BGM' },
+        keyboard_bgm_fade_out_ms: -10,
+        keyboard_bgm_fade_in_ms: 'bad',
+      }),
+    }),
+  });
+  assert.strictEqual(envInvalidFade.KEYBOARD_BGM_FADE_OUT_MS, 1200);
+  assert.strictEqual(envInvalidFade.KEYBOARD_BGM_FADE_IN_MS, 1200);
 
   // 2. 未認証 LAN 応答 (200 だが名前フィールドなし -> unauthorized)
   const envUnauth200 = await runEnvConfig({

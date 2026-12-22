@@ -67,6 +67,7 @@ from .config import (
     validate_obs_password,
     DEFAULT_ENABLED_WIDGETS,
     DEFAULT_WIDGET_STYLES,
+    DEFAULT_KEYBOARD_BGM_FADE_MS,
 )
 
 try:
@@ -1857,6 +1858,12 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     "pngtuber_source_name": config.get("pngtuber_source_name", ""),
                     "current_ticker": config.get("current_ticker", ""),
                     "ticker_speed": config.get("ticker_speed", 80),
+                    "keyboard_bgm_fade_out_ms": config.get(
+                        "keyboard_bgm_fade_out_ms", DEFAULT_KEYBOARD_BGM_FADE_MS
+                    ),
+                    "keyboard_bgm_fade_in_ms": config.get(
+                        "keyboard_bgm_fade_in_ms", DEFAULT_KEYBOARD_BGM_FADE_MS
+                    ),
                     "title_templates": config.get("title_templates"),
                     "ticker_presets": config.get("ticker_presets"),
                     "x_share_prefix": config.get("x_share_prefix"),

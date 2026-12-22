@@ -9,9 +9,10 @@ const vm = require('node:vm');
 const KEYBOARD_JS_PATH = path.resolve(__dirname, '../js/keyboard.js');
 const KEYBOARD_CODE = fs.readFileSync(KEYBOARD_JS_PATH, 'utf8');
 
-function createKeyboardSandbox({ hasConfigReady = true, initialEnv = null } = {}) {
+function createKeyboardSandbox({ hasConfigReady = true, initialEnv = null, locationSearch = '' } = {}) {
   const createdClients = [];
   const obsCalls = [];
+  const consoleWarns = [];
   const elements = new Map();
   let resolveConfigReady = null;
   let rejectConfigReady = null;
@@ -51,7 +52,7 @@ function createKeyboardSandbox({ hasConfigReady = true, initialEnv = null } = {}
   }
 
   const sandbox = {
-    console: { log() {}, warn() {}, error() {} },
+    console: { log() {}, info() {}, warn(...args) { consoleWarns.push(args.join(' ')); }, error() {} },
     Promise,
     Date,
     Array,
@@ -60,7 +61,7 @@ function createKeyboardSandbox({ hasConfigReady = true, initialEnv = null } = {}
     Boolean,
     String,
     Object,
-    location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost' },
+    location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', search: locationSearch },
     document: {
       getElementById: makeEl,
       createElement: () => makeEl(`dyn-${elements.size}`),
@@ -119,6 +120,7 @@ function createKeyboardSandbox({ hasConfigReady = true, initialEnv = null } = {}
     env,
     createdClients,
     obsCalls,
+    consoleWarns,
     resolveConfigReady,
     rejectConfigReady,
     getObsConfig: () => vm.runInNewContext('OBS_CONFIG', sandbox),
@@ -188,4 +190,44 @@ test('Issue #198: keyboard.js connects immediately with defaults when configRead
   const cfg = h.getObsConfig();
   assert.equal(cfg.bgmSource, 'BGM');
   assert.equal(cfg.monitorAudioSource, 'Desktop Audio');
+  assert.equal(cfg.fadeOutMs, 1200);
+  assert.equal(cfg.fadeInMs, 1200);
+});
+
+test('Issue #218: configReady syncs fadeOutMs / fadeInMs, falls back to 1200 on invalid values, and respects valid query overrides', async () => {
+  // 1. Valid env values synced after configReady
+  const hValid = createKeyboardSandbox();
+  hValid.env.KEYBOARD_BGM_FADE_OUT_MS = 400;
+  hValid.env.KEYBOARD_BGM_FADE_IN_MS = 2500;
+  hValid.resolveConfigReady({});
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hValid.getObsConfig().fadeOutMs, 400);
+  assert.equal(hValid.getObsConfig().fadeInMs, 2500);
+
+  // 2. Invalid env values fall back to 1200 with warning
+  const hInvalid = createKeyboardSandbox();
+  hInvalid.env.KEYBOARD_BGM_FADE_OUT_MS = -5;
+  hInvalid.env.KEYBOARD_BGM_FADE_IN_MS = 'abc';
+  hInvalid.resolveConfigReady({});
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hInvalid.getObsConfig().fadeOutMs, 1200);
+  assert.equal(hInvalid.getObsConfig().fadeInMs, 1200);
+  assert.ok(hInvalid.consoleWarns.length >= 2);
+
+  // 3. Valid query overrides take precedence; invalid query override is ignored
+  const hQuery = createKeyboardSandbox({
+    hasConfigReady: false,
+    locationSearch: '?fade_out_ms=0&fade_in_ms=99999',
+    initialEnv: {
+      OBS_DEFAULT_ADDRESS: 'ws://localhost:4455',
+      OBS_DEFAULT_PASSWORD: '',
+      OBS_MEDIA_SOURCES: { keyboardBgm: 'BGM' },
+      OBS_AUDIO_SOURCES: { desktop: 'Desktop Audio' },
+      KEYBOARD_BGM_FADE_OUT_MS: 800,
+      KEYBOARD_BGM_FADE_IN_MS: 1800,
+    },
+  });
+  assert.equal(hQuery.getObsConfig().fadeOutMs, 0);
+  assert.equal(hQuery.getObsConfig().fadeInMs, 1800);
+  assert.ok(hQuery.consoleWarns.some((w) => w.includes('fade_in_ms')));
 });

@@ -1047,6 +1047,30 @@ def validate_widget_styles(value):
     return normalized
 
 
+DEFAULT_KEYBOARD_BGM_FADE_MS = 1200
+MIN_KEYBOARD_BGM_FADE_MS = 0
+MAX_KEYBOARD_BGM_FADE_MS = 10000
+KEYBOARD_BGM_FADE_CONFIG_KEYS = (
+    "keyboard_bgm_fade_out_ms",
+    "keyboard_bgm_fade_in_ms",
+)
+
+
+def validate_keyboard_bgm_fade_ms(value, field_name="keyboard_bgm_fade_ms"):
+    """KeyboardVisualizer の BGM フェード時間 (ms, 0〜10000 整数) を検証する (Issue #218)。"""
+    if value is None:
+        return DEFAULT_KEYBOARD_BGM_FADE_MS
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"{field_name} は {MIN_KEYBOARD_BGM_FADE_MS}〜{MAX_KEYBOARD_BGM_FADE_MS} の整数で指定してください"
+        )
+    if value < MIN_KEYBOARD_BGM_FADE_MS or value > MAX_KEYBOARD_BGM_FADE_MS:
+        raise ValueError(
+            f"{field_name} は {MIN_KEYBOARD_BGM_FADE_MS}〜{MAX_KEYBOARD_BGM_FADE_MS} の整数で指定してください"
+        )
+    return value
+
+
 def validate_ticker_speed(value):
     """お知らせバーのスクロール速度 (px/秒) を検証する。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1263,6 +1287,9 @@ def validate_client_obs_config_updates(data):
         validated["widget_styles"] = validate_widget_styles(validated["widget_styles"])
     if "ticker_speed" in validated:
         validated["ticker_speed"] = validate_ticker_speed(validated["ticker_speed"])
+    for fade_key in KEYBOARD_BGM_FADE_CONFIG_KEYS:
+        if fade_key in validated:
+            validated[fade_key] = validate_keyboard_bgm_fade_ms(validated[fade_key], fade_key)
     if "current_ticker" in validated:
         validated["current_ticker"] = validate_current_ticker(validated["current_ticker"])
     if "ticker_presets" in validated:
@@ -1339,6 +1366,22 @@ def _normalize_loaded_obs_fields(cfg):
                         pass
     cfg["widget_styles"] = merged_styles
 
+    for fade_key in KEYBOARD_BGM_FADE_CONFIG_KEYS:
+        raw_fade = cfg.get(fade_key)
+        if fade_key not in cfg or raw_fade is None:
+            cfg[fade_key] = DEFAULT_KEYBOARD_BGM_FADE_MS
+        elif (
+            isinstance(raw_fade, bool)
+            or not isinstance(raw_fade, int)
+            or raw_fade < MIN_KEYBOARD_BGM_FADE_MS
+            or raw_fade > MAX_KEYBOARD_BGM_FADE_MS
+        ):
+            print(
+                f"Warning: invalid {fade_key} in twitch_config.json;"
+                f" falling back to {DEFAULT_KEYBOARD_BGM_FADE_MS}"
+            )
+            cfg[fade_key] = DEFAULT_KEYBOARD_BGM_FADE_MS
+
     if "ticker_scene_map" in cfg:
         raw_presets = cfg.get("ticker_presets")
         loaded_preset_count = (
@@ -1385,6 +1428,8 @@ def _load_twitch_config_uncached_with_meta():
             "api_token": "",
             "current_ticker": "",
             "ticker_speed": 80,
+            "keyboard_bgm_fade_out_ms": DEFAULT_KEYBOARD_BGM_FADE_MS,
+            "keyboard_bgm_fade_in_ms": DEFAULT_KEYBOARD_BGM_FADE_MS,
             "refresh_token": "",
             "broadcaster_id": "",
             "channel_name": "",
@@ -1472,6 +1517,8 @@ CLIENT_WRITABLE_CONFIG_KEYS = frozenset({
     "streamer_name",
     "current_ticker",
     "ticker_speed",
+    "keyboard_bgm_fade_out_ms",
+    "keyboard_bgm_fade_in_ms",
     "ticker_presets",
     "ticker_scene_map",
     "title_templates",
