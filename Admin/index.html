@@ -543,32 +543,22 @@
       <div class="card" id="common-obs-names-card">
         <div class="card-head">
           <div>
-            <h2>OBS ソース・フィルタ名設定</h2>
-            <p class="hint">OBS 上のソース名・フィルタ名が既定値と異なる場合に入力します。空欄のまま保存すると各ウィジェットの既定値が使われます。</p>
+            <h2>OBS ソース名設定</h2>
+            <p class="hint">KeyboardVisualizer（BGM 自動ダッキング）が参照する OBS ソース名が既定値と異なる場合に入力します。OBS 標準の obs-websocket 音量制御で動作するため外部プラグイン・Lua スクリプトは不要です。空欄のまま保存すると各ウィジェットの既定値が使われます。</p>
           </div>
-          <button id="btn-common-obs-names-save" type="button" class="btn btn-primary">ソース・フィルタ名を保存</button>
+          <button id="btn-common-obs-names-save" type="button" class="btn btn-primary">ソース名を保存</button>
         </div>
 
         <div class="form-grid-2">
           <div class="field">
             <label for="common-obs-audio-desktop">監視対象オーディオソース名</label>
             <input id="common-obs-audio-desktop" type="text" maxlength="200" placeholder="既定: Desktop Audio">
-            <span class="hint"><code>obs_audio_sources.desktop</code> — BGM 自動ダッキングの無音監視対象。</span>
+            <span class="hint"><code>obs_audio_sources.desktop</code> — KeyboardVisualizer の BGM 自動ダッキング無音監視対象。</span>
           </div>
           <div class="field">
-            <label for="common-obs-media-bgm">BGM メディアソース名</label>
-            <input id="common-obs-media-bgm" type="text" maxlength="200" placeholder="既定: BGM">
-            <span class="hint"><code>obs_media_sources.bgm</code> — フェード切替対象の BGM ソース。</span>
-          </div>
-          <div class="field">
-            <label for="common-obs-filter-bgm-fade-in">BGM フェードインフィルタ名</label>
-            <input id="common-obs-filter-bgm-fade-in" type="text" maxlength="200" placeholder="既定: Fade In">
-            <span class="hint"><code>obs_filter_names.bgmFadeIn</code> — 無音復帰時に有効化するフィルタ。</span>
-          </div>
-          <div class="field">
-            <label for="common-obs-filter-bgm-fade-out">BGM フェードアウトフィルタ名</label>
-            <input id="common-obs-filter-bgm-fade-out" type="text" maxlength="200" placeholder="既定: Fade Out">
-            <span class="hint"><code>obs_filter_names.bgmFadeOut</code> — 演奏開始時に有効化するフィルタ。</span>
+            <label for="common-obs-media-keyboard-bgm">BGM ソース名（KeyboardVisualizer 専用）</label>
+            <input id="common-obs-media-keyboard-bgm" type="text" maxlength="200" placeholder="既定: BGM">
+            <span class="hint"><code>obs_media_sources.keyboardBgm</code> — 演奏時に WebSocket 経由で音量フェードする BGM ソース（空欄時は既定 <code>BGM</code>、旧 <code>obs_media_sources.bgm</code> とは独立）。</span>
           </div>
         </div>
 

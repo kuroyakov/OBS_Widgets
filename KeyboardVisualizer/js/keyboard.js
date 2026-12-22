@@ -7,24 +7,31 @@ const OBS_CONFIG = {
   address: `ws://${wsHost}:4455`,
   password: '',
   bgmSource: 'BGM',
-  filterFadeOut: 'Fade Out',
-  filterFadeIn: 'Fade In',
   monitorAudioSource: 'Desktop Audio',
   silenceDbThreshold: -45, // 無音判定しきい値 (dB)
   silenceDuration: 5000    // 無音継続時間 (ms)
 };
 
+// WebSocket 音量段階制御の固定パラメータ (Issue #202)
+const BGM_FADE_DURATION_MS = 1200;
+const BGM_FADE_STEP_MS = 50;
+const BGM_FADE_STEPS = Math.max(1, Math.round(BGM_FADE_DURATION_MS / BGM_FADE_STEP_MS));
+const BGM_DUCK_STORAGE_KEY = 'obs_widgets_kv_bgm_duck_v1';
+
 function syncObsConfigFromEnv() {
   const env = window.OBSWidgetsEnv || {};
   const media = env.OBS_MEDIA_SOURCES || {};
-  const filters = env.OBS_FILTER_NAMES || {};
   const audio = env.OBS_AUDIO_SOURCES || {};
   OBS_CONFIG.address = env.OBS_DEFAULT_ADDRESS || `ws://${wsHost}:4455`;
   OBS_CONFIG.password = env.OBS_DEFAULT_PASSWORD || '';
-  OBS_CONFIG.bgmSource = media.bgm || 'BGM';
-  OBS_CONFIG.filterFadeOut = filters.bgmFadeOut || 'Fade Out';
-  OBS_CONFIG.filterFadeIn = filters.bgmFadeIn || 'Fade In';
-  OBS_CONFIG.monitorAudioSource = audio.desktop || 'Desktop Audio';
+  // KeyboardVisualizer 専用の BGM ソースキー (obs_media_sources.keyboardBgm)。
+  // 空欄時は既定 'BGM' を使い、旧 obs_media_sources.bgm へはフォールバックしない (Issue #202)。
+  OBS_CONFIG.bgmSource = (typeof media.keyboardBgm === 'string' && media.keyboardBgm.trim())
+    ? media.keyboardBgm.trim()
+    : 'BGM';
+  OBS_CONFIG.monitorAudioSource = (typeof audio.desktop === 'string' && audio.desktop.trim())
+    ? audio.desktop.trim()
+    : 'Desktop Audio';
   return OBS_CONFIG;
 }
 syncObsConfigFromEnv();
@@ -84,10 +91,9 @@ syncObsConfigFromEnv();
       // 点灯中の鍵盤をすべて消灯
       allNotesOff();
 
-      // フェード中だった場合は安全のためにBGMを通常音量に戻す
-      if (isBgmDucked) {
-        isBgmDucked = false;
-        setObsFilter(OBS_CONFIG.filterFadeIn, OBS_CONFIG.filterFadeOut);
+      // フェード中・ダッキング中だった場合は安全のためにBGMを通常音量に戻す
+      if (isBgmDucked || fadeDirection === 'out' || baseVolumeMul !== null) {
+        fadeBgmIn('停止中 (待機)', { keepSuspendedUi: true });
       }
 
       bgmInfo.textContent = '停止中 (待機)';
@@ -172,8 +178,200 @@ syncObsConfigFromEnv();
   let isObsConnected = false;
 
   let isBgmDucked = false;
+  let fadeDirection = null; // 'out' | 'in' | null
+  let fadeEpoch = 0;
+  let baseVolumeMul = null;
+  let currentVolumeMul = null;
+  let activeFadeTimerId = null;
+  let activeFadeTimerResolve = null;
+  let recoveryRetryTimerId = null;
+  let bgmFadeInRetryAfter = 0;
+  const BGM_RECOVERY_RETRY_MS = 2000;
+  const BGM_FADE_IN_RETRY_COOLDOWN_MS = 2000;
   let noteTimestamps = [];
   let lastSoundTime = Date.now();
+
+  function cancelRecoveryRetryTimer() {
+    if (recoveryRetryTimerId !== null) {
+      clearTimeout(recoveryRetryTimerId);
+      recoveryRetryTimerId = null;
+    }
+  }
+
+  function scheduleRecoveryRetry() {
+    cancelRecoveryRetryTimer();
+    if (!isObsConnected || !obs) return;
+    recoveryRetryTimerId = setTimeout(() => {
+      recoveryRetryTimerId = null;
+      if (!isObsConnected || !obs || fadeDirection !== null) return;
+      recoverDuckedBgmOnConnect();
+    }, BGM_RECOVERY_RETRY_MS);
+  }
+
+  function cancelActiveFadeTimer() {
+    if (activeFadeTimerId !== null) {
+      clearTimeout(activeFadeTimerId);
+      activeFadeTimerId = null;
+    }
+    if (activeFadeTimerResolve) {
+      const resolve = activeFadeTimerResolve;
+      activeFadeTimerResolve = null;
+      resolve();
+    }
+  }
+
+  function sleepFadeStep(ms) {
+    cancelActiveFadeTimer();
+    return new Promise((resolve) => {
+      activeFadeTimerResolve = resolve;
+      activeFadeTimerId = setTimeout(() => {
+        activeFadeTimerId = null;
+        activeFadeTimerResolve = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  function savePendingBaseVolume(sourceName, volumeMul) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      localStorage.setItem(BGM_DUCK_STORAGE_KEY, JSON.stringify({
+        sourceName,
+        baseVolumeMul: volumeMul,
+        updatedAt: Date.now()
+      }));
+    } catch (_) {}
+  }
+
+  function clearPendingBaseVolume() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      localStorage.removeItem(BGM_DUCK_STORAGE_KEY);
+    } catch (_) {}
+  }
+
+  function loadPendingBaseVolume() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return null;
+      const raw = localStorage.getItem(BGM_DUCK_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        typeof parsed.sourceName !== 'string' ||
+        !parsed.sourceName.trim() ||
+        typeof parsed.baseVolumeMul !== 'number' ||
+        !Number.isFinite(parsed.baseVolumeMul) ||
+        parsed.baseVolumeMul < 0
+      ) {
+        clearPendingBaseVolume();
+        return null;
+      }
+      return {
+        sourceName: parsed.sourceName.trim(),
+        baseVolumeMul: parsed.baseVolumeMul
+      };
+    } catch (_) {
+      clearPendingBaseVolume();
+      return null;
+    }
+  }
+
+  function classifyObsError(err) {
+    const code = err && typeof err.code === 'number' ? err.code : null;
+    const msg = err && err.message ? String(err.message) : '';
+    if (code === 600 || /ResourceNotFound|No source was found|not found/i.test(msg)) {
+      return 'resource_not_found';
+    }
+    if (code === 207 || /NotReady|not connected|socket|closed|timeout/i.test(msg)) {
+      return 'transient';
+    }
+    return 'unknown';
+  }
+
+  function reportBgmError(actionLabel, sourceName, err) {
+    const kind = classifyObsError(err);
+    const detail = (err && err.message) ? err.message : String(err || 'unknown error');
+    if (kind === 'resource_not_found') {
+      console.warn(`[KeyboardVisualizer] BGM ${actionLabel} 失敗 (ソース未検出: ${sourceName}):`, detail);
+      if (!isSuspended) {
+        bgmInfo.textContent = `エラー: ソース未検出 (${sourceName})`;
+        bgmInfo.style.color = '#ef4444';
+      }
+    } else if (kind === 'transient') {
+      console.warn(`[KeyboardVisualizer] BGM ${actionLabel} 一時エラー (${sourceName}):`, detail);
+      if (!isSuspended) {
+        bgmInfo.textContent = '一時エラー (OBS 未準備/切断)';
+        bgmInfo.style.color = '#f59e0b';
+      }
+    } else {
+      console.error(`[KeyboardVisualizer] BGM ${actionLabel} エラー (${sourceName}):`, err);
+      if (!isSuspended) {
+        bgmInfo.textContent = 'BGM制御エラー';
+        bgmInfo.style.color = '#ef4444';
+      }
+    }
+    return kind;
+  }
+
+  async function recoverDuckedBgmOnConnect() {
+    cancelRecoveryRetryTimer();
+    if (!isObsConnected || !obs) return;
+
+    let targetSource = OBS_CONFIG.bgmSource;
+    let targetVol = null;
+    if (typeof baseVolumeMul === 'number' && Number.isFinite(baseVolumeMul) && baseVolumeMul >= 0) {
+      targetVol = baseVolumeMul;
+    } else {
+      const stored = loadPendingBaseVolume();
+      if (stored) {
+        targetSource = stored.sourceName;
+        targetVol = stored.baseVolumeMul;
+        if (stored.sourceName === OBS_CONFIG.bgmSource) {
+          baseVolumeMul = stored.baseVolumeMul;
+        }
+      }
+    }
+    if (targetVol === null) return;
+
+    fadeEpoch += 1;
+    cancelActiveFadeTimer();
+    const myEpoch = fadeEpoch;
+    fadeDirection = 'in';
+
+    try {
+      await obs.call('SetInputVolume', {
+        inputName: targetSource,
+        inputVolumeMul: targetVol
+      });
+      if (myEpoch !== fadeEpoch) return;
+      isBgmDucked = false;
+      fadeDirection = null;
+      baseVolumeMul = null;
+      currentVolumeMul = null;
+      bgmFadeInRetryAfter = 0;
+      clearPendingBaseVolume();
+      if (!isSuspended) {
+        bgmInfo.textContent = '通常音量 (復帰完了)';
+        bgmInfo.style.color = '#38bdf8';
+      }
+    } catch (err) {
+      if (myEpoch !== fadeEpoch) return;
+      fadeDirection = null;
+      const kind = reportBgmError('再接続復帰', targetSource, err);
+      if (kind === 'resource_not_found') {
+        isBgmDucked = false;
+        baseVolumeMul = null;
+        currentVolumeMul = null;
+        bgmFadeInRetryAfter = 0;
+        clearPendingBaseVolume();
+      } else {
+        scheduleRecoveryRetry();
+      }
+    }
+  }
 
   // 購読セット (Issue #143 / P-05): 65536 = InputVolumeMeters
   const EVENT_SUBSCRIPTIONS_FULL = (1023 | 65536);
@@ -203,9 +401,15 @@ syncObsConfigFromEnv();
         obsInfo.className = 'status-ok';
         broadcastKeyboardState();
         syncMeterSubscription();
+        recoverDuckedBgmOnConnect();
       },
       onDisconnected: (err) => {
         isObsConnected = false;
+        // 進行中フェードとタイマーを必ず破棄 (T5 / ST-3)
+        fadeEpoch += 1;
+        cancelActiveFadeTimer();
+        cancelRecoveryRetryTimer();
+        fadeDirection = null;
         obsInfo.textContent = err && err.message ? `切断/再接続中 (${err.message})` : '切断 (再接続中...)';
         obsInfo.className = 'status-err';
       }
@@ -239,25 +443,182 @@ syncObsConfigFromEnv();
     initAndConnectObs();
   }
 
-  async function setObsFilter(filterToEnable, filterToDisable) {
+  function easeInOutCosine(t) {
+    return 0.5 - 0.5 * Math.cos(Math.PI * t);
+  }
+
+  async function fadeBgmOut() {
     if (!isObsConnected || !obs) return;
+    if (isBgmDucked || fadeDirection === 'out') return;
+
+    const sourceName = OBS_CONFIG.bgmSource;
+    cancelRecoveryRetryTimer();
+    fadeEpoch += 1;
+    cancelActiveFadeTimer();
+    const myEpoch = fadeEpoch;
+    fadeDirection = 'out';
+
+    let startVol;
+    // 基準音量は通常状態からの初回遷移時のみ GetInputVolume で取得・固定する (T2)
+    if (baseVolumeMul === null) {
+      const stored = loadPendingBaseVolume();
+      if (stored && stored.sourceName === sourceName) {
+        // 未復帰レコードがあれば優先採用し、GetInputVolume の 0 で上書きしない (T2)
+        baseVolumeMul = stored.baseVolumeMul;
+        startVol = (typeof currentVolumeMul === 'number' && Number.isFinite(currentVolumeMul))
+          ? currentVolumeMul
+          : 0;
+      } else {
+        let volRes;
+        try {
+          volRes = await obs.call('GetInputVolume', { inputName: sourceName });
+        } catch (err) {
+          if (myEpoch !== fadeEpoch) return;
+          fadeDirection = null;
+          reportBgmError('基準音量取得', sourceName, err);
+          return;
+        }
+        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) return;
+
+        const rawMul = volRes && typeof volRes.inputVolumeMul === 'number' ? volRes.inputVolumeMul : NaN;
+        if (!Number.isFinite(rawMul) || rawMul < 0) {
+          fadeDirection = null;
+          reportBgmError('基準音量取得', sourceName, new Error('invalid inputVolumeMul'));
+          return;
+        }
+        baseVolumeMul = rawMul;
+        currentVolumeMul = rawMul;
+        startVol = rawMul;
+        savePendingBaseVolume(sourceName, baseVolumeMul);
+      }
+    } else {
+      // フェードイン途中からの折り返し: baseVolumeMul は上書きせず現在音量から減衰する (T2)
+      startVol = (typeof currentVolumeMul === 'number' && Number.isFinite(currentVolumeMul))
+        ? currentVolumeMul
+        : baseVolumeMul;
+    }
+
+    isBgmDucked = true;
+    bgmFadeInRetryAfter = 0;
+    bgmInfo.textContent = 'フェードアウト中 (演奏開始)';
+    bgmInfo.style.color = '#f43f5e';
 
     try {
-      if (filterToDisable) {
-        await obs.call('SetSourceFilterEnabled', {
-          sourceName: OBS_CONFIG.bgmSource,
-          filterName: filterToDisable,
-          filterEnabled: false
-        }).catch(() => {});
+      for (let step = 1; step <= BGM_FADE_STEPS; step++) {
+        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) return;
+        const progress = step / BGM_FADE_STEPS;
+        const nextVol = (step === BGM_FADE_STEPS)
+          ? 0
+          : Math.max(0, startVol * (1 - easeInOutCosine(progress)));
+        await obs.call('SetInputVolume', {
+          inputName: sourceName,
+          inputVolumeMul: nextVol
+        });
+        if (myEpoch !== fadeEpoch) return;
+        currentVolumeMul = nextVol;
+        if (step < BGM_FADE_STEPS) {
+          await sleepFadeStep(BGM_FADE_STEP_MS);
+          if (myEpoch !== fadeEpoch) return;
+        }
       }
-
-      await obs.call('SetSourceFilterEnabled', {
-        sourceName: OBS_CONFIG.bgmSource,
-        filterName: filterToEnable,
-        filterEnabled: true
-      });
+      if (myEpoch !== fadeEpoch) return;
+      fadeDirection = null;
+      bgmInfo.textContent = '消音中 (演奏中)';
+      bgmInfo.style.color = '#f43f5e';
     } catch (err) {
-      console.error('OBS Filter Error:', err);
+      if (myEpoch !== fadeEpoch) return;
+      fadeDirection = null;
+      const kind = reportBgmError('フェードアウト', sourceName, err);
+      if (kind === 'resource_not_found') {
+        isBgmDucked = false;
+        baseVolumeMul = null;
+        currentVolumeMul = null;
+        clearPendingBaseVolume();
+      }
+    }
+  }
+
+  async function fadeBgmIn(doneLabel, options) {
+    const opts = options || {};
+    const keepSuspendedUi = Boolean(opts.keepSuspendedUi);
+
+    if (!isBgmDucked && fadeDirection !== 'out' && baseVolumeMul === null) return;
+
+    const sourceName = OBS_CONFIG.bgmSource;
+    cancelRecoveryRetryTimer();
+    fadeEpoch += 1;
+    cancelActiveFadeTimer();
+    const myEpoch = fadeEpoch;
+    isBgmDucked = false;
+
+    // GetInputVolume 完了前の中断など、まだ基準音量が確定していない場合はここで終了
+    if (typeof baseVolumeMul !== 'number' || !Number.isFinite(baseVolumeMul) || baseVolumeMul < 0) {
+      fadeDirection = null;
+      baseVolumeMul = null;
+      currentVolumeMul = null;
+      clearPendingBaseVolume();
+      return;
+    }
+
+    if (!isObsConnected || !obs) {
+      // 切断中は baseVolumeMul と localStorage 退避を保持し、再接続時に復帰させる (T5)
+      fadeDirection = null;
+      return;
+    }
+
+    const targetVol = baseVolumeMul;
+    const startVol = (typeof currentVolumeMul === 'number' && Number.isFinite(currentVolumeMul))
+      ? currentVolumeMul
+      : 0;
+    fadeDirection = 'in';
+
+    if (!keepSuspendedUi && !isSuspended) {
+      bgmInfo.textContent = 'フェードイン中 (復帰)';
+      bgmInfo.style.color = '#38bdf8';
+    }
+
+    try {
+      for (let step = 1; step <= BGM_FADE_STEPS; step++) {
+        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) return;
+        const progress = step / BGM_FADE_STEPS;
+        const nextVol = (step === BGM_FADE_STEPS)
+          ? targetVol
+          : Math.max(0, startVol + (targetVol - startVol) * easeInOutCosine(progress));
+        await obs.call('SetInputVolume', {
+          inputName: sourceName,
+          inputVolumeMul: nextVol
+        });
+        if (myEpoch !== fadeEpoch) return;
+        currentVolumeMul = nextVol;
+        if (step < BGM_FADE_STEPS) {
+          await sleepFadeStep(BGM_FADE_STEP_MS);
+          if (myEpoch !== fadeEpoch) return;
+        }
+      }
+      if (myEpoch !== fadeEpoch) return;
+      fadeDirection = null;
+      baseVolumeMul = null;
+      currentVolumeMul = null;
+      bgmFadeInRetryAfter = 0;
+      clearPendingBaseVolume();
+      if (!keepSuspendedUi && !isSuspended) {
+        bgmInfo.textContent = doneLabel || '通常音量 (無音5秒検知)';
+        bgmInfo.style.color = '#38bdf8';
+      }
+    } catch (err) {
+      if (myEpoch !== fadeEpoch) return;
+      fadeDirection = null;
+      const kind = reportBgmError('フェードイン', sourceName, err);
+      if (kind === 'resource_not_found') {
+        baseVolumeMul = null;
+        currentVolumeMul = null;
+        bgmFadeInRetryAfter = 0;
+        clearPendingBaseVolume();
+      } else {
+        // 一時エラー時は消音固着を防ぐため isBgmDucked を戻し、クールダウン後に再試行 (T6)
+        isBgmDucked = true;
+        bgmFadeInRetryAfter = Date.now() + BGM_FADE_IN_RETRY_COOLDOWN_MS;
+      }
     }
   }
 
@@ -295,11 +656,13 @@ syncObsConfigFromEnv();
       meterInfo.textContent = `${currentDb.toFixed(1)} dB (無音: ${silenceSeconds}s)`;
       meterInfo.style.color = '#a78bfa';
 
-      if (isBgmDucked && silenceDurationMs >= OBS_CONFIG.silenceDuration) {
-        isBgmDucked = false;
-        bgmInfo.textContent = '通常音量 (無音5秒検知)';
-        bgmInfo.style.color = '#38bdf8';
-        setObsFilter(OBS_CONFIG.filterFadeIn, OBS_CONFIG.filterFadeOut);
+      if (
+        isBgmDucked &&
+        fadeDirection !== 'in' &&
+        silenceDurationMs >= OBS_CONFIG.silenceDuration &&
+        now >= bgmFadeInRetryAfter
+      ) {
+        fadeBgmIn('通常音量 (無音5秒検知)');
       }
     }
   }
@@ -314,12 +677,9 @@ syncObsConfigFromEnv();
     noteTimestamps.push(now);
     noteTimestamps = noteTimestamps.filter(t => now - t <= 5000);
 
-    if (noteTimestamps.length >= 5 && !isBgmDucked) {
-      isBgmDucked = true;
+    if (noteTimestamps.length >= 5 && !isBgmDucked && fadeDirection !== 'out') {
       lastSoundTime = now;
-      bgmInfo.textContent = 'フェードアウト中 (演奏開始)';
-      bgmInfo.style.color = '#f43f5e';
-      setObsFilter(OBS_CONFIG.filterFadeOut, OBS_CONFIG.filterFadeIn);
+      fadeBgmOut();
     }
   }
 

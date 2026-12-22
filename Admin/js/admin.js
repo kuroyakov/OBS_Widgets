@@ -297,9 +297,7 @@
     commonSnapshot: {
       obs_ws_port: 4455,
       obs_audio_desktop: '',
-      obs_media_bgm: '',
-      obs_filter_bgm_fade_in: '',
-      obs_filter_bgm_fade_out: '',
+      obs_media_keyboard_bgm: '',
       streamer_name: '',
       channel_name: '',
       youtube_handle: '',
@@ -1240,12 +1238,8 @@
       : '未設定です（OBS 側でパスワード認証が有効な場合は入力してください）';
     const audioDesktop = (cfg && cfg.obs_audio_sources && typeof cfg.obs_audio_sources.desktop === 'string')
       ? cfg.obs_audio_sources.desktop : '';
-    const mediaBgm = (cfg && cfg.obs_media_sources && typeof cfg.obs_media_sources.bgm === 'string')
-      ? cfg.obs_media_sources.bgm : '';
-    const filterFadeIn = (cfg && cfg.obs_filter_names && typeof cfg.obs_filter_names.bgmFadeIn === 'string')
-      ? cfg.obs_filter_names.bgmFadeIn : '';
-    const filterFadeOut = (cfg && cfg.obs_filter_names && typeof cfg.obs_filter_names.bgmFadeOut === 'string')
-      ? cfg.obs_filter_names.bgmFadeOut : '';
+    const mediaKeyboardBgm = (cfg && cfg.obs_media_sources && typeof cfg.obs_media_sources.keyboardBgm === 'string')
+      ? cfg.obs_media_sources.keyboardBgm : '';
     const streamerName = (cfg && cfg.streamer_name) || '';
     const channelName = (cfg && cfg.channel_name) || '';
     const youtubeHandle = (cfg && cfg.youtube_handle) || '';
@@ -1254,9 +1248,7 @@
     const elPw = document.getElementById('common-obs-password');
     const elPwStatus = document.getElementById('common-obs-pw-status');
     const elAudioDesktop = document.getElementById('common-obs-audio-desktop');
-    const elMediaBgm = document.getElementById('common-obs-media-bgm');
-    const elFilterFadeIn = document.getElementById('common-obs-filter-bgm-fade-in');
-    const elFilterFadeOut = document.getElementById('common-obs-filter-bgm-fade-out');
+    const elMediaKeyboardBgm = document.getElementById('common-obs-media-keyboard-bgm');
     const elStreamer = document.getElementById('common-streamer-name');
     const elChannel = document.getElementById('common-channel-name');
     const elYt = document.getElementById('common-youtube-handle');
@@ -1265,9 +1257,7 @@
     if (elPw) elPw.value = '';
     if (elPwStatus) elPwStatus.textContent = pwNote;
     if (elAudioDesktop) elAudioDesktop.value = audioDesktop;
-    if (elMediaBgm) elMediaBgm.value = mediaBgm;
-    if (elFilterFadeIn) elFilterFadeIn.value = filterFadeIn;
-    if (elFilterFadeOut) elFilterFadeOut.value = filterFadeOut;
+    if (elMediaKeyboardBgm) elMediaKeyboardBgm.value = mediaKeyboardBgm;
     if (elStreamer) elStreamer.value = streamerName;
     if (elChannel) elChannel.value = channelName;
     if (elYt) elYt.value = youtubeHandle;
@@ -1275,9 +1265,7 @@
     state.commonSnapshot = {
       obs_ws_port: port,
       obs_audio_desktop: audioDesktop.trim(),
-      obs_media_bgm: mediaBgm.trim(),
-      obs_filter_bgm_fade_in: filterFadeIn.trim(),
-      obs_filter_bgm_fade_out: filterFadeOut.trim(),
+      obs_media_keyboard_bgm: mediaKeyboardBgm.trim(),
       streamer_name: String(streamerName).trim(),
       channel_name: String(channelName).trim(),
       youtube_handle: String(youtubeHandle).trim(),
@@ -2741,31 +2729,26 @@
     if (btnCommonObsNamesSave) {
       btnCommonObsNamesSave.addEventListener('click', async () => {
         const elAudioDesktop = document.getElementById('common-obs-audio-desktop');
-        const elMediaBgm = document.getElementById('common-obs-media-bgm');
-        const elFilterFadeIn = document.getElementById('common-obs-filter-bgm-fade-in');
-        const elFilterFadeOut = document.getElementById('common-obs-filter-bgm-fade-out');
+        const elMediaKeyboardBgm = document.getElementById('common-obs-media-keyboard-bgm');
 
         const desktop = String((elAudioDesktop && elAudioDesktop.value) || '').trim();
-        const bgm = String((elMediaBgm && elMediaBgm.value) || '').trim();
-        const bgmFadeIn = String((elFilterFadeIn && elFilterFadeIn.value) || '').trim();
-        const bgmFadeOut = String((elFilterFadeOut && elFilterFadeOut.value) || '').trim();
+        const keyboardBgm = String((elMediaKeyboardBgm && elMediaKeyboardBgm.value) || '').trim();
 
         const snap = state.commonSnapshot || {};
         if (
           desktop === (snap.obs_audio_desktop || '')
-          && bgm === (snap.obs_media_bgm || '')
-          && bgmFadeIn === (snap.obs_filter_bgm_fade_in || '')
-          && bgmFadeOut === (snap.obs_filter_bgm_fade_out || '')
+          && keyboardBgm === (snap.obs_media_keyboard_bgm || '')
         ) {
           showToast('変更された項目はありません');
           return;
         }
 
+        // 公開側 KeyboardVisualizer のキーのみ送信し、拡張側の bgm / obs_filter_names 等はサーバー側キー単位マージで保全する (Issue #202 / ST-4)
         const payload = {
           obs_audio_sources: { desktop },
-          obs_media_sources: { bgm },
-          obs_filter_names: { bgmFadeIn, bgmFadeOut },
+          obs_media_sources: { keyboardBgm },
         };
+        btnCommonObsNamesSave.disabled = true;
         try {
           await apiSaveConfig(payload);
           if (state.config) {
@@ -2779,22 +2762,17 @@
               state.config.obs_media_sources && typeof state.config.obs_media_sources === 'object' ? state.config.obs_media_sources : {},
               payload.obs_media_sources
             );
-            state.config.obs_filter_names = Object.assign(
-              {},
-              state.config.obs_filter_names && typeof state.config.obs_filter_names === 'object' ? state.config.obs_filter_names : {},
-              payload.obs_filter_names
-            );
           }
           if (state.commonSnapshot) {
             state.commonSnapshot.obs_audio_desktop = desktop;
-            state.commonSnapshot.obs_media_bgm = bgm;
-            state.commonSnapshot.obs_filter_bgm_fade_in = bgmFadeIn;
-            state.commonSnapshot.obs_filter_bgm_fade_out = bgmFadeOut;
+            state.commonSnapshot.obs_media_keyboard_bgm = keyboardBgm;
           }
-          showToast('OBS ソース・フィルタ名を保存しました（対象ウィジェットの再読込で反映されます）');
+          showToast('OBS ソース名を保存しました（対象ウィジェットの再読込で反映されます）');
           refreshDashboardConfig();
         } catch (err) {
           showToast(err.message, true);
+        } finally {
+          btnCommonObsNamesSave.disabled = Boolean(state.configBlockedReason || state.serverUnavailable);
         }
       });
     }
