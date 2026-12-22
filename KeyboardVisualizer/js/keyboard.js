@@ -184,8 +184,29 @@ syncObsConfigFromEnv();
   let currentVolumeMul = null;
   let activeFadeTimerId = null;
   let activeFadeTimerResolve = null;
+  let recoveryRetryTimerId = null;
+  let bgmFadeInRetryAfter = 0;
+  const BGM_RECOVERY_RETRY_MS = 2000;
+  const BGM_FADE_IN_RETRY_COOLDOWN_MS = 2000;
   let noteTimestamps = [];
   let lastSoundTime = Date.now();
+
+  function cancelRecoveryRetryTimer() {
+    if (recoveryRetryTimerId !== null) {
+      clearTimeout(recoveryRetryTimerId);
+      recoveryRetryTimerId = null;
+    }
+  }
+
+  function scheduleRecoveryRetry() {
+    cancelRecoveryRetryTimer();
+    if (!isObsConnected || !obs) return;
+    recoveryRetryTimerId = setTimeout(() => {
+      recoveryRetryTimerId = null;
+      if (!isObsConnected || !obs || fadeDirection !== null) return;
+      recoverDuckedBgmOnConnect();
+    }, BGM_RECOVERY_RETRY_MS);
+  }
 
   function cancelActiveFadeTimer() {
     if (activeFadeTimerId !== null) {
@@ -296,6 +317,7 @@ syncObsConfigFromEnv();
   }
 
   async function recoverDuckedBgmOnConnect() {
+    cancelRecoveryRetryTimer();
     if (!isObsConnected || !obs) return;
 
     let targetSource = OBS_CONFIG.bgmSource;
@@ -307,6 +329,9 @@ syncObsConfigFromEnv();
       if (stored) {
         targetSource = stored.sourceName;
         targetVol = stored.baseVolumeMul;
+        if (stored.sourceName === OBS_CONFIG.bgmSource) {
+          baseVolumeMul = stored.baseVolumeMul;
+        }
       }
     }
     if (targetVol === null) return;
@@ -326,6 +351,7 @@ syncObsConfigFromEnv();
       fadeDirection = null;
       baseVolumeMul = null;
       currentVolumeMul = null;
+      bgmFadeInRetryAfter = 0;
       clearPendingBaseVolume();
       if (!isSuspended) {
         bgmInfo.textContent = '通常音量 (復帰完了)';
@@ -339,7 +365,10 @@ syncObsConfigFromEnv();
         isBgmDucked = false;
         baseVolumeMul = null;
         currentVolumeMul = null;
+        bgmFadeInRetryAfter = 0;
         clearPendingBaseVolume();
+      } else {
+        scheduleRecoveryRetry();
       }
     }
   }
@@ -379,6 +408,7 @@ syncObsConfigFromEnv();
         // 進行中フェードとタイマーを必ず破棄 (T5 / ST-3)
         fadeEpoch += 1;
         cancelActiveFadeTimer();
+        cancelRecoveryRetryTimer();
         fadeDirection = null;
         obsInfo.textContent = err && err.message ? `切断/再接続中 (${err.message})` : '切断 (再接続中...)';
         obsInfo.className = 'status-err';
@@ -422,6 +452,7 @@ syncObsConfigFromEnv();
     if (isBgmDucked || fadeDirection === 'out') return;
 
     const sourceName = OBS_CONFIG.bgmSource;
+    cancelRecoveryRetryTimer();
     fadeEpoch += 1;
     cancelActiveFadeTimer();
     const myEpoch = fadeEpoch;
@@ -430,27 +461,36 @@ syncObsConfigFromEnv();
     let startVol;
     // 基準音量は通常状態からの初回遷移時のみ GetInputVolume で取得・固定する (T2)
     if (baseVolumeMul === null) {
-      let volRes;
-      try {
-        volRes = await obs.call('GetInputVolume', { inputName: sourceName });
-      } catch (err) {
-        if (myEpoch !== fadeEpoch) return;
-        fadeDirection = null;
-        reportBgmError('基準音量取得', sourceName, err);
-        return;
-      }
-      if (myEpoch !== fadeEpoch || !isObsConnected || !obs) return;
+      const stored = loadPendingBaseVolume();
+      if (stored && stored.sourceName === sourceName) {
+        // 未復帰レコードがあれば優先採用し、GetInputVolume の 0 で上書きしない (T2)
+        baseVolumeMul = stored.baseVolumeMul;
+        startVol = (typeof currentVolumeMul === 'number' && Number.isFinite(currentVolumeMul))
+          ? currentVolumeMul
+          : 0;
+      } else {
+        let volRes;
+        try {
+          volRes = await obs.call('GetInputVolume', { inputName: sourceName });
+        } catch (err) {
+          if (myEpoch !== fadeEpoch) return;
+          fadeDirection = null;
+          reportBgmError('基準音量取得', sourceName, err);
+          return;
+        }
+        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) return;
 
-      const rawMul = volRes && typeof volRes.inputVolumeMul === 'number' ? volRes.inputVolumeMul : NaN;
-      if (!Number.isFinite(rawMul) || rawMul < 0) {
-        fadeDirection = null;
-        reportBgmError('基準音量取得', sourceName, new Error('invalid inputVolumeMul'));
-        return;
+        const rawMul = volRes && typeof volRes.inputVolumeMul === 'number' ? volRes.inputVolumeMul : NaN;
+        if (!Number.isFinite(rawMul) || rawMul < 0) {
+          fadeDirection = null;
+          reportBgmError('基準音量取得', sourceName, new Error('invalid inputVolumeMul'));
+          return;
+        }
+        baseVolumeMul = rawMul;
+        currentVolumeMul = rawMul;
+        startVol = rawMul;
+        savePendingBaseVolume(sourceName, baseVolumeMul);
       }
-      baseVolumeMul = rawMul;
-      currentVolumeMul = rawMul;
-      startVol = rawMul;
-      savePendingBaseVolume(sourceName, baseVolumeMul);
     } else {
       // フェードイン途中からの折り返し: baseVolumeMul は上書きせず現在音量から減衰する (T2)
       startVol = (typeof currentVolumeMul === 'number' && Number.isFinite(currentVolumeMul))
@@ -459,6 +499,7 @@ syncObsConfigFromEnv();
     }
 
     isBgmDucked = true;
+    bgmFadeInRetryAfter = 0;
     bgmInfo.textContent = 'フェードアウト中 (演奏開始)';
     bgmInfo.style.color = '#f43f5e';
 
@@ -504,6 +545,7 @@ syncObsConfigFromEnv();
     if (!isBgmDucked && fadeDirection !== 'out' && baseVolumeMul === null) return;
 
     const sourceName = OBS_CONFIG.bgmSource;
+    cancelRecoveryRetryTimer();
     fadeEpoch += 1;
     cancelActiveFadeTimer();
     const myEpoch = fadeEpoch;
@@ -557,6 +599,7 @@ syncObsConfigFromEnv();
       fadeDirection = null;
       baseVolumeMul = null;
       currentVolumeMul = null;
+      bgmFadeInRetryAfter = 0;
       clearPendingBaseVolume();
       if (!keepSuspendedUi && !isSuspended) {
         bgmInfo.textContent = doneLabel || '通常音量 (無音5秒検知)';
@@ -569,7 +612,12 @@ syncObsConfigFromEnv();
       if (kind === 'resource_not_found') {
         baseVolumeMul = null;
         currentVolumeMul = null;
+        bgmFadeInRetryAfter = 0;
         clearPendingBaseVolume();
+      } else {
+        // 一時エラー時は消音固着を防ぐため isBgmDucked を戻し、クールダウン後に再試行 (T6)
+        isBgmDucked = true;
+        bgmFadeInRetryAfter = Date.now() + BGM_FADE_IN_RETRY_COOLDOWN_MS;
       }
     }
   }
@@ -608,7 +656,12 @@ syncObsConfigFromEnv();
       meterInfo.textContent = `${currentDb.toFixed(1)} dB (無音: ${silenceSeconds}s)`;
       meterInfo.style.color = '#a78bfa';
 
-      if (isBgmDucked && silenceDurationMs >= OBS_CONFIG.silenceDuration) {
+      if (
+        isBgmDucked &&
+        fadeDirection !== 'in' &&
+        silenceDurationMs >= OBS_CONFIG.silenceDuration &&
+        now >= bgmFadeInRetryAfter
+      ) {
         fadeBgmIn('通常音量 (無音5秒検知)');
       }
     }

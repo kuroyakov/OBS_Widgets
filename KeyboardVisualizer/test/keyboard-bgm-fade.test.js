@@ -429,3 +429,140 @@ test('Issue #202 (T5): valid persisted duck state from prior reload is restored 
   assert.equal(setCalls[0].args.inputVolumeMul, 0.65);
   assert.equal(h.storageMap.has(STORAGE_KEY), false);
 });
+
+test('Issue #202 (T2): recovery transient error preserves stored baseVolumeMul and retries automatically', async () => {
+  let recoveryCalls = 0;
+  const h = createFadeHarness({
+    initialStorage: {
+      [STORAGE_KEY]: JSON.stringify({ sourceName: 'BGM', baseVolumeMul: 0.65, updatedAt: 99999 }),
+    },
+    onObsCall(req) {
+      if (req === 'SetInputVolume') {
+        recoveryCalls += 1;
+        if (recoveryCalls === 1) {
+          throw Object.assign(new Error('OBS is not ready'), { code: 207 });
+        }
+      }
+      return {};
+    },
+  });
+  await flushMicrotasks();
+  h.connect();
+  await flushMicrotasks();
+
+  assert.equal(recoveryCalls, 1);
+  assert.ok(h.storageMap.has(STORAGE_KEY), 'stored base volume must remain after transient error');
+  assert.equal(JSON.parse(h.storageMap.get(STORAGE_KEY)).baseVolumeMul, 0.65);
+  assert.equal(h.getActiveTimerCount(), 1, 'recovery retry timer must be scheduled');
+
+  // 再試行タイマー発火で自動復帰
+  await h.stepTimer(1);
+  assert.equal(recoveryCalls, 2);
+  const setCalls = h.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(setCalls[1].args.inputName, 'BGM');
+  assert.equal(setCalls[1].args.inputVolumeMul, 0.65);
+  assert.equal(h.storageMap.has(STORAGE_KEY), false, 'storage must be cleared after retry succeeds');
+  assert.equal(h.elements.get('bgm-info').textContent, '通常音量 (復帰完了)');
+});
+
+test('Issue #202 (T2): fadeBgmOut racing with in-flight recovery does not overwrite stored baseVolumeMul with 0', async () => {
+  let resolveRecovery = null;
+  let firstSetCall = true;
+  const h = createFadeHarness({
+    initialStorage: {
+      [STORAGE_KEY]: JSON.stringify({ sourceName: 'BGM', baseVolumeMul: 0.72, updatedAt: 99999 }),
+    },
+    onObsCall(req) {
+      if (req === 'GetInputVolume') {
+        return { inputVolumeMul: 0, inputVolumeDb: -100 };
+      }
+      if (req === 'SetInputVolume' && firstSetCall) {
+        firstSetCall = false;
+        return new Promise((resolve) => { resolveRecovery = resolve; });
+      }
+      return {};
+    },
+  });
+  await flushMicrotasks();
+  h.connect();
+  await flushMicrotasks();
+
+  assert.equal(typeof resolveRecovery, 'function', 'initial recovery SetInputVolume must be in-flight');
+
+  // 復帰完了前に演奏開始（fadeBgmOut 競合）
+  h.playNotes(5);
+  await flushMicrotasks();
+  await h.drainTimers();
+
+  assert.equal(h.obsCalls.filter((c) => c.req === 'GetInputVolume').length, 0, 'must not call GetInputVolume when baseVolumeMul is already restored');
+  assert.equal(JSON.parse(h.storageMap.get(STORAGE_KEY)).baseVolumeMul, 0.72, 'stored baseVolumeMul must not be overwritten with 0');
+
+  // 遅れて完了した旧復帰リクエストは無視されること
+  resolveRecovery({});
+  await flushMicrotasks();
+  assert.equal(JSON.parse(h.storageMap.get(STORAGE_KEY)).baseVolumeMul, 0.72, 'stale recovery completion must not clear storage');
+
+  // 無音5秒で元の 0.72 へ復帰
+  h.advanceTime(5000);
+  h.emitVolumeMeter(0);
+  await flushMicrotasks();
+  await h.drainTimers();
+
+  const setCalls = h.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(setCalls[setCalls.length - 1].args.inputVolumeMul, 0.72);
+  assert.equal(h.storageMap.has(STORAGE_KEY), false);
+});
+
+test('Issue #202 (T6): fadeBgmIn transient error restores isBgmDucked, throttles retries, and auto-recovers on next silence tick', async () => {
+  let shouldFailFadeIn = false;
+  const h = createFadeHarness({
+    onObsCall(req, args) {
+      if (req === 'GetInputVolume') {
+        return { inputVolumeMul: 0.8, inputVolumeDb: -1.94 };
+      }
+      if (req === 'SetInputVolume' && shouldFailFadeIn) {
+        shouldFailFadeIn = false;
+        throw Object.assign(new Error('OBS is not ready'), { code: 207 });
+      }
+      return {};
+    },
+  });
+  await flushMicrotasks();
+  h.connect();
+  await flushMicrotasks();
+
+  // 通常ダッキング完了
+  h.playNotes(5);
+  await flushMicrotasks();
+  await h.drainTimers();
+
+  const callsAfterDuck = h.obsCalls.filter((c) => c.req === 'SetInputVolume').length;
+  shouldFailFadeIn = true;
+
+  // 無音5秒でフェードイン試行 -> 一時エラー発生
+  h.advanceTime(5000);
+  h.emitVolumeMeter(0);
+  await flushMicrotasks();
+
+  const callsAfterFail = h.obsCalls.filter((c) => c.req === 'SetInputVolume').length;
+  assert.equal(callsAfterFail, callsAfterDuck + 1);
+  assert.ok(h.storageMap.has(STORAGE_KEY), 'storage must stay intact after transient fade-in error');
+  assert.ok(h.elements.get('bgm-info').textContent.includes('一時エラー'));
+
+  // クールダウン中は連打されない
+  h.advanceTime(500);
+  h.emitVolumeMeter(0);
+  await flushMicrotasks();
+  assert.equal(h.obsCalls.filter((c) => c.req === 'SetInputVolume').length, callsAfterFail, 'must throttle immediate retries');
+
+  // クールダウン経過後の無音継続で自動再試行 -> 0.8 へ復帰完了
+  h.advanceTime(1600);
+  h.emitVolumeMeter(0);
+  await flushMicrotasks();
+  await h.drainTimers();
+
+  const finalSetCalls = h.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(finalSetCalls[finalSetCalls.length - 1].args.inputVolumeMul, 0.8);
+  assert.equal(h.storageMap.has(STORAGE_KEY), false);
+  assert.equal(h.elements.get('bgm-info').textContent, '通常音量 (無音5秒検知)');
+});
