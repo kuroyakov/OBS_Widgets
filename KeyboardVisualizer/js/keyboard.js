@@ -8,20 +8,79 @@ const OBS_CONFIG = {
   password: '',
   bgmSource: 'BGM',
   monitorAudioSource: 'Desktop Audio',
+  fadeOutMs: 1200,
+  fadeInMs: 1200,
   silenceDbThreshold: -45, // 無音判定しきい値 (dB)
   silenceDuration: 5000    // 無音継続時間 (ms)
 };
 
-// WebSocket 音量段階制御の固定パラメータ (Issue #202)
-const BGM_FADE_DURATION_MS = 1200;
+// WebSocket 音量段階制御のパラメータ (Issue #202, #218)
+const DEFAULT_BGM_FADE_DURATION_MS = 1200;
+const MIN_BGM_FADE_DURATION_MS = 0;
+const MAX_BGM_FADE_DURATION_MS = 10000;
 const BGM_FADE_STEP_MS = 50;
-const BGM_FADE_STEPS = Math.max(1, Math.round(BGM_FADE_DURATION_MS / BGM_FADE_STEP_MS));
+const BGM_FADE_DIAG_LIMIT = 100;
+const BGM_FADE_WARN_STEP_GAP_MS = 250;
 const BGM_DUCK_STORAGE_KEY = 'obs_widgets_kv_bgm_duck_v1';
+
+function normalizeFadeDurationMs(raw, label) {
+  if (raw === undefined || raw === null) return DEFAULT_BGM_FADE_DURATION_MS;
+  if (
+    typeof raw === 'number' &&
+    Number.isInteger(raw) &&
+    raw >= MIN_BGM_FADE_DURATION_MS &&
+    raw <= MAX_BGM_FADE_DURATION_MS
+  ) {
+    return raw;
+  }
+  console.warn(`[KeyboardVisualizer] Invalid ${label} (${raw}); falling back to ${DEFAULT_BGM_FADE_DURATION_MS}ms`);
+  return DEFAULT_BGM_FADE_DURATION_MS;
+}
+
+function parseQueryParamsMap() {
+  const map = Object.create(null);
+  const search = (typeof location !== 'undefined' && typeof location.search === 'string') ? location.search : '';
+  if (!search || search.length <= 1) return map;
+  const raw = search.charAt(0) === '?' ? search.slice(1) : search;
+  const parts = raw.split('&');
+  for (let i = 0; i < parts.length; i++) {
+    const pair = parts[i];
+    if (!pair) continue;
+    const eqIdx = pair.indexOf('=');
+    const rawKey = eqIdx >= 0 ? pair.slice(0, eqIdx) : pair;
+    const rawVal = eqIdx >= 0 ? pair.slice(eqIdx + 1) : '';
+    try {
+      const k = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      const v = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+      map[k] = v;
+    } catch (_) {}
+  }
+  return map;
+}
+
+function parseFadeQueryOverride(raw, paramName) {
+  if (raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (/^[0-9]+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isInteger(n) && n >= MIN_BGM_FADE_DURATION_MS && n <= MAX_BGM_FADE_DURATION_MS) {
+      return n;
+    }
+  }
+  console.warn(`[KeyboardVisualizer] Invalid query parameter ${paramName} (${raw}); ignoring override`);
+  return null;
+}
+
+function isBgmDebugEnabled() {
+  const q = parseQueryParamsMap();
+  return q.bgm_debug === '1';
+}
 
 function syncObsConfigFromEnv() {
   const env = window.OBSWidgetsEnv || {};
   const media = env.OBS_MEDIA_SOURCES || {};
   const audio = env.OBS_AUDIO_SOURCES || {};
+  const query = parseQueryParamsMap();
   OBS_CONFIG.address = env.OBS_DEFAULT_ADDRESS || `ws://${wsHost}:4455`;
   OBS_CONFIG.password = env.OBS_DEFAULT_PASSWORD || '';
   // KeyboardVisualizer 専用の BGM ソースキー (obs_media_sources.keyboardBgm)。
@@ -32,6 +91,13 @@ function syncObsConfigFromEnv() {
   OBS_CONFIG.monitorAudioSource = (typeof audio.desktop === 'string' && audio.desktop.trim())
     ? audio.desktop.trim()
     : 'Desktop Audio';
+
+  const envFadeOut = normalizeFadeDurationMs(env.KEYBOARD_BGM_FADE_OUT_MS, 'KEYBOARD_BGM_FADE_OUT_MS');
+  const envFadeIn = normalizeFadeDurationMs(env.KEYBOARD_BGM_FADE_IN_MS, 'KEYBOARD_BGM_FADE_IN_MS');
+  const queryFadeOut = parseFadeQueryOverride(query.fade_out_ms, 'fade_out_ms');
+  const queryFadeIn = parseFadeQueryOverride(query.fade_in_ms, 'fade_in_ms');
+  OBS_CONFIG.fadeOutMs = queryFadeOut !== null ? queryFadeOut : envFadeOut;
+  OBS_CONFIG.fadeInMs = queryFadeIn !== null ? queryFadeIn : envFadeIn;
   return OBS_CONFIG;
 }
 syncObsConfigFromEnv();
@@ -184,12 +250,148 @@ syncObsConfigFromEnv();
   let currentVolumeMul = null;
   let activeFadeTimerId = null;
   let activeFadeTimerResolve = null;
+  let activeFadeTimerToken = null;
+  let activeFadeTimerBackend = null; // 'worker' | 'timeout' | null
+  let activeFadeTimerMs = 0;
+  let fadeTimerWorker = null;
+  let fadeWorkerFailed = false;
+  let fadeTimerTokenSeq = 0;
   let recoveryRetryTimerId = null;
   let bgmFadeInRetryAfter = 0;
   const BGM_RECOVERY_RETRY_MS = 2000;
   const BGM_FADE_IN_RETRY_COOLDOWN_MS = 2000;
   let noteTimestamps = [];
   let lastSoundTime = Date.now();
+
+  // フェード診断リングバッファ (Issue #218 / T10, 上限 100 件)
+  const bgmFadeDiag = [];
+  window.__kvBgmFadeDiag = bgmFadeDiag;
+
+  function getVisibilityState() {
+    if (typeof document !== 'undefined' && typeof document.visibilityState === 'string') {
+      return document.visibilityState;
+    }
+    return 'unknown';
+  }
+
+  function logFadeInfo(...args) {
+    if (typeof console.info === 'function') {
+      console.info(...args);
+    } else if (typeof console.log === 'function') {
+      console.log(...args);
+    }
+  }
+
+  function recordFadeDiag(entry) {
+    const rec = {
+      ts: Date.now(),
+      epoch: entry.epoch,
+      direction: entry.direction,
+      event: entry.event,
+      timerBackend: entry.timerBackend,
+      visibilityState: getVisibilityState(),
+      elapsedMs: entry.elapsedMs,
+      stepGapMs: entry.stepGapMs,
+      durationMs: entry.durationMs,
+      volumeMul: entry.volumeMul,
+    };
+    bgmFadeDiag.push(rec);
+    if (bgmFadeDiag.length > BGM_FADE_DIAG_LIMIT) {
+      bgmFadeDiag.shift();
+    }
+
+    if (rec.event === 'start' || rec.event === 'complete') {
+      logFadeInfo(
+        `[KeyboardVisualizer] BGM fade ${rec.direction} ${rec.event}` +
+        ` (epoch=${rec.epoch}, backend=${rec.timerBackend}, visibility=${rec.visibilityState},` +
+        ` elapsedMs=${rec.elapsedMs}, durationMs=${rec.durationMs}, volumeMul=${rec.volumeMul})`
+      );
+    } else if (rec.event === 'step') {
+      if (typeof rec.stepGapMs === 'number' && rec.stepGapMs > BGM_FADE_WARN_STEP_GAP_MS) {
+        console.warn(
+          `[KeyboardVisualizer] BGM fade step delay detected: stepGapMs=${rec.stepGapMs}` +
+          ` (epoch=${rec.epoch}, direction=${rec.direction}, backend=${rec.timerBackend},` +
+          ` visibility=${rec.visibilityState}, elapsedMs=${rec.elapsedMs}/${rec.durationMs})`
+        );
+      } else if (isBgmDebugEnabled()) {
+        logFadeInfo(
+          `[KeyboardVisualizer] BGM fade ${rec.direction} step` +
+          ` (epoch=${rec.epoch}, backend=${rec.timerBackend}, visibility=${rec.visibilityState},` +
+          ` elapsedMs=${rec.elapsedMs}, stepGapMs=${rec.stepGapMs}, volumeMul=${rec.volumeMul})`
+        );
+      }
+    } else if (rec.event === 'cancel' && isBgmDebugEnabled()) {
+      logFadeInfo(
+        `[KeyboardVisualizer] BGM fade ${rec.direction} cancel` +
+        ` (epoch=${rec.epoch}, backend=${rec.timerBackend}, visibility=${rec.visibilityState},` +
+        ` elapsedMs=${rec.elapsedMs}, durationMs=${rec.durationMs})`
+      );
+    }
+  }
+
+  function terminateFadeTimerWorker() {
+    if (fadeTimerWorker) {
+      try {
+        fadeTimerWorker.terminate();
+      } catch (_) {}
+      fadeTimerWorker = null;
+    }
+  }
+
+  function scheduleTimeoutFallbackForPending(ms) {
+    if (!activeFadeTimerResolve) return;
+    activeFadeTimerBackend = 'timeout';
+    activeFadeTimerToken = null;
+    const waitMs = (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) ? ms : BGM_FADE_STEP_MS;
+    activeFadeTimerId = setTimeout(() => {
+      activeFadeTimerId = null;
+      activeFadeTimerBackend = null;
+      activeFadeTimerMs = 0;
+      const resolve = activeFadeTimerResolve;
+      activeFadeTimerResolve = null;
+      if (resolve) resolve();
+    }, waitMs);
+  }
+
+  function ensureFadeTimerWorker() {
+    if (fadeWorkerFailed) return null;
+    if (fadeTimerWorker) return fadeTimerWorker;
+    if (typeof Worker !== 'function') {
+      fadeWorkerFailed = true;
+      console.warn('[KeyboardVisualizer] Web Worker 非対応のため setTimeout フォールバックを使用します');
+      return null;
+    }
+    try {
+      const worker = new Worker('js/fade-timer-worker.js');
+      worker.onmessage = (ev) => {
+        const msg = ev && ev.data;
+        if (!msg || msg.type !== 'tick') return;
+        if (activeFadeTimerToken === null || msg.token !== activeFadeTimerToken) return;
+        activeFadeTimerToken = null;
+        activeFadeTimerBackend = null;
+        activeFadeTimerMs = 0;
+        const resolve = activeFadeTimerResolve;
+        activeFadeTimerResolve = null;
+        if (resolve) resolve();
+      };
+      worker.onerror = (err) => {
+        const detail = (err && err.message) ? err.message : String(err || 'worker error');
+        console.warn(`[KeyboardVisualizer] BGM フェード用 Web Worker エラーのため setTimeout へフォールバックします: ${detail}`);
+        terminateFadeTimerWorker();
+        fadeWorkerFailed = true;
+        if (activeFadeTimerResolve && activeFadeTimerBackend === 'worker') {
+          scheduleTimeoutFallbackForPending(activeFadeTimerMs);
+        }
+      };
+      fadeTimerWorker = worker;
+      return fadeTimerWorker;
+    } catch (err) {
+      const detail = (err && err.message) ? err.message : String(err || 'worker init failed');
+      console.warn(`[KeyboardVisualizer] BGM フェード用 Web Worker 生成失敗のため setTimeout へフォールバックします: ${detail}`);
+      fadeWorkerFailed = true;
+      return null;
+    }
+  }
 
   function cancelRecoveryRetryTimer() {
     if (recoveryRetryTimerId !== null) {
@@ -213,6 +415,14 @@ syncObsConfigFromEnv();
       clearTimeout(activeFadeTimerId);
       activeFadeTimerId = null;
     }
+    if (activeFadeTimerBackend === 'worker' && fadeTimerWorker) {
+      try {
+        fadeTimerWorker.postMessage({ type: 'cancel' });
+      } catch (_) {}
+    }
+    activeFadeTimerToken = null;
+    activeFadeTimerBackend = null;
+    activeFadeTimerMs = 0;
     if (activeFadeTimerResolve) {
       const resolve = activeFadeTimerResolve;
       activeFadeTimerResolve = null;
@@ -222,15 +432,35 @@ syncObsConfigFromEnv();
 
   function sleepFadeStep(ms) {
     cancelActiveFadeTimer();
+    const waitMs = (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) ? ms : 0;
+    const worker = ensureFadeTimerWorker();
     return new Promise((resolve) => {
       activeFadeTimerResolve = resolve;
-      activeFadeTimerId = setTimeout(() => {
-        activeFadeTimerId = null;
-        activeFadeTimerResolve = null;
-        resolve();
-      }, ms);
+      activeFadeTimerMs = waitMs;
+      if (worker) {
+        const token = ++fadeTimerTokenSeq;
+        activeFadeTimerToken = token;
+        activeFadeTimerBackend = 'worker';
+        try {
+          worker.postMessage({ type: 'sleep', token, ms: waitMs });
+          return;
+        } catch (err) {
+          const detail = (err && err.message) ? err.message : String(err || 'postMessage failed');
+          console.warn(`[KeyboardVisualizer] BGM フェード用 Web Worker 送信失敗のため setTimeout へフォールバックします: ${detail}`);
+          terminateFadeTimerWorker();
+          fadeWorkerFailed = true;
+        }
+      }
+      scheduleTimeoutFallbackForPending(waitMs);
     });
   }
+
+  window.addEventListener('beforeunload', () => {
+    fadeEpoch += 1;
+    cancelActiveFadeTimer();
+    cancelRecoveryRetryTimer();
+    terminateFadeTimerWorker();
+  });
 
   function savePendingBaseVolume(sourceName, volumeMul) {
     try {
@@ -503,31 +733,172 @@ syncObsConfigFromEnv();
     bgmInfo.textContent = 'フェードアウト中 (演奏開始)';
     bgmInfo.style.color = '#f43f5e';
 
+    const durationMs = normalizeFadeDurationMs(OBS_CONFIG.fadeOutMs, 'OBS_CONFIG.fadeOutMs');
+    const startTime = Date.now();
+    let timerBackend = durationMs === 0
+      ? 'immediate'
+      : (ensureFadeTimerWorker() ? 'worker' : 'timeout');
+
+    recordFadeDiag({
+      epoch: myEpoch,
+      direction: 'out',
+      event: 'start',
+      timerBackend,
+      elapsedMs: 0,
+      stepGapMs: 0,
+      durationMs,
+      volumeMul: startVol,
+    });
+
     try {
-      for (let step = 1; step <= BGM_FADE_STEPS; step++) {
-        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) return;
-        const progress = step / BGM_FADE_STEPS;
-        const nextVol = (step === BGM_FADE_STEPS)
-          ? 0
-          : Math.max(0, startVol * (1 - easeInOutCosine(progress)));
+      if (durationMs === 0) {
+        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) {
+          recordFadeDiag({
+            epoch: myEpoch,
+            direction: 'out',
+            event: 'cancel',
+            timerBackend,
+            elapsedMs: Math.max(0, Date.now() - startTime),
+            stepGapMs: 0,
+            durationMs,
+            volumeMul: currentVolumeMul,
+          });
+          return;
+        }
         await obs.call('SetInputVolume', {
           inputName: sourceName,
-          inputVolumeMul: nextVol
+          inputVolumeMul: 0
         });
-        if (myEpoch !== fadeEpoch) return;
-        currentVolumeMul = nextVol;
-        if (step < BGM_FADE_STEPS) {
-          await sleepFadeStep(BGM_FADE_STEP_MS);
-          if (myEpoch !== fadeEpoch) return;
+        if (myEpoch !== fadeEpoch) {
+          recordFadeDiag({
+            epoch: myEpoch,
+            direction: 'out',
+            event: 'cancel',
+            timerBackend,
+            elapsedMs: Math.max(0, Date.now() - startTime),
+            stepGapMs: 0,
+            durationMs,
+            volumeMul: currentVolumeMul,
+          });
+          return;
+        }
+        currentVolumeMul = 0;
+        recordFadeDiag({
+          epoch: myEpoch,
+          direction: 'out',
+          event: 'step',
+          timerBackend,
+          elapsedMs: Math.max(0, Date.now() - startTime),
+          stepGapMs: 0,
+          durationMs,
+          volumeMul: 0,
+        });
+      } else {
+        const tickMs = Math.min(BGM_FADE_STEP_MS, durationMs);
+        let lastStepTs = startTime;
+        let isFirstStep = true;
+        while (true) {
+          if (myEpoch !== fadeEpoch || !isObsConnected || !obs) {
+            recordFadeDiag({
+              epoch: myEpoch,
+              direction: 'out',
+              event: 'cancel',
+              timerBackend,
+              elapsedMs: Math.max(0, Date.now() - startTime),
+              stepGapMs: 0,
+              durationMs,
+              volumeMul: currentVolumeMul,
+            });
+            return;
+          }
+          const now = Date.now();
+          const elapsedMs = Math.max(0, now - startTime);
+          const stepGapMs = isFirstStep ? 0 : Math.max(0, now - lastStepTs);
+          isFirstStep = false;
+          lastStepTs = now;
+
+          const effectiveElapsedMs = Math.min(durationMs, elapsedMs + tickMs);
+          const progress = Math.min(1, effectiveElapsedMs / durationMs);
+          const nextVol = (progress >= 1)
+            ? 0
+            : Math.max(0, startVol * (1 - easeInOutCosine(progress)));
+
+          await obs.call('SetInputVolume', {
+            inputName: sourceName,
+            inputVolumeMul: nextVol
+          });
+          if (myEpoch !== fadeEpoch) {
+            recordFadeDiag({
+              epoch: myEpoch,
+              direction: 'out',
+              event: 'cancel',
+              timerBackend,
+              elapsedMs: Math.max(0, Date.now() - startTime),
+              stepGapMs,
+              durationMs,
+              volumeMul: currentVolumeMul,
+            });
+            return;
+          }
+          currentVolumeMul = nextVol;
+          timerBackend = (fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout';
+          recordFadeDiag({
+            epoch: myEpoch,
+            direction: 'out',
+            event: 'step',
+            timerBackend,
+            elapsedMs,
+            stepGapMs,
+            durationMs,
+            volumeMul: nextVol,
+          });
+          if (progress >= 1) break;
+
+          const remainingMs = Math.max(0, durationMs - effectiveElapsedMs);
+          const sleepMs = Math.min(tickMs, remainingMs);
+          await sleepFadeStep(sleepMs);
+          if (myEpoch !== fadeEpoch) {
+            recordFadeDiag({
+              epoch: myEpoch,
+              direction: 'out',
+              event: 'cancel',
+              timerBackend: (fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout',
+              elapsedMs: Math.max(0, Date.now() - startTime),
+              stepGapMs: 0,
+              durationMs,
+              volumeMul: currentVolumeMul,
+            });
+            return;
+          }
         }
       }
       if (myEpoch !== fadeEpoch) return;
       fadeDirection = null;
+      recordFadeDiag({
+        epoch: myEpoch,
+        direction: 'out',
+        event: 'complete',
+        timerBackend: durationMs === 0 ? 'immediate' : ((fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout'),
+        elapsedMs: Math.max(0, Date.now() - startTime),
+        stepGapMs: 0,
+        durationMs,
+        volumeMul: 0,
+      });
       bgmInfo.textContent = '消音中 (演奏中)';
       bgmInfo.style.color = '#f43f5e';
     } catch (err) {
       if (myEpoch !== fadeEpoch) return;
       fadeDirection = null;
+      recordFadeDiag({
+        epoch: myEpoch,
+        direction: 'out',
+        event: 'error',
+        timerBackend: durationMs === 0 ? 'immediate' : ((fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout'),
+        elapsedMs: Math.max(0, Date.now() - startTime),
+        stepGapMs: 0,
+        durationMs,
+        volumeMul: currentVolumeMul,
+      });
       const kind = reportBgmError('フェードアウト', sourceName, err);
       if (kind === 'resource_not_found') {
         isBgmDucked = false;
@@ -577,22 +948,143 @@ syncObsConfigFromEnv();
       bgmInfo.style.color = '#38bdf8';
     }
 
+    const durationMs = normalizeFadeDurationMs(OBS_CONFIG.fadeInMs, 'OBS_CONFIG.fadeInMs');
+    const startTime = Date.now();
+    let timerBackend = durationMs === 0
+      ? 'immediate'
+      : (ensureFadeTimerWorker() ? 'worker' : 'timeout');
+
+    recordFadeDiag({
+      epoch: myEpoch,
+      direction: 'in',
+      event: 'start',
+      timerBackend,
+      elapsedMs: 0,
+      stepGapMs: 0,
+      durationMs,
+      volumeMul: startVol,
+    });
+
     try {
-      for (let step = 1; step <= BGM_FADE_STEPS; step++) {
-        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) return;
-        const progress = step / BGM_FADE_STEPS;
-        const nextVol = (step === BGM_FADE_STEPS)
-          ? targetVol
-          : Math.max(0, startVol + (targetVol - startVol) * easeInOutCosine(progress));
+      if (durationMs === 0) {
+        if (myEpoch !== fadeEpoch || !isObsConnected || !obs) {
+          recordFadeDiag({
+            epoch: myEpoch,
+            direction: 'in',
+            event: 'cancel',
+            timerBackend,
+            elapsedMs: Math.max(0, Date.now() - startTime),
+            stepGapMs: 0,
+            durationMs,
+            volumeMul: currentVolumeMul,
+          });
+          return;
+        }
         await obs.call('SetInputVolume', {
           inputName: sourceName,
-          inputVolumeMul: nextVol
+          inputVolumeMul: targetVol
         });
-        if (myEpoch !== fadeEpoch) return;
-        currentVolumeMul = nextVol;
-        if (step < BGM_FADE_STEPS) {
-          await sleepFadeStep(BGM_FADE_STEP_MS);
-          if (myEpoch !== fadeEpoch) return;
+        if (myEpoch !== fadeEpoch) {
+          recordFadeDiag({
+            epoch: myEpoch,
+            direction: 'in',
+            event: 'cancel',
+            timerBackend,
+            elapsedMs: Math.max(0, Date.now() - startTime),
+            stepGapMs: 0,
+            durationMs,
+            volumeMul: currentVolumeMul,
+          });
+          return;
+        }
+        currentVolumeMul = targetVol;
+        recordFadeDiag({
+          epoch: myEpoch,
+          direction: 'in',
+          event: 'step',
+          timerBackend,
+          elapsedMs: Math.max(0, Date.now() - startTime),
+          stepGapMs: 0,
+          durationMs,
+          volumeMul: targetVol,
+        });
+      } else {
+        const tickMs = Math.min(BGM_FADE_STEP_MS, durationMs);
+        let lastStepTs = startTime;
+        let isFirstStep = true;
+        while (true) {
+          if (myEpoch !== fadeEpoch || !isObsConnected || !obs) {
+            recordFadeDiag({
+              epoch: myEpoch,
+              direction: 'in',
+              event: 'cancel',
+              timerBackend,
+              elapsedMs: Math.max(0, Date.now() - startTime),
+              stepGapMs: 0,
+              durationMs,
+              volumeMul: currentVolumeMul,
+            });
+            return;
+          }
+          const now = Date.now();
+          const elapsedMs = Math.max(0, now - startTime);
+          const stepGapMs = isFirstStep ? 0 : Math.max(0, now - lastStepTs);
+          isFirstStep = false;
+          lastStepTs = now;
+
+          const effectiveElapsedMs = Math.min(durationMs, elapsedMs + tickMs);
+          const progress = Math.min(1, effectiveElapsedMs / durationMs);
+          const nextVol = (progress >= 1)
+            ? targetVol
+            : Math.max(0, startVol + (targetVol - startVol) * easeInOutCosine(progress));
+
+          await obs.call('SetInputVolume', {
+            inputName: sourceName,
+            inputVolumeMul: nextVol
+          });
+          if (myEpoch !== fadeEpoch) {
+            recordFadeDiag({
+              epoch: myEpoch,
+              direction: 'in',
+              event: 'cancel',
+              timerBackend,
+              elapsedMs: Math.max(0, Date.now() - startTime),
+              stepGapMs,
+              durationMs,
+              volumeMul: currentVolumeMul,
+            });
+            return;
+          }
+          currentVolumeMul = nextVol;
+          timerBackend = (fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout';
+          recordFadeDiag({
+            epoch: myEpoch,
+            direction: 'in',
+            event: 'step',
+            timerBackend,
+            elapsedMs,
+            stepGapMs,
+            durationMs,
+            volumeMul: nextVol,
+          });
+          if (progress >= 1) break;
+
+          const remainingMs = Math.max(0, durationMs - effectiveElapsedMs);
+          const sleepMs = Math.min(tickMs, remainingMs);
+          await sleepFadeStep(sleepMs);
+          if (myEpoch !== fadeEpoch) {
+            recordFadeDiag({
+              epoch: myEpoch,
+              direction: 'in',
+              event: 'cancel',
+              timerBackend: (fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout',
+              elapsedMs: Math.max(0, Date.now() - startTime),
+              stepGapMs: 0,
+              durationMs,
+              volumeMul: currentVolumeMul,
+            });
+            return;
+          }
         }
       }
       if (myEpoch !== fadeEpoch) return;
@@ -601,6 +1093,16 @@ syncObsConfigFromEnv();
       currentVolumeMul = null;
       bgmFadeInRetryAfter = 0;
       clearPendingBaseVolume();
+      recordFadeDiag({
+        epoch: myEpoch,
+        direction: 'in',
+        event: 'complete',
+        timerBackend: durationMs === 0 ? 'immediate' : ((fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout'),
+        elapsedMs: Math.max(0, Date.now() - startTime),
+        stepGapMs: 0,
+        durationMs,
+        volumeMul: targetVol,
+      });
       if (!keepSuspendedUi && !isSuspended) {
         bgmInfo.textContent = doneLabel || '通常音量 (無音5秒検知)';
         bgmInfo.style.color = '#38bdf8';
@@ -608,6 +1110,16 @@ syncObsConfigFromEnv();
     } catch (err) {
       if (myEpoch !== fadeEpoch) return;
       fadeDirection = null;
+      recordFadeDiag({
+        epoch: myEpoch,
+        direction: 'in',
+        event: 'error',
+        timerBackend: durationMs === 0 ? 'immediate' : ((fadeTimerWorker && !fadeWorkerFailed) ? 'worker' : 'timeout'),
+        elapsedMs: Math.max(0, Date.now() - startTime),
+        stepGapMs: 0,
+        durationMs,
+        volumeMul: currentVolumeMul,
+      });
       const kind = reportBgmError('フェードイン', sourceName, err);
       if (kind === 'resource_not_found') {
         baseVolumeMul = null;

@@ -45,11 +45,14 @@ flowchart LR
   - 初期状態では同梱のサンプル画像（`keyboard.example.png`）が表示されます。
   - お手持ちのキーボード写真や専用画像を使いたい場合は、同フォルダ内へ `keyboard.png` という名前で配置してください（`keyboard.png` が優先表示され、未配置時のみ `keyboard.example.png` にフォールバックします）。
 - **BGM 自動ダッキングを使う場合の OBS 側設定（任意）**:
-  - OBS Studio 28+ 標準の obs-websocket（`GetInputVolume` / `SetInputVolume`）による音量段階制御（`1200 ms` / `50 ms` 刻み）で動作するため、**Move Transition 等の外部プラグインや Lua スクリプトは不要**です。
+  - OBS Studio 28+ 標準の obs-websocket（`GetInputVolume` / `SetInputVolume`）による音量段階制御（既定 `1200 ms` / `50 ms` 刻み、実経過時間ベース補間）で動作するため、**Move Transition 等の外部プラグインや Lua スクリプトは不要**です。
+  - ステップタイマーは専用 Web Worker（`js/fade-timer-worker.js`）で駆動するため、**Chrome で `keyboard.html` タブが非アクティブ（別タブ表示中）でもフェードが止まらず完走**します（Web Worker 非対応・生成失敗時は `setTimeout` へ自動フォールバック）。なお、Chrome の「メモリセーバー」等でタブ自体が完全 Freeze / Discard されると Worker も停止するため、配信中に使う場合は `keyboard.html` のサイトをメモリセーバーの除外対象にすることを推奨します。
   - 以下の名前で OBS のソースを用意すると、演奏開始（5 秒以内に 5 打鍵）で完全消音へフェードアウト、無音継続（既定 `-45 dB` 未満が `5000 ms` 継続）または `S` キー／遠隔停止で元の基準音量へ自動フェードイン復帰します。
     - BGM ソース名: 既定 `BGM`（設定キー: `obs_media_sources.keyboardBgm`）
     - 無音監視対象オーディオソース名: 既定 `Desktop Audio`（設定キー: `obs_audio_sources.desktop`）
-  - 自分の OBS の名前が異なる場合は、統合管理画面（`http://localhost:8080/Admin/`）の「共通設定」タブ（OBS ソース名設定）、または `data/twitch_config.json` / 設定 API の `obs_media_sources.keyboardBgm`・`obs_audio_sources.desktop` で上書きできます（`/api/config` 経由で自動反映。空欄保存時は既定値 `BGM` / `Desktop Audio` を使用し、旧 `obs_media_sources.bgm` へはフォールバックしません）。
+    - BGM フェードアウト時間 / フェードイン時間: 既定各 `1200 ms`（設定キー: `keyboard_bgm_fade_out_ms` / `keyboard_bgm_fade_in_ms`、整数 `0〜10000 ms`、`0` で即時切替）
+  - 自分の OBS の名前やフェード時間を変更したい場合は、統合管理画面（`http://localhost:8080/Admin/`）の「共通設定」タブ（OBS ソース名・BGM フェード設定）、または `data/twitch_config.json` / 設定 API で上書きできます（`/api/config` 経由で自動反映。ソース名空欄保存時は既定値 `BGM` / `Desktop Audio` を使用し旧 `obs_media_sources.bgm` へはフォールバックせず、フェード時間空欄保存時は既定 `1200 ms` になります）。
+  - 実機での体感テストや切り分け用に、URL クエリで一時上書き（`?fade_out_ms=400&fade_in_ms=2500`）および詳細ステップログ出力（`?bgm_debug=1`）に対応しています（診断履歴は `window.__kvBgmFadeDiag` に直近 100 件保持）。
 
 ## トラブル切り分け
 
@@ -76,8 +79,9 @@ KeyboardVisualizer/
 │   ├── keyboard.css     # マスター画面用スタイル（鍵盤発光・ステータス UI）
 │   └── viewer.css       # OBS 透過ビューア用スタイル（鍵盤・コード表示）
 └── js/
-    ├── keyboard.js      # Web MIDI 入力処理・鍵盤ハイライト・OBS BGMダッキング・外部操作連携
-    └── viewer.js        # OBS WebSocket / BroadcastChannel 経由の鍵盤発光・コード判定エンジン
+    ├── fade-timer-worker.js # BGM フェード用ステップタイマー Web Worker（非アクティブタブ間引き対策）
+    ├── keyboard.js          # Web MIDI 入力処理・鍵盤ハイライト・OBS BGMダッキング・外部操作連携
+    └── viewer.js            # OBS WebSocket / BroadcastChannel 経由の鍵盤発光・コード判定エンジン
 ```
 
 ### 動作の仕組みと外部コントロールパネル連携

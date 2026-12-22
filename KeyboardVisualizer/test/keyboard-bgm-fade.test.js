@@ -8,6 +8,8 @@ const vm = require('node:vm');
 
 const KEYBOARD_JS_PATH = path.resolve(__dirname, '../js/keyboard.js');
 const KEYBOARD_CODE = fs.readFileSync(KEYBOARD_JS_PATH, 'utf8');
+const WORKER_JS_PATH = path.resolve(__dirname, '../js/fade-timer-worker.js');
+const WORKER_CODE = fs.readFileSync(WORKER_JS_PATH, 'utf8');
 const STORAGE_KEY = 'obs_widgets_kv_bgm_duck_v1';
 
 async function flushMicrotasks(rounds = 8) {
@@ -20,11 +22,18 @@ function createFadeHarness({
   initialEnv = null,
   initialStorage = null,
   onObsCall = null,
+  workerMode = 'absent', // 'absent' | 'mock' | 'throw'
+  locationSearch = '',
+  visibilityState = 'visible',
 } = {}) {
   let fakeNow = 100000;
   let nextTimerId = 1;
   const timers = new Map();
+  const workerTimers = new Map();
+  let workerTerminatedCount = 0;
+  let activeWorkerInstance = null;
   const obsCalls = [];
+  const consoleInfos = [];
   const consoleWarns = [];
   const consoleErrors = [];
   const elements = new Map();
@@ -81,7 +90,8 @@ function createFadeHarness({
 
   const sandbox = {
     console: {
-      log() {},
+      log(...args) { consoleInfos.push(args.join(' ')); },
+      info(...args) { consoleInfos.push(args.join(' ')); },
       warn(...args) { consoleWarns.push(args.join(' ')); },
       error(...args) { consoleErrors.push(args.join(' ')); },
     },
@@ -94,8 +104,9 @@ function createFadeHarness({
     String,
     Object,
     JSON,
-    location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost' },
+    location: { protocol: 'http:', host: 'localhost:8080', hostname: 'localhost', search: locationSearch },
     document: {
+      visibilityState,
       getElementById: makeEl,
       createElement: () => makeEl(`dyn-${elements.size}`),
     },
@@ -160,6 +171,48 @@ function createFadeHarness({
       },
     },
   };
+  if (workerMode === 'mock') {
+    sandbox.Worker = class MockWorker {
+      constructor(scriptUrl) {
+        this.scriptUrl = scriptUrl;
+        this.onmessage = null;
+        this.onerror = null;
+        this.terminated = false;
+        activeWorkerInstance = this;
+      }
+      postMessage(msg) {
+        if (this.terminated) throw new Error('worker terminated');
+        if (msg && msg.type === 'cancel') {
+          workerTimers.clear();
+          return;
+        }
+        if (msg && msg.type === 'sleep') {
+          workerTimers.clear();
+          const id = nextTimerId++;
+          workerTimers.set(id, {
+            ms: msg.ms,
+            token: msg.token,
+            fn: () => {
+              if (!this.terminated && typeof this.onmessage === 'function') {
+                this.onmessage({ data: { type: 'tick', token: msg.token } });
+              }
+            },
+          });
+        }
+      }
+      terminate() {
+        this.terminated = true;
+        workerTimers.clear();
+        workerTerminatedCount += 1;
+      }
+    };
+  } else if (workerMode === 'throw') {
+    sandbox.Worker = class FailingWorker {
+      constructor() {
+        throw new Error('Worker blocked by CSP');
+      }
+    };
+  }
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
 
@@ -168,25 +221,49 @@ function createFadeHarness({
   return {
     env,
     obsCalls,
+    consoleInfos,
     consoleWarns,
     consoleErrors,
     elements,
     storageMap,
-    getActiveTimerCount: () => timers.size,
-    async stepTimer(count = 1) {
+    getDiag: () => sandbox.__kvBgmFadeDiag,
+    getActiveTimerCount: () => timers.size + workerTimers.size,
+    getTimeoutTimerCount: () => timers.size,
+    getWorkerTimerCount: () => workerTimers.size,
+    getWorkerTerminatedCount: () => workerTerminatedCount,
+    triggerWorkerError(msg = 'worker crashed') {
+      if (activeWorkerInstance && typeof activeWorkerInstance.onerror === 'function') {
+        activeWorkerInstance.onerror({ message: msg });
+      }
+    },
+    triggerBeforeUnload() {
+      if (typeof windowListeners.beforeunload === 'function') {
+        windowListeners.beforeunload();
+      }
+    },
+    async stepTimer(count = 1, overrideAdvanceMs = null) {
       for (let i = 0; i < count; i++) {
+        if (workerTimers.size > 0) {
+          const entries = Array.from(workerTimers.entries());
+          const [id, t] = entries[0];
+          workerTimers.delete(id);
+          fakeNow += (overrideAdvanceMs !== null ? overrideAdvanceMs : t.ms);
+          t.fn();
+          await flushMicrotasks();
+          continue;
+        }
         const entries = Array.from(timers.entries());
         if (entries.length === 0) break;
         const [id, t] = entries[0];
         timers.delete(id);
-        fakeNow += t.ms;
+        fakeNow += (overrideAdvanceMs !== null ? overrideAdvanceMs : t.ms);
         t.fn();
         await flushMicrotasks();
       }
     },
-    async drainTimers(maxSteps = 100) {
+    async drainTimers(maxSteps = 200) {
       let steps = 0;
-      while (timers.size > 0 && steps < maxSteps) {
+      while ((timers.size > 0 || workerTimers.size > 0) && steps < maxSteps) {
         await this.stepTimer(1);
         steps++;
       }
@@ -565,4 +642,256 @@ test('Issue #202 (T6): fadeBgmIn transient error restores isBgmDucked, throttles
   assert.equal(finalSetCalls[finalSetCalls.length - 1].args.inputVolumeMul, 0.8);
   assert.equal(h.storageMap.has(STORAGE_KEY), false);
   assert.equal(h.elements.get('bgm-info').textContent, '通常音量 (無音5秒検知)');
+});
+
+test('Issue #218: Web Worker timer drives fade while tab is hidden and beforeunload terminates worker', async () => {
+  const h = createFadeHarness({
+    workerMode: 'mock',
+    visibilityState: 'hidden',
+  });
+  await flushMicrotasks();
+  h.connect();
+  await flushMicrotasks();
+
+  h.playNotes(5);
+  await flushMicrotasks();
+  assert.equal(h.getWorkerTimerCount(), 1, 'fade step must be scheduled on Web Worker');
+  assert.equal(h.getTimeoutTimerCount(), 0, 'main-thread setTimeout must not be used when Worker is active');
+
+  await h.drainTimers();
+  const fadeOutCalls = h.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(fadeOutCalls.length, 24);
+  assert.equal(fadeOutCalls[fadeOutCalls.length - 1].args.inputVolumeMul, 0);
+
+  const diag = h.getDiag();
+  assert.ok(diag.length > 0);
+  const startEv = diag.find((d) => d.event === 'start' && d.direction === 'out');
+  const completeEv = diag.find((d) => d.event === 'complete' && d.direction === 'out');
+  assert.equal(startEv.timerBackend, 'worker');
+  assert.equal(startEv.visibilityState, 'hidden');
+  assert.equal(completeEv.timerBackend, 'worker');
+  assert.equal(completeEv.volumeMul, 0);
+
+  h.triggerBeforeUnload();
+  assert.equal(h.getWorkerTerminatedCount(), 1, 'beforeunload must terminate Web Worker');
+});
+
+test('Issue #218: elapsed-time progress converges cleanly under severe timer throttling and logs delay warning', async () => {
+  const h = createFadeHarness({
+    workerMode: 'mock',
+    visibilityState: 'hidden',
+  });
+  await flushMicrotasks();
+  h.connect();
+  await flushMicrotasks();
+
+  h.playNotes(5);
+  await flushMicrotasks();
+
+  // タイマーが大幅に間引かれた状況をシミュレート (600ms + 700ms の2回で 1200ms 超過)
+  await h.stepTimer(1, 600);
+  await h.stepTimer(1, 700);
+
+  const setCalls = h.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(setCalls.length, 3, 'throttled fade must converge in 3 steps instead of stalling');
+  assert.equal(setCalls[setCalls.length - 1].args.inputVolumeMul, 0);
+  assert.equal(h.getActiveTimerCount(), 0);
+  assert.ok(
+    h.consoleWarns.some((w) => w.includes('stepGapMs=600')),
+    'abnormal stepGapMs (>250ms) must emit console.warn'
+  );
+});
+
+test('Issue #218 (T4): Worker constructor failure and runtime onerror fall back to setTimeout with warning', async () => {
+  // Case 1: Worker constructor throws
+  const hThrow = createFadeHarness({ workerMode: 'throw' });
+  await flushMicrotasks();
+  hThrow.connect();
+  await flushMicrotasks();
+
+  hThrow.playNotes(5);
+  await flushMicrotasks();
+  assert.equal(hThrow.getTimeoutTimerCount(), 1, 'must fall back to setTimeout');
+  await hThrow.drainTimers();
+  assert.equal(hThrow.obsCalls.filter((c) => c.req === 'SetInputVolume').pop().args.inputVolumeMul, 0);
+  assert.ok(hThrow.consoleWarns.some((w) => w.includes('setTimeout')));
+  assert.equal(hThrow.getDiag().find((d) => d.event === 'complete').timerBackend, 'timeout');
+
+  // Case 2: Runtime worker.onerror mid-fade
+  const hErr = createFadeHarness({ workerMode: 'mock' });
+  await flushMicrotasks();
+  hErr.connect();
+  await flushMicrotasks();
+
+  hErr.playNotes(5);
+  await flushMicrotasks();
+  await hErr.stepTimer(3);
+  assert.equal(hErr.getWorkerTimerCount(), 1);
+
+  hErr.triggerWorkerError('script load error');
+  assert.equal(hErr.getWorkerTerminatedCount(), 1);
+  assert.equal(hErr.getTimeoutTimerCount(), 1, 'pending worker sleep must transition to setTimeout');
+  await hErr.drainTimers();
+  assert.equal(hErr.obsCalls.filter((c) => c.req === 'SetInputVolume').pop().args.inputVolumeMul, 0);
+  assert.equal(hErr.getDiag().find((d) => d.event === 'complete').timerBackend, 'timeout');
+});
+
+test('Issue #218: separate fadeOutMs / fadeInMs, 0ms immediate switch, and short (<50ms) duration', async () => {
+  // 1. Separate durations: out=400ms (8 steps), in=2500ms (50 steps)
+  const hSep = createFadeHarness({
+    workerMode: 'mock',
+    initialEnv: {
+      OBS_DEFAULT_ADDRESS: 'ws://localhost:4455',
+      OBS_DEFAULT_PASSWORD: '',
+      OBS_MEDIA_SOURCES: { keyboardBgm: 'BGM' },
+      OBS_AUDIO_SOURCES: { desktop: 'Desktop Audio' },
+      KEYBOARD_BGM_FADE_OUT_MS: 400,
+      KEYBOARD_BGM_FADE_IN_MS: 2500,
+    },
+  });
+  await flushMicrotasks();
+  hSep.connect();
+  await flushMicrotasks();
+
+  hSep.playNotes(5);
+  await flushMicrotasks();
+  await hSep.drainTimers();
+  const outCalls = hSep.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(outCalls.length, 8, '400ms / 50ms = 8 steps');
+  assert.equal(outCalls[outCalls.length - 1].args.inputVolumeMul, 0);
+
+  hSep.advanceTime(5000);
+  hSep.emitVolumeMeter(0);
+  await flushMicrotasks();
+  await hSep.drainTimers();
+  const allCalls = hSep.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(allCalls.length - outCalls.length, 50, '2500ms / 50ms = 50 steps');
+  assert.equal(allCalls[allCalls.length - 1].args.inputVolumeMul, 0.8);
+
+  // 2. 0ms immediate switch (no timer sleep at all)
+  const hZero = createFadeHarness({
+    workerMode: 'mock',
+    initialEnv: {
+      OBS_DEFAULT_ADDRESS: 'ws://localhost:4455',
+      OBS_DEFAULT_PASSWORD: '',
+      OBS_MEDIA_SOURCES: { keyboardBgm: 'BGM' },
+      OBS_AUDIO_SOURCES: { desktop: 'Desktop Audio' },
+      KEYBOARD_BGM_FADE_OUT_MS: 0,
+      KEYBOARD_BGM_FADE_IN_MS: 0,
+    },
+  });
+  await flushMicrotasks();
+  hZero.connect();
+  await flushMicrotasks();
+
+  hZero.playNotes(5);
+  await flushMicrotasks();
+  assert.equal(hZero.getActiveTimerCount(), 0, '0ms fade must not schedule any timer');
+  assert.equal(hZero.obsCalls.filter((c) => c.req === 'SetInputVolume').length, 1);
+  assert.equal(hZero.obsCalls.filter((c) => c.req === 'SetInputVolume')[0].args.inputVolumeMul, 0);
+  assert.equal(hZero.getDiag().find((d) => d.event === 'complete' && d.direction === 'out').timerBackend, 'immediate');
+
+  hZero.advanceTime(5000);
+  hZero.emitVolumeMeter(0);
+  await flushMicrotasks();
+  assert.equal(hZero.getActiveTimerCount(), 0);
+  const zeroSetCalls = hZero.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(zeroSetCalls.length, 2);
+  assert.equal(zeroSetCalls[1].args.inputVolumeMul, 0.8);
+
+  // 3. Short duration (1..49ms): 30ms completes in 1 step with exact target
+  const hShort = createFadeHarness({
+    workerMode: 'mock',
+    initialEnv: {
+      OBS_DEFAULT_ADDRESS: 'ws://localhost:4455',
+      OBS_DEFAULT_PASSWORD: '',
+      OBS_MEDIA_SOURCES: { keyboardBgm: 'BGM' },
+      OBS_AUDIO_SOURCES: { desktop: 'Desktop Audio' },
+      KEYBOARD_BGM_FADE_OUT_MS: 30,
+      KEYBOARD_BGM_FADE_IN_MS: 25,
+    },
+  });
+  await flushMicrotasks();
+  hShort.connect();
+  await flushMicrotasks();
+  hShort.playNotes(5);
+  await flushMicrotasks();
+  await hShort.drainTimers();
+  const shortOut = hShort.obsCalls.filter((c) => c.req === 'SetInputVolume');
+  assert.equal(shortOut.length, 1);
+  assert.equal(shortOut[0].args.inputVolumeMul, 0);
+});
+
+test('Issue #218: diagnostic ring buffer is capped at 100 entries and ?bgm_debug=1 / query overrides work', async () => {
+  const h = createFadeHarness({
+    workerMode: 'mock',
+    locationSearch: '?fade_out_ms=200&fade_in_ms=200&bgm_debug=1',
+  });
+  await flushMicrotasks();
+  h.connect();
+  await flushMicrotasks();
+
+  // Trigger multiple fades to exceed 100 diag entries
+  for (let cycle = 0; cycle < 15; cycle++) {
+    h.playNotes(5);
+    await flushMicrotasks();
+    await h.drainTimers();
+    h.advanceTime(5000);
+    h.emitVolumeMeter(0);
+    await flushMicrotasks();
+    await h.drainTimers();
+  }
+
+  const diag = h.getDiag();
+  assert.equal(diag.length, 100, 'ring buffer must cap at 100 entries');
+  assert.ok(h.consoleInfos.some((line) => line.includes('BGM fade out step')), '?bgm_debug=1 must log step events');
+  assert.equal(diag[diag.length - 1].durationMs, 200, 'query override fade_in_ms=200 must apply');
+});
+
+test('Issue #218: fade-timer-worker.js posts tick for active token and respects cancel/supersede', () => {
+  const posted = [];
+  const timers = new Map();
+  let nextId = 1;
+  const workerSandbox = {
+    self: null,
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    postMessage(msg) {
+      posted.push({ type: msg.type, token: msg.token });
+    },
+  };
+  workerSandbox.self = workerSandbox;
+  vm.runInNewContext(WORKER_CODE, workerSandbox, { filename: 'KeyboardVisualizer/js/fade-timer-worker.js' });
+
+  // Sleep & tick
+  workerSandbox.onmessage({ data: { type: 'sleep', token: 1, ms: 50 } });
+  assert.equal(timers.size, 1);
+  const firstEntry = Array.from(timers.entries())[0];
+  assert.equal(firstEntry[1].ms, 50);
+  timers.delete(firstEntry[0]);
+  firstEntry[1].fn();
+  assert.deepEqual(posted, [{ type: 'tick', token: 1 }]);
+
+  // Sleep & cancel -> timer cleared, no tick
+  workerSandbox.onmessage({ data: { type: 'sleep', token: 2, ms: 50 } });
+  assert.equal(timers.size, 1);
+  workerSandbox.onmessage({ data: { type: 'cancel' } });
+  assert.equal(timers.size, 0);
+  assert.equal(posted.length, 1);
+
+  // Supersede token 3 with token 4
+  workerSandbox.onmessage({ data: { type: 'sleep', token: 3, ms: 50 } });
+  workerSandbox.onmessage({ data: { type: 'sleep', token: 4, ms: 20 } });
+  assert.equal(timers.size, 1);
+  const latestEntry = Array.from(timers.entries())[0];
+  assert.equal(latestEntry[1].ms, 20);
+  timers.delete(latestEntry[0]);
+  latestEntry[1].fn();
+  assert.deepEqual(posted[1], { type: 'tick', token: 4 });
 });

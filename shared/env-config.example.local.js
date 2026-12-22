@@ -14,6 +14,9 @@ window.OBS_LOCAL_ENV = {
   // 拡張モジュール等（外部プラグインのフェードフィルタ等）で利用するフィルタ名の上書き例:
   // OBS_FILTER_NAMES: { bgmFadeIn: 'フェードイン', bgmFadeOut: 'フェードアウト' },
   // OBS_AUDIO_SOURCES: { desktop: 'デスクトップ音声' },
+  // KeyboardVisualizer の BGM フェード時間 (ms, 整数 0〜10000、既定 1200、0 で即時切替) のローカル上書き例:
+  // KEYBOARD_BGM_FADE_OUT_MS: 1200,
+  // KEYBOARD_BGM_FADE_IN_MS: 1200,
   // 統合サーバーの待ち受けポート (OBS_WIDGETS_PORT) を 8080 から変更した場合のローカル上書き例（省略時は 8080）:
   // SERVER_PORT: 8080
 };

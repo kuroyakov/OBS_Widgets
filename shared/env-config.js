@@ -93,6 +93,37 @@
     desktop: 'Desktop Audio'
   }, localEnv.OBS_AUDIO_SOURCES || {});
 
+  const DEFAULT_KEYBOARD_BGM_FADE_MS = 1200;
+  const MIN_KEYBOARD_BGM_FADE_MS = 0;
+  const MAX_KEYBOARD_BGM_FADE_MS = 10000;
+
+  function resolveKeyboardBgmFadeMs(raw, keyName) {
+    if (raw === undefined || raw === null) return DEFAULT_KEYBOARD_BGM_FADE_MS;
+    if (
+      typeof raw === 'number' &&
+      Number.isInteger(raw) &&
+      raw >= MIN_KEYBOARD_BGM_FADE_MS &&
+      raw <= MAX_KEYBOARD_BGM_FADE_MS
+    ) {
+      return raw;
+    }
+    try {
+      console.warn(`[env-config] Invalid ${keyName} (${raw}); falling back to ${DEFAULT_KEYBOARD_BGM_FADE_MS}`);
+    } catch (_) {}
+    return DEFAULT_KEYBOARD_BGM_FADE_MS;
+  }
+
+  const hasExplicitLocalFadeOut = Object.prototype.hasOwnProperty.call(localEnv, 'KEYBOARD_BGM_FADE_OUT_MS');
+  const hasExplicitLocalFadeIn = Object.prototype.hasOwnProperty.call(localEnv, 'KEYBOARD_BGM_FADE_IN_MS');
+  const KEYBOARD_BGM_FADE_OUT_MS = resolveKeyboardBgmFadeMs(
+    hasExplicitLocalFadeOut ? localEnv.KEYBOARD_BGM_FADE_OUT_MS : serverCfg.keyboard_bgm_fade_out_ms,
+    'KEYBOARD_BGM_FADE_OUT_MS'
+  );
+  const KEYBOARD_BGM_FADE_IN_MS = resolveKeyboardBgmFadeMs(
+    hasExplicitLocalFadeIn ? localEnv.KEYBOARD_BGM_FADE_IN_MS : serverCfg.keyboard_bgm_fade_in_ms,
+    'KEYBOARD_BGM_FADE_IN_MS'
+  );
+
   const BROADCAST_CHANNELS = {
     ticker:        'stream_ticker_broadcast_v1',
     commentViewer: 'obs_widgets_comment_viewer_v1',
@@ -162,6 +193,8 @@
     OBS_MEDIA_SOURCES,
     OBS_FILTER_NAMES,
     OBS_AUDIO_SOURCES,
+    KEYBOARD_BGM_FADE_OUT_MS,
+    KEYBOARD_BGM_FADE_IN_MS,
     BROADCAST_CHANNELS,
     isSafeHttpUrl,
     configReady,
@@ -332,6 +365,26 @@
           sData.obs_audio_sources,
           window.OBS_LOCAL_ENV.OBS_AUDIO_SOURCES || localEnv.OBS_AUDIO_SOURCES
         );
+        if (
+          !hasExplicitLocalFadeOut &&
+          !Object.prototype.hasOwnProperty.call(window.OBS_LOCAL_ENV, 'KEYBOARD_BGM_FADE_OUT_MS') &&
+          Object.prototype.hasOwnProperty.call(sData, 'keyboard_bgm_fade_out_ms')
+        ) {
+          window.OBSWidgetsEnv.KEYBOARD_BGM_FADE_OUT_MS = resolveKeyboardBgmFadeMs(
+            sData.keyboard_bgm_fade_out_ms,
+            'keyboard_bgm_fade_out_ms'
+          );
+        }
+        if (
+          !hasExplicitLocalFadeIn &&
+          !Object.prototype.hasOwnProperty.call(window.OBS_LOCAL_ENV, 'KEYBOARD_BGM_FADE_IN_MS') &&
+          Object.prototype.hasOwnProperty.call(sData, 'keyboard_bgm_fade_in_ms')
+        ) {
+          window.OBSWidgetsEnv.KEYBOARD_BGM_FADE_IN_MS = resolveKeyboardBgmFadeMs(
+            sData.keyboard_bgm_fade_in_ms,
+            'keyboard_bgm_fade_in_ms'
+          );
+        }
         if (!isLocalHost && Array.isArray(sData.lan_ips)) {
           for (const ip of sData.lan_ips) {
             const candidate = `ws://${ip}:${OBS_DEFAULT_PORT}`;

@@ -1230,6 +1230,43 @@
     }
   }
 
+  const KEYBOARD_BGM_FADE_DEFAULT_MS = 1200;
+  const KEYBOARD_BGM_FADE_MIN_MS = 0;
+  const KEYBOARD_BGM_FADE_MAX_MS = 10000;
+
+  function normalizeKeyboardBgmFadeMs(raw) {
+    if (
+      typeof raw === 'number' &&
+      Number.isInteger(raw) &&
+      raw >= KEYBOARD_BGM_FADE_MIN_MS &&
+      raw <= KEYBOARD_BGM_FADE_MAX_MS
+    ) {
+      return raw;
+    }
+    return KEYBOARD_BGM_FADE_DEFAULT_MS;
+  }
+
+  function parseKeyboardBgmFadeMsInput(raw, label) {
+    const str = String(raw == null ? '' : raw).trim();
+    if (str === '') {
+      return { ok: true, value: KEYBOARD_BGM_FADE_DEFAULT_MS };
+    }
+    if (!/^[0-9]+$/.test(str)) {
+      return {
+        ok: false,
+        error: `${label}は ${KEYBOARD_BGM_FADE_MIN_MS}〜${KEYBOARD_BGM_FADE_MAX_MS} の整数で入力してください`,
+      };
+    }
+    const n = Number(str);
+    if (!Number.isInteger(n) || n < KEYBOARD_BGM_FADE_MIN_MS || n > KEYBOARD_BGM_FADE_MAX_MS) {
+      return {
+        ok: false,
+        error: `${label}は ${KEYBOARD_BGM_FADE_MIN_MS}〜${KEYBOARD_BGM_FADE_MAX_MS} の整数で入力してください`,
+      };
+    }
+    return { ok: true, value: n };
+  }
+
   function syncCommonInputsFromConfig(cfg) {
     const port = (cfg && cfg.obs_ws_port) || 4455;
     const pwConfigured = Boolean(cfg && cfg.obs_password_configured);
@@ -1240,6 +1277,8 @@
       ? cfg.obs_audio_sources.desktop : '';
     const mediaKeyboardBgm = (cfg && cfg.obs_media_sources && typeof cfg.obs_media_sources.keyboardBgm === 'string')
       ? cfg.obs_media_sources.keyboardBgm : '';
+    const fadeOutMs = normalizeKeyboardBgmFadeMs(cfg && cfg.keyboard_bgm_fade_out_ms);
+    const fadeInMs = normalizeKeyboardBgmFadeMs(cfg && cfg.keyboard_bgm_fade_in_ms);
     const streamerName = (cfg && cfg.streamer_name) || '';
     const channelName = (cfg && cfg.channel_name) || '';
     const youtubeHandle = (cfg && cfg.youtube_handle) || '';
@@ -1249,6 +1288,8 @@
     const elPwStatus = document.getElementById('common-obs-pw-status');
     const elAudioDesktop = document.getElementById('common-obs-audio-desktop');
     const elMediaKeyboardBgm = document.getElementById('common-obs-media-keyboard-bgm');
+    const elFadeOut = document.getElementById('common-kb-bgm-fade-out-ms');
+    const elFadeIn = document.getElementById('common-kb-bgm-fade-in-ms');
     const elStreamer = document.getElementById('common-streamer-name');
     const elChannel = document.getElementById('common-channel-name');
     const elYt = document.getElementById('common-youtube-handle');
@@ -1258,6 +1299,8 @@
     if (elPwStatus) elPwStatus.textContent = pwNote;
     if (elAudioDesktop) elAudioDesktop.value = audioDesktop;
     if (elMediaKeyboardBgm) elMediaKeyboardBgm.value = mediaKeyboardBgm;
+    if (elFadeOut) elFadeOut.value = String(fadeOutMs);
+    if (elFadeIn) elFadeIn.value = String(fadeInMs);
     if (elStreamer) elStreamer.value = streamerName;
     if (elChannel) elChannel.value = channelName;
     if (elYt) elYt.value = youtubeHandle;
@@ -1266,6 +1309,8 @@
       obs_ws_port: port,
       obs_audio_desktop: audioDesktop.trim(),
       obs_media_keyboard_bgm: mediaKeyboardBgm.trim(),
+      keyboard_bgm_fade_out_ms: fadeOutMs,
+      keyboard_bgm_fade_in_ms: fadeInMs,
       streamer_name: String(streamerName).trim(),
       channel_name: String(channelName).trim(),
       youtube_handle: String(youtubeHandle).trim(),
@@ -2730,23 +2775,49 @@
       btnCommonObsNamesSave.addEventListener('click', async () => {
         const elAudioDesktop = document.getElementById('common-obs-audio-desktop');
         const elMediaKeyboardBgm = document.getElementById('common-obs-media-keyboard-bgm');
+        const elFadeOut = document.getElementById('common-kb-bgm-fade-out-ms');
+        const elFadeIn = document.getElementById('common-kb-bgm-fade-in-ms');
 
         const desktop = String((elAudioDesktop && elAudioDesktop.value) || '').trim();
         const keyboardBgm = String((elMediaKeyboardBgm && elMediaKeyboardBgm.value) || '').trim();
 
+        const fadeOutParsed = parseKeyboardBgmFadeMsInput(
+          elFadeOut ? elFadeOut.value : '',
+          'BGM フェードアウト時間'
+        );
+        if (!fadeOutParsed.ok) {
+          showToast(fadeOutParsed.error, true);
+          return;
+        }
+        const fadeInParsed = parseKeyboardBgmFadeMsInput(
+          elFadeIn ? elFadeIn.value : '',
+          'BGM フェードイン時間'
+        );
+        if (!fadeInParsed.ok) {
+          showToast(fadeInParsed.error, true);
+          return;
+        }
+
         const snap = state.commonSnapshot || {};
+        const snapFadeOut = normalizeKeyboardBgmFadeMs(snap.keyboard_bgm_fade_out_ms);
+        const snapFadeIn = normalizeKeyboardBgmFadeMs(snap.keyboard_bgm_fade_in_ms);
         if (
           desktop === (snap.obs_audio_desktop || '')
           && keyboardBgm === (snap.obs_media_keyboard_bgm || '')
+          && fadeOutParsed.value === snapFadeOut
+          && fadeInParsed.value === snapFadeIn
         ) {
           showToast('変更された項目はありません');
           return;
         }
 
-        // 公開側 KeyboardVisualizer のキーのみ送信し、拡張側の bgm / obs_filter_names 等はサーバー側キー単位マージで保全する (Issue #202 / ST-4)
+        // 公開側 KeyboardVisualizer のキーのみを単一リクエストで原子保存し、
+        // 拡張側の bgm / obs_filter_names 等はサーバー側キー単位マージで保全する (Issue #202, #218 / ST-4)
         const payload = {
           obs_audio_sources: { desktop },
           obs_media_sources: { keyboardBgm },
+          keyboard_bgm_fade_out_ms: fadeOutParsed.value,
+          keyboard_bgm_fade_in_ms: fadeInParsed.value,
         };
         btnCommonObsNamesSave.disabled = true;
         try {
@@ -2762,12 +2833,18 @@
               state.config.obs_media_sources && typeof state.config.obs_media_sources === 'object' ? state.config.obs_media_sources : {},
               payload.obs_media_sources
             );
+            state.config.keyboard_bgm_fade_out_ms = fadeOutParsed.value;
+            state.config.keyboard_bgm_fade_in_ms = fadeInParsed.value;
           }
           if (state.commonSnapshot) {
             state.commonSnapshot.obs_audio_desktop = desktop;
             state.commonSnapshot.obs_media_keyboard_bgm = keyboardBgm;
+            state.commonSnapshot.keyboard_bgm_fade_out_ms = fadeOutParsed.value;
+            state.commonSnapshot.keyboard_bgm_fade_in_ms = fadeInParsed.value;
           }
-          showToast('OBS ソース名を保存しました（対象ウィジェットの再読込で反映されます）');
+          if (elFadeOut) elFadeOut.value = String(fadeOutParsed.value);
+          if (elFadeIn) elFadeIn.value = String(fadeInParsed.value);
+          showToast('OBS ソース名・BGM 設定を保存しました（対象ウィジェットの再読込で反映されます）');
           refreshDashboardConfig();
         } catch (err) {
           showToast(err.message, true);

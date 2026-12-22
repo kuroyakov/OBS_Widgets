@@ -1596,6 +1596,7 @@ function makeSandbox(fetchFn, opts = {}) {
     'common-obs-card', 'common-obs-names-card', 'common-basic-card',
     'common-obs-port', 'common-obs-password', 'common-obs-pw-status',
     'common-obs-audio-desktop', 'common-obs-media-keyboard-bgm',
+    'common-kb-bgm-fade-out-ms', 'common-kb-bgm-fade-in-ms',
     'common-streamer-name', 'common-channel-name', 'common-youtube-handle',
     'btn-common-obs-test', 'btn-common-obs-save', 'btn-common-obs-names-save', 'btn-common-save', 'common-obs-result',
     'ext-twitch-redirect-uri', 'ext-tc-redirect-uri', 'ext-yt-redirect-uri',
@@ -2285,6 +2286,8 @@ assert.strictEqual(sb.byId['tab-integrations'].hidden, false, '#integrations has
             "common-obs-names-card",
             "common-obs-audio-desktop",
             "common-obs-media-keyboard-bgm",
+            "common-kb-bgm-fade-out-ms",
+            "common-kb-bgm-fade-in-ms",
             "btn-common-obs-names-save",
         ):
             self.assertIn(f'id="{dom_id}"', html)
@@ -2319,31 +2322,62 @@ await flush();
 
 assert.strictEqual(sb.byId['common-obs-audio-desktop'].value, 'MyDesktop');
 assert.strictEqual(sb.byId['common-obs-media-keyboard-bgm'].value, 'MyKeyboardBGM');
+assert.strictEqual(sb.byId['common-kb-bgm-fade-out-ms'].value, '1200');
+assert.strictEqual(sb.byId['common-kb-bgm-fade-in-ms'].value, '1200');
 
-// Unchanged obs names -> no POST
+// Unchanged obs names & fade durations -> no POST
 sb.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(saves.length, 0, 'unchanged obs names must not send save request');
 
-// Update keyboardBgm (with whitespace) -> sends trimmed public keys only (never sends bgm / obs_filter_names)
+// Update keyboardBgm (with whitespace) & fade durations -> single atomic POST (ST-4, never sends bgm / obs_filter_names)
 sb.byId['common-obs-media-keyboard-bgm'].value = '  鍵盤BGM  ';
+sb.byId['common-kb-bgm-fade-out-ms'].value = '400';
+sb.byId['common-kb-bgm-fade-in-ms'].value = '2500';
 sb.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(saves.length, 1);
 assert.deepStrictEqual(saves[0], {
   obs_audio_sources: { desktop: 'MyDesktop' },
   obs_media_sources: { keyboardBgm: '鍵盤BGM' },
+  keyboard_bgm_fade_out_ms: 400,
+  keyboard_bgm_fade_in_ms: 2500,
 });
 assert.strictEqual('obs_filter_names' in saves[0], false);
 assert.strictEqual('bgm' in saves[0].obs_media_sources, false);
 assert.strictEqual(sb.byId['btn-common-obs-names-save'].disabled, false);
 
-// Clear keyboardBgm to empty string -> sends "" (default 'BGM', no fallback to bgm)
+// Clear keyboardBgm and fade inputs -> keyboardBgm="", fade durations reset to default 1200
 sb.byId['common-obs-media-keyboard-bgm'].value = '';
+sb.byId['common-kb-bgm-fade-out-ms'].value = '';
+sb.byId['common-kb-bgm-fade-in-ms'].value = '';
 sb.byId['btn-common-obs-names-save'].click();
 await flush();
 assert.strictEqual(saves.length, 2);
-assert.deepStrictEqual(saves[1].obs_media_sources, { keyboardBgm: '' });
+assert.deepStrictEqual(saves[1], {
+  obs_audio_sources: { desktop: 'MyDesktop' },
+  obs_media_sources: { keyboardBgm: '' },
+  keyboard_bgm_fade_out_ms: 1200,
+  keyboard_bgm_fade_in_ms: 1200,
+});
+assert.strictEqual(sb.byId['common-kb-bgm-fade-out-ms'].value, '1200');
+assert.strictEqual(sb.byId['common-kb-bgm-fade-in-ms'].value, '1200');
+
+// Invalid fade input (negative / out-of-range / non-integer) -> blocked on client without POST
+sb.byId['common-kb-bgm-fade-out-ms'].value = '-1';
+sb.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(saves.length, 2, 'negative fade out must not send save request');
+sb.byId['common-kb-bgm-fade-out-ms'].value = '10001';
+sb.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(saves.length, 2, 'out-of-range fade out must not send save request');
+sb.byId['common-kb-bgm-fade-out-ms'].value = '1200';
+sb.byId['common-kb-bgm-fade-in-ms'].value = '12.5';
+sb.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(saves.length, 2, 'non-integer fade in must not send save request');
+sb.byId['common-kb-bgm-fade-in-ms'].value = '1200';
 
 // Unchanged after save -> no POST
 sb.byId['btn-common-obs-names-save'].click();
@@ -2426,3 +2460,93 @@ await flush();
 assert.strictEqual(sbRec.byId['common-obs-audio-desktop'].value, 'RecDesktop');
 assert.strictEqual(sbRec.byId['common-obs-media-keyboard-bgm'].value, 'RecKeyboardBGM');
 """)
+
+
+class TestKeyboardBgmFadeConfig(_AdminServerTestBase):
+    def test_keyboard_bgm_fade_ms_validation_atomicity_and_corrupt_fallback(self):
+        # 初期状態: 既存キー（Private 固有キー含む）を保存しておく
+        server_config.save_twitch_config({
+            "obs_media_sources": {"bgm": "PrivateBGM", "keyboardBgm": "InitKB"},
+            "obs_filter_names": {"bgmFadeIn": "Fade In"},
+            "obs_audio_sources": {"desktop": "Desktop Audio"},
+        })
+
+        # 既定値 1200 が GET /api/config で返ること
+        st0, _, raw0 = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st0, 200)
+        cfg0 = json.loads(raw0.decode("utf-8"))
+        self.assertEqual(cfg0["keyboard_bgm_fade_out_ms"], 1200)
+        self.assertEqual(cfg0["keyboard_bgm_fade_in_ms"], 1200)
+
+        # 正常保存: 0〜10000 整数（0 即時切替・上限 10000 を含む）＋既存キー保全 (T2 / ST-4)
+        st1, _, _ = _http_request(self.port, "POST", "/api/twitch/save-config", body={
+            "obs_audio_sources": {"desktop": "MonitorAudio"},
+            "obs_media_sources": {"keyboardBgm": "KB_BGM"},
+            "keyboard_bgm_fade_out_ms": 0,
+            "keyboard_bgm_fade_in_ms": 10000,
+        })
+        self.assertEqual(st1, 200)
+        saved1 = server_config.load_twitch_config()
+        self.assertEqual(saved1["keyboard_bgm_fade_out_ms"], 0)
+        self.assertEqual(saved1["keyboard_bgm_fade_in_ms"], 10000)
+        self.assertEqual(saved1["obs_media_sources"]["bgm"], "PrivateBGM")
+        self.assertEqual(saved1["obs_media_sources"]["keyboardBgm"], "KB_BGM")
+        self.assertEqual(saved1["obs_filter_names"]["bgmFadeIn"], "Fade In")
+
+        # null は既定 1200 扱い
+        st_null, _, _ = _http_request(self.port, "POST", "/api/twitch/save-config", body={
+            "keyboard_bgm_fade_out_ms": None,
+            "keyboard_bgm_fade_in_ms": 450,
+        })
+        self.assertEqual(st_null, 200)
+        saved_null = server_config.load_twitch_config()
+        self.assertEqual(saved_null["keyboard_bgm_fade_out_ms"], 1200)
+        self.assertEqual(saved_null["keyboard_bgm_fade_in_ms"], 450)
+
+        # 境界外・不正型は 400 拒否され、同一リクエストの他キーを含めてファイル無変更であること (T3 / T7 / ST-4)
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            snapshot_before = f.read()
+
+        invalid_values = ["", "1200", True, False, -1, 10001, 12.5, 1200.0, [], {}]
+        for bad_val in invalid_values:
+            st_bad, _, _ = _http_request(self.port, "POST", "/api/twitch/save-config", body={
+                "obs_media_sources": {"keyboardBgm": "MUST_NOT_BE_SAVED"},
+                "keyboard_bgm_fade_out_ms": bad_val,
+            })
+            self.assertEqual(st_bad, 400, f"fade_out_ms={bad_val!r} must be rejected with 400")
+            st_bad_in, _, _ = _http_request(self.port, "POST", "/api/twitch/save-config", body={
+                "obs_media_sources": {"keyboardBgm": "MUST_NOT_BE_SAVED"},
+                "keyboard_bgm_fade_in_ms": bad_val,
+            })
+            self.assertEqual(st_bad_in, 400, f"fade_in_ms={bad_val!r} must be rejected with 400")
+
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            snapshot_after = f.read()
+        self.assertEqual(snapshot_after, snapshot_before, "rejected 400 requests must not modify twitch_config.json")
+
+        # 読込時破損値は警告付きで 1200 フォールバックし、その後の正常保存で復帰すること (T4 / ST-2)
+        corrupt_disk = json.loads(snapshot_before)
+        corrupt_disk["keyboard_bgm_fade_out_ms"] = "corrupt"
+        corrupt_disk["keyboard_bgm_fade_in_ms"] = True
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(corrupt_disk, f)
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+
+        st_corrupt_load, _, raw_corrupt = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st_corrupt_load, 200)
+        cfg_corrupt = json.loads(raw_corrupt.decode("utf-8"))
+        self.assertEqual(cfg_corrupt["keyboard_bgm_fade_out_ms"], 1200)
+        self.assertEqual(cfg_corrupt["keyboard_bgm_fade_in_ms"], 1200)
+
+        # 修復保存後に正常値へ復帰
+        st_fix, _, _ = _http_request(self.port, "POST", "/api/twitch/save-config", body={
+            "keyboard_bgm_fade_out_ms": 600,
+            "keyboard_bgm_fade_in_ms": 1800,
+        })
+        self.assertEqual(st_fix, 200)
+        st_after_fix, _, raw_after_fix = _http_request(self.port, "GET", "/api/config")
+        self.assertEqual(st_after_fix, 200)
+        cfg_fixed = json.loads(raw_after_fix.decode("utf-8"))
+        self.assertEqual(cfg_fixed["keyboard_bgm_fade_out_ms"], 600)
+        self.assertEqual(cfg_fixed["keyboard_bgm_fade_in_ms"], 1800)
