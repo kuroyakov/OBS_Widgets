@@ -3200,7 +3200,7 @@
         refreshYouTubeLiveStatus({ preserveInputs: true });
         refreshDashboardConfig();
         if (state.activeTab === 'stream-prep' || state.streamPrep.initialized) {
-          loadStreamPrepState({ preserveInputs: true });
+          loadStreamPrepState({ preserveInputs: state.streamPrep.initialized });
         }
       };
     } catch (e) {}
@@ -3211,7 +3211,7 @@
         refreshAllIntegrations({ preserveInputs: true });
         refreshDashboardConfig();
         if (state.activeTab === 'stream-prep' || state.streamPrep.initialized) {
-          loadStreamPrepState({ preserveInputs: true });
+          loadStreamPrepState({ preserveInputs: state.streamPrep.initialized });
         }
       };
     } catch (e) {}
@@ -3222,7 +3222,7 @@
         refreshAllIntegrations({ preserveInputs: true });
         refreshDashboardConfig();
         if (state.activeTab === 'stream-prep' || state.streamPrep.initialized) {
-          loadStreamPrepState({ preserveInputs: true });
+          loadStreamPrepState({ preserveInputs: state.streamPrep.initialized });
         }
       };
     } catch (e) {}
@@ -3784,7 +3784,7 @@
     if (btnRetryFailed) btnRetryFailed.disabled = applyBusy || ytSingleBusy || !sp.loaded;
 
     const btnRetryTw = document.getElementById('btn-sp-retry-twitch');
-    if (btnRetryTw) btnRetryTw.disabled = applyBusy || !sp.loaded;
+    if (btnRetryTw) btnRetryTw.disabled = applyBusy || ytSingleBusy || !sp.loaded;
 
     const btnRetryYt = document.getElementById('btn-sp-retry-youtube');
     if (btnRetryYt) btnRetryYt.disabled = applyBusy || ytSingleBusy || !sp.loaded;
@@ -3792,6 +3792,17 @@
     const btnYtSingle = document.getElementById('btn-sp-yt-create-single');
     if (btnYtSingle) {
       btnYtSingle.disabled = ytSingleBusy || applyBusy || !sp.loaded || !vis.showYoutube || !ytStreamOk || !ytTitleNonEmpty || (vals.youtube?.ok === false);
+    }
+  }
+
+  function spSyncTemplateInputsFromState() {
+    const sp = state.streamPrep;
+    for (const plat of ['twitch', 'youtube', 'twitcasting']) {
+      const val = sp.templates[plat] ?? '{title}';
+      const el = document.getElementById(`sp-tpl-${plat}`);
+      if (el) el.value = val;
+      const zel = document.getElementById(`sp-zero-tpl-${plat}`);
+      if (zel) zel.value = val;
     }
   }
 
@@ -3807,6 +3818,10 @@
       const data = await spApiFetch('/api/stream-prep/state', { cache: 'no-store' });
       if (sp.loadEpoch !== myEpoch) return;
 
+      const prevZeroLinked = sp.platforms
+        ? getSpCore().computePlatformVisibility(sp.platforms).showZeroLinkedBanner
+        : null;
+
       sp.loaded = true;
       sp.initialized = true;
       sp.loadError = '';
@@ -3818,6 +3833,9 @@
       sp.corruptRecovered = Boolean(data.corrupt_recovered);
       sp.corruptMessage = data.corrupt_message || '';
 
+      const nextZeroLinked = getSpCore().computePlatformVisibility(sp.platforms).showZeroLinkedBanner;
+      const zeroModeChanged = prevZeroLinked !== null && prevZeroLinked !== nextZeroLinked;
+
       if (errBanner) errBanner.hidden = true;
       if (corruptBanner) {
         corruptBanner.hidden = !sp.corruptRecovered;
@@ -3827,13 +3845,8 @@
       spPopulateYoutubeCategorySelects();
       spRenderPlatformVisibility();
 
-      if (!preserveInputs) {
-        for (const plat of ['twitch', 'youtube', 'twitcasting']) {
-          const el = document.getElementById(`sp-tpl-${plat}`);
-          if (el) el.value = sp.templates[plat] ?? '{title}';
-          const zel = document.getElementById(`sp-zero-tpl-${plat}`);
-          if (zel) zel.value = sp.templates[plat] ?? '{title}';
-        }
+      if (!preserveInputs || zeroModeChanged) {
+        spSyncTemplateInputsFromState();
       }
 
       spRenderPresets();
@@ -3866,6 +3879,9 @@
         sp.presets = Array.isArray(data.config.presets) ? data.config.presets : sp.presets;
         sp.templates = { ...getSpCore().DEFAULT_TEMPLATES, ...(data.config.templates || sp.templates) };
         sp.recentCategories = Array.isArray(data.config.recent_categories) ? data.config.recent_categories : sp.recentCategories;
+      }
+      if (payload && Object.prototype.hasOwnProperty.call(payload, 'templates')) {
+        spSyncTemplateInputsFromState();
       }
       // ST-2: 保存成功で破損復帰警告をクリア
       sp.corruptRecovered = false;

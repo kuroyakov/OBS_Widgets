@@ -731,8 +731,21 @@ def apply_stream_prep(
             if plat in req_data["templates"]:
                 templates[plat] = override_tpl[plat]
 
-    tw_input = req_data.get("twitch") if isinstance(req_data.get("twitch"), dict) else {}
-    yt_input = req_data.get("youtube") if isinstance(req_data.get("youtube"), dict) else {}
+    raw_twitch = req_data.get("twitch")
+    if raw_twitch is None:
+        tw_input = {}
+    elif isinstance(raw_twitch, dict):
+        tw_input = raw_twitch
+    else:
+        raise StreamPrepValidationError("twitch はオブジェクトで指定してください。")
+
+    raw_youtube = req_data.get("youtube")
+    if raw_youtube is None:
+        yt_input = {}
+    elif isinstance(raw_youtube, dict):
+        yt_input = raw_youtube
+    else:
+        raise StreamPrepValidationError("youtube はオブジェクトで指定してください。")
 
     tw_game_id = ""
     tw_game_name = ""

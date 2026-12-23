@@ -365,6 +365,28 @@ class TestStreamPrepCore(unittest.TestCase):
         self.assertEqual(tw_called, [])
         self.assertEqual(yt_called, [])
 
+    def test_apply_rejects_non_object_platform_fields_without_side_effects(self):
+        yt_called = []
+        tw_called = []
+        bad_values = ["unlisted", ["a"], 123, True, False]
+        for field in ("twitch", "youtube"):
+            for bad in bad_values:
+                with self.assertRaises(stream_prep.StreamPrepValidationError):
+                    stream_prep.apply_stream_prep(
+                        {
+                            "targets": ["twitch", "youtube"],
+                            "base_title": "通常配信",
+                            field: bad,
+                        },
+                        stream_prep_file=self.prep_file,
+                        config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "12345"},
+                        twitch_req_fn=lambda *a, **kw: tw_called.append(True) or ({}, 204),
+                        youtube_status_loader=lambda: {"active": True, "stream_selected": True},
+                        youtube_broadcast_creator=lambda *a, **kw: yt_called.append(True) or {},
+                    )
+        self.assertEqual(tw_called, [])
+        self.assertEqual(yt_called, [])
+
     def test_import_has_no_side_effects(self):
         # T7: import 時にファイル作成やスレッド起動を行わないこと
         proc = subprocess.run(
@@ -461,6 +483,15 @@ class TestStreamPrepHttpIntegration(unittest.TestCase):
         self.assertEqual(st_cfg, 200)
         self.assertEqual(cfg_body.get("title_templates"), ["legacy title"])
         self.assertNotIn("stream_prep", cfg_body)
+
+    def test_apply_http_rejects_non_object_platform_fields(self):
+        for payload in (
+            {"targets": ["youtube"], "base_title": "test", "youtube": "unlisted"},
+            {"targets": ["twitch"], "base_title": "test", "twitch": ["123"]},
+        ):
+            st, body = _http_request(self.port, "POST", "/api/stream-prep/apply", body=payload)
+            self.assertEqual(st, 400)
+            self.assertIn("error", body)
 
     def test_static_blocking_for_stream_prep_json(self):
         for method in ("GET", "HEAD"):

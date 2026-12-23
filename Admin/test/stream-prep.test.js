@@ -2,7 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const core = require('../js/stream-prep-core.js');
+
+const ADMIN_JS_PATH = path.join(__dirname, '..', 'js', 'admin.js');
 
 test('expandTemplate performs single-pass substitution and preserves unknown placeholders', () => {
   const ctx = {
@@ -82,4 +86,67 @@ test('generatePresetId avoids collisions', () => {
   assert.match(id1, /^preset_[a-z0-9_]+$/);
   const id2 = core.generatePresetId([id1]);
   assert.notEqual(id2, id1);
+});
+
+test('admin.js regression (PR #220 R1): all applyEpoch-sharing buttons disable on both applyBusy and ytSingleBusy', () => {
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  const start = src.indexOf('function syncStreamPrepControls()');
+  const end = src.indexOf('function spSyncTemplateInputsFromState()');
+  assert.ok(start !== -1 && end > start, 'syncStreamPrepControls block not found');
+  const body = src.slice(start, end);
+
+  for (const varName of ['btnApplyAll', 'btnRetryFailed', 'btnRetryTw', 'btnRetryYt', 'btnYtSingle']) {
+    const match = body.match(new RegExp(`${varName}\\.disabled\\s*=\\s*([^;]+);`));
+    assert.ok(match, `${varName}.disabled assignment not found`);
+    const expr = match[1];
+    assert.match(expr, /\bapplyBusy\b/, `${varName}.disabled must include applyBusy`);
+    assert.match(expr, /\bytSingleBusy\b/, `${varName}.disabled must include ytSingleBusy`);
+  }
+});
+
+test('admin.js regression (PR #220 R1): OAuth BroadcastChannel handlers respect initialized flag and sync template inputs', () => {
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+
+  for (const channel of [
+    'obs_widgets_youtube_auth_v1',
+    'obs_widgets_twitch_auth_v1',
+    'obs_widgets_twitcasting_auth_v1',
+  ]) {
+    const idx = src.indexOf(`new BroadcastChannel('${channel}')`);
+    assert.ok(idx !== -1, `BroadcastChannel ${channel} not found`);
+    const block = src.slice(idx, idx + 450);
+    assert.match(
+      block,
+      /loadStreamPrepState\(\{\s*preserveInputs:\s*state\.streamPrep\.initialized\s*\}\)/,
+      `${channel} must pass preserveInputs: state.streamPrep.initialized`
+    );
+    assert.doesNotMatch(
+      block,
+      /loadStreamPrepState\(\{\s*preserveInputs:\s*true\s*\}\)/,
+      `${channel} must not hardcode preserveInputs: true`
+    );
+  }
+
+  // spSyncTemplateInputsFromState syncs both sp-tpl-* and sp-zero-tpl-*
+  const syncStart = src.indexOf('function spSyncTemplateInputsFromState()');
+  const syncEnd = src.indexOf('async function loadStreamPrepState(');
+  assert.ok(syncStart !== -1 && syncEnd > syncStart, 'spSyncTemplateInputsFromState block not found');
+  const syncBody = src.slice(syncStart, syncEnd);
+  assert.match(syncBody, /sp-tpl-\$\{plat\}/);
+  assert.match(syncBody, /sp-zero-tpl-\$\{plat\}/);
+
+  // loadStreamPrepState calls spSyncTemplateInputsFromState on !preserveInputs || zeroModeChanged
+  const loadStart = src.indexOf('async function loadStreamPrepState(');
+  const loadEnd = src.indexOf('async function spSaveConfigAtomic(');
+  assert.ok(loadStart !== -1 && loadEnd > loadStart, 'loadStreamPrepState block not found');
+  const loadBody = src.slice(loadStart, loadEnd);
+  assert.match(loadBody, /if\s*\(\s*!preserveInputs\s*\|\|\s*zeroModeChanged\s*\)\s*\{\s*spSyncTemplateInputsFromState\(\);/);
+
+  // spSaveConfigAtomic calls spSyncTemplateInputsFromState when templates are saved
+  const saveStart = src.indexOf('async function spSaveConfigAtomic(');
+  const saveEnd = src.indexOf('async function spExecuteApply(');
+  assert.ok(saveStart !== -1 && saveEnd > saveStart, 'spSaveConfigAtomic block not found');
+  const saveBody = src.slice(saveStart, saveEnd);
+  assert.match(saveBody, /hasOwnProperty\.call\(payload,\s*'templates'\)/);
+  assert.match(saveBody, /spSyncTemplateInputsFromState\(\);/);
 });
