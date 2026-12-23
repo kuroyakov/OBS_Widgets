@@ -302,7 +302,7 @@ test('Phase 2 UI wiring: admin.js uses isolated epochs/counters (ST-3) and index
     'sp-pin-preset-list',
     'sp-pin-text',
     'btn-sp-pin-copy',
-    'btn-sp-pin-save-settings',
+    'sp-pin-autosave-status',
     'sp-pin-twitch-area',
     'sp-pin-reauth-banner',
     'btn-sp-pin-reauth',
@@ -328,4 +328,90 @@ test('Phase 2 UI wiring: admin.js uses isolated epochs/counters (ST-3) and index
   ]) {
     assert.ok(src.includes(sym), `Missing ST-3 symbol ${sym} in Admin/js/admin.js`);
   }
+});
+
+test('createAutoSaveScheduler debounces rapid schedule calls and supports flushNow/cancel', () => {
+  const timers = new Map();
+  let nextId = 1;
+  const calls = [];
+  const scheduler = core.createAutoSaveScheduler((v) => calls.push(v), {
+    debounceMs: 500,
+    setTimer(fn, ms) {
+      assert.equal(ms, 500);
+      const id = nextId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+  });
+
+  assert.equal(scheduler.isPending(), false);
+  scheduler.schedule('first');
+  assert.equal(scheduler.isPending(), true);
+  assert.equal(timers.size, 1);
+
+  scheduler.schedule('second');
+  assert.equal(timers.size, 1);
+  assert.deepEqual(calls, []);
+
+  // Trigger the single remaining debounced timer
+  const [onlyFn] = timers.values();
+  timers.clear();
+  onlyFn();
+  assert.equal(scheduler.isPending(), false);
+  assert.deepEqual(calls, ['second']);
+
+  // flushNow cancels pending timer and executes immediately
+  scheduler.schedule('pending');
+  assert.equal(timers.size, 1);
+  scheduler.flushNow('immediate');
+  assert.equal(timers.size, 0);
+  assert.equal(scheduler.isPending(), false);
+  assert.deepEqual(calls, ['second', 'immediate']);
+
+  // cancel prevents scheduled callback from running
+  scheduler.schedule('cancelled');
+  assert.equal(timers.size, 1);
+  scheduler.cancel();
+  assert.equal(timers.size, 0);
+  assert.equal(scheduler.isPending(), false);
+  assert.deepEqual(calls, ['second', 'immediate']);
+});
+
+test('Phase 2 Gate 3 regression: save settings button removed and auto-save wired without clobbering inputs', () => {
+  const htmlPath = path.join(__dirname, '..', 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+
+  assert.doesNotMatch(html, /id="btn-sp-pin-save-settings"/);
+  assert.doesNotMatch(html, /設定変更後は「固定コメント設定を保存」を押してください/);
+  assert.match(html, /id="sp-pin-autosave-status"/);
+  assert.match(html, /設定変更は自動で保存されます/);
+  assert.match(html, /id="btn-sp-pin-preset-save"/);
+  assert.match(html, /id="btn-sp-pin-preset-delete"/);
+
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  assert.doesNotMatch(src, /btn-sp-pin-save-settings/);
+  assert.match(src, /createAutoSaveScheduler\(/);
+  assert.match(src, /preserveInputs:\s*true,\s*isAutoSave:\s*true/);
+  assert.match(src, /hasOwnProperty\.call\(payload,\s*'pinned_comment'\)\s*&&\s*!preserveInputs/);
+
+  // auto-save listeners for immediate controls and debounced text/delay controls
+  const bindStart = src.indexOf('function bindPinnedCommentEvents()');
+  const bindEnd = src.indexOf('bindEvents();', bindStart);
+  assert.ok(bindStart !== -1 && bindEnd > bindStart, 'bindPinnedCommentEvents block not found');
+  const bindBody = src.slice(bindStart, bindEnd);
+  assert.match(bindBody, /\['sp-pin-mode-off',\s*'sp-pin-mode-on',\s*'sp-pin-auto-enabled'\]/);
+  assert.match(bindBody, /addEventListener\('change',\s*\(\)\s*=>\s*\{\s*spFlushPinnedAutoSave\(\);/);
+  assert.match(bindBody, /\['sp-pin-text',\s*'sp-pin-auto-delay'\]/);
+  assert.match(bindBody, /addEventListener\('input',\s*spSchedulePinnedAutoSave\)/);
+
+  // auto-pin controls must not be disabled during background auto-save
+  const syncStart = src.indexOf('function syncPinnedCommentControls()');
+  const syncEnd = src.indexOf('async function loadPinnedCommentAuthStatus(', syncStart);
+  assert.ok(syncStart !== -1 && syncEnd > syncStart, 'syncPinnedCommentControls block not found');
+  const syncBody = src.slice(syncStart, syncEnd);
+  assert.match(syncBody, /autoCheck\.disabled\s*=\s*!ui\.canToggleAutoPin;/);
+  assert.match(syncBody, /autoDelay\.disabled\s*=\s*!ui\.canToggleAutoPin;/);
 });

@@ -32,6 +32,7 @@
   const AUTO_PIN_DELAY_DEFAULT = 5;
   const AUTO_PIN_DELAY_MIN = 0;
   const AUTO_PIN_DELAY_MAX = 60;
+  const PINNED_AUTOSAVE_DEBOUNCE_MS = 500;
   const DEFAULT_PINNED_COMMENT = Object.freeze({
     enabled: false,
     selected_preset_id: '',
@@ -216,6 +217,49 @@
     return Math.max(AUTO_PIN_DELAY_MIN, Math.min(AUTO_PIN_DELAY_MAX, intVal));
   }
 
+  function createAutoSaveScheduler(saveFn, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const debounceMs = Number.isFinite(opts.debounceMs) ? Math.max(0, opts.debounceMs) : PINNED_AUTOSAVE_DEBOUNCE_MS;
+    const setTimer = typeof opts.setTimer === 'function' ? opts.setTimer : setTimeout;
+    const clearTimer = typeof opts.clearTimer === 'function' ? opts.clearTimer : clearTimeout;
+    let timerId = null;
+    let pending = false;
+
+    function cancel() {
+      if (timerId !== null) {
+        clearTimer(timerId);
+        timerId = null;
+      }
+      pending = false;
+    }
+
+    function schedule(arg) {
+      cancel();
+      pending = true;
+      timerId = setTimer(() => {
+        timerId = null;
+        pending = false;
+        saveFn(arg);
+      }, debounceMs);
+    }
+
+    function flushNow(arg) {
+      cancel();
+      return saveFn(arg);
+    }
+
+    function isPending() {
+      return pending;
+    }
+
+    return {
+      schedule,
+      flushNow,
+      cancel,
+      isPending,
+    };
+  }
+
   function computePinnedCommentUiState(platforms, authStatus, pinnedComment) {
     const map = platforms && typeof platforms === 'object' ? platforms : {};
     const showTwitchArea = Boolean(map.twitch && map.twitch.linked === true);
@@ -276,6 +320,7 @@
     AUTO_PIN_DELAY_DEFAULT,
     AUTO_PIN_DELAY_MIN,
     AUTO_PIN_DELAY_MAX,
+    PINNED_AUTOSAVE_DEBOUNCE_MS,
     DEFAULT_PINNED_COMMENT,
     formatTodayDate,
     resolveCategoryText,
@@ -287,6 +332,7 @@
     generatePinnedPresetId,
     validatePinnedCommentText,
     clampAutoPinDelaySec,
+    createAutoSaveScheduler,
     computePinnedCommentUiState,
   };
 });

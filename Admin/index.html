@@ -991,7 +991,7 @@
 
         <div class="sp-pin-common-actions">
           <button id="btn-sp-pin-copy" type="button" class="btn btn-secondary">固定コメントをコピー</button>
-          <button id="btn-sp-pin-save-settings" type="button" class="btn btn-secondary">固定コメント設定を保存</button>
+          <span id="sp-pin-autosave-status" class="hint" aria-live="polite">変更内容は自動保存されます</span>
         </div>
         <p id="sp-pin-copy-only-note" class="hint" hidden>※ YouTube / ツイキャスは API 非対応のため、固定コメントをコピーして各配信画面で固定してください。</p>
 
@@ -1034,7 +1034,7 @@
               <input id="sp-pin-auto-delay" type="number" min="0" max="60" step="1" value="5" class="sp-pin-delay-input">
               <span class="hint">秒</span>
             </div>
-            <p class="hint">※ OBS Hub の配信開始イベント（<code>OBS_WEBSOCKET_OUTPUT_STARTED</code>）でのみ 1 セッション 1 回発火します（再接続やサーバー再起動跨ぎでは実ピン照合で重複送信を抑止します）。設定変更後は「固定コメント設定を保存」を押してください。</p>
+            <p class="hint">※ OBS Hub の配信開始イベント（<code>OBS_WEBSOCKET_OUTPUT_STARTED</code>）でのみ 1 セッション 1 回発火します（再接続やサーバー再起動跨ぎでは実ピン照合で重複送信を抑止します）。設定変更は自動で保存されます（テキスト入力は少し待ってから保存）。</p>
           </div>
 
           <details id="sp-pin-diag-details" class="sp-desc-details">

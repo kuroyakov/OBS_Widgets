@@ -4333,6 +4333,7 @@
         if (modeOn) modeOn.checked = true;
         spRenderPinnedPresets();
         spRenderPinnedCommentSection();
+        spFlushPinnedAutoSave();
         showToast(`固定コメントストック「${preset.label}」を読み込みました`);
       });
 
@@ -4544,9 +4545,6 @@
     const pinAuthBusy = sp.pinAuthLoadingCount > 0;
     const diagBusy = sp.diagLoadingCount > 0;
 
-    const btnSaveSettings = document.getElementById('btn-sp-pin-save-settings');
-    if (btnSaveSettings) btnSaveSettings.disabled = pinSaveBusy || !sp.loaded || !textVal.ok;
-
     const btnPinPresetSave = document.getElementById('btn-sp-pin-preset-save');
     if (btnPinPresetSave) btnPinPresetSave.disabled = pinSaveBusy || !sp.loaded;
 
@@ -4568,8 +4566,8 @@
 
     const autoCheck = document.getElementById('sp-pin-auto-enabled');
     const autoDelay = document.getElementById('sp-pin-auto-delay');
-    if (autoCheck) autoCheck.disabled = !ui.canToggleAutoPin || pinSaveBusy;
-    if (autoDelay) autoDelay.disabled = !ui.canToggleAutoPin || pinSaveBusy;
+    if (autoCheck) autoCheck.disabled = !ui.canToggleAutoPin;
+    if (autoDelay) autoDelay.disabled = !ui.canToggleAutoPin;
 
     const btnAuthRetry = document.getElementById('btn-sp-pin-auth-retry');
     const btnAuthRefresh = document.getElementById('btn-sp-pin-auth-refresh');
@@ -4649,11 +4647,85 @@
     }
   }
 
-  async function spSavePinnedConfigAtomic(payload, successMsg) {
+  function spSetPinnedAutoSaveStatus(text, isError = false) {
+    const el = document.getElementById('sp-pin-autosave-status');
+    if (!el) return;
+    el.textContent = text;
+    el.className = isError ? 'sp-msg-err' : 'hint';
+  }
+
+  let spPinAutoSaveScheduler = null;
+
+  function spGetPinnedAutoSaveScheduler() {
+    if (!spPinAutoSaveScheduler) {
+      const core = getSpCore();
+      spPinAutoSaveScheduler = core.createAutoSaveScheduler(
+        () => spSavePinnedSettingsNow(),
+        { debounceMs: core.PINNED_AUTOSAVE_DEBOUNCE_MS }
+      );
+    }
+    return spPinAutoSaveScheduler;
+  }
+
+  function spCancelPinnedAutoSave() {
+    if (spPinAutoSaveScheduler) spPinAutoSaveScheduler.cancel();
+  }
+
+  function spSchedulePinnedAutoSave() {
+    const sp = state.streamPrep;
+    if (!sp.loaded) return;
+    const core = getSpCore();
+    const draft = spReadPinnedFormDraft();
+    const val = core.validatePinnedCommentText(draft.text, { allowEmpty: true });
+    if (!val.ok) {
+      spCancelPinnedAutoSave();
+      spSetPinnedAutoSaveStatus('入力エラーのため自動保存を保留中', true);
+      return;
+    }
+    spSetPinnedAutoSaveStatus('保存待ち...');
+    spGetPinnedAutoSaveScheduler().schedule();
+  }
+
+  function spFlushPinnedAutoSave() {
+    const sp = state.streamPrep;
+    if (!sp.loaded) return Promise.resolve(false);
+    return spGetPinnedAutoSaveScheduler().flushNow();
+  }
+
+  async function spSavePinnedSettingsNow() {
+    const sp = state.streamPrep;
+    if (!sp.loaded) return false;
+    const core = getSpCore();
+    const draft = spReadPinnedFormDraft();
+    const val = core.validatePinnedCommentText(draft.text, { allowEmpty: true });
+    if (!val.ok) {
+      spSetPinnedAutoSaveStatus('入力エラーのため自動保存を保留中', true);
+      return false;
+    }
+    return spSavePinnedConfigAtomic(
+      {
+        pinned_comment: {
+          enabled: draft.enabled,
+          selected_preset_id: draft.selected_preset_id,
+          text: val.text,
+          auto_pin_on_stream_start: draft.auto_pin_on_stream_start,
+          auto_pin_delay_sec: draft.auto_pin_delay_sec,
+        },
+      },
+      '',
+      { preserveInputs: true, isAutoSave: true }
+    );
+  }
+
+  async function spSavePinnedConfigAtomic(payload, successMsg, options) {
     const sp = state.streamPrep;
     const core = getSpCore();
+    const opts = options && typeof options === 'object' ? options : {};
+    const preserveInputs = Boolean(opts.preserveInputs);
+    const isAutoSave = Boolean(opts.isAutoSave);
     const myEpoch = ++sp.pinSaveEpoch;
     sp.pinSavingCount += 1;
+    if (isAutoSave) spSetPinnedAutoSaveStatus('自動保存中...');
     syncPinnedCommentControls();
     try {
       const data = await spApiFetch('/api/stream-prep/config', {
@@ -4677,15 +4749,17 @@
       const corruptBanner = document.getElementById('sp-corrupt-banner');
       if (corruptBanner) corruptBanner.hidden = true;
 
-      if (payload && Object.prototype.hasOwnProperty.call(payload, 'pinned_comment')) {
+      if (payload && Object.prototype.hasOwnProperty.call(payload, 'pinned_comment') && !preserveInputs) {
         spSyncPinnedInputsFromState();
       }
       spRenderPinnedPresets();
       spRenderPinnedCommentSection();
+      if (isAutoSave) spSetPinnedAutoSaveStatus('自動保存しました');
       if (successMsg) showToast(successMsg);
       return true;
     } catch (err) {
       if (sp.pinSaveEpoch !== myEpoch) return false;
+      if (isAutoSave) spSetPinnedAutoSaveStatus('自動保存に失敗しました', true);
       showToast(err.message || '固定コメント設定の保存に失敗しました', true);
       return false;
     } finally {
@@ -4750,6 +4824,19 @@
       document.getElementById(id)?.addEventListener('change', spRenderPinnedCommentSection);
     }
 
+    for (const id of ['sp-pin-mode-off', 'sp-pin-mode-on', 'sp-pin-auto-enabled']) {
+      document.getElementById(id)?.addEventListener('change', () => {
+        spFlushPinnedAutoSave();
+      });
+    }
+
+    for (const id of ['sp-pin-text', 'sp-pin-auto-delay']) {
+      document.getElementById(id)?.addEventListener('input', spSchedulePinnedAutoSave);
+      document.getElementById(id)?.addEventListener('change', () => {
+        spFlushPinnedAutoSave();
+      });
+    }
+
     document.getElementById('btn-sp-pin-preset-new')?.addEventListener('click', () => spOpenPinnedPresetEditor(null));
     document.getElementById('btn-sp-pin-preset-cancel')?.addEventListener('click', () => {
       const editor = document.getElementById('sp-pin-preset-editor');
@@ -4793,6 +4880,7 @@
       const nextPresets = sp.pinnedPresets.filter((p) => p.id !== deletingId);
       const payload = { pinned_comment_presets: nextPresets };
       if (sp.pinnedComment.selected_preset_id === deletingId) {
+        spCancelPinnedAutoSave();
         payload.pinned_comment = { selected_preset_id: '' };
       }
       const ok = await spSavePinnedConfigAtomic(payload, '固定コメントストックを削除しました');
@@ -4811,27 +4899,6 @@
         return;
       }
       copyText(val.text);
-    });
-
-    document.getElementById('btn-sp-pin-save-settings')?.addEventListener('click', async () => {
-      const draft = spReadPinnedFormDraft();
-      const val = core.validatePinnedCommentText(draft.text, { allowEmpty: true });
-      if (!val.ok) {
-        showToast(val.errors[0] || '入力内容を確認してください', true);
-        return;
-      }
-      await spSavePinnedConfigAtomic(
-        {
-          pinned_comment: {
-            enabled: draft.enabled,
-            selected_preset_id: draft.selected_preset_id,
-            text: val.text,
-            auto_pin_on_stream_start: draft.auto_pin_on_stream_start,
-            auto_pin_delay_sec: draft.auto_pin_delay_sec,
-          },
-        },
-        '固定コメント設定を保存しました'
-      );
     });
 
     document.getElementById('btn-sp-pin-reauth')?.addEventListener('click', () => {
