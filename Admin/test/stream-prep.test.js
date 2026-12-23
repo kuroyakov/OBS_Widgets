@@ -1,0 +1,85 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const core = require('../js/stream-prep-core.js');
+
+test('expandTemplate performs single-pass substitution and preserves unknown placeholders', () => {
+  const ctx = {
+    title: 'テスト {date} {category}',
+    category: 'スプラ3 {end_time}',
+    end_time: '23:00',
+    date: '2026/12/23',
+  };
+  const out = core.expandTemplate('【{category}】{title} ({end_time}) {date} {unknown}', ctx);
+  assert.equal(out, '【スプラ3 {end_time}】テスト {date} {category} (23:00) 2026/12/23 {unknown}');
+});
+
+test('resolveCategoryText follows category_label -> twitch -> youtube -> empty priority', () => {
+  const ytCats = [{ id: '20', title: 'ゲーム' }, { id: '10', title: '音楽' }];
+  assert.equal(core.resolveCategoryText('スプラトゥーン3', 'Splatoon 3', '20', ytCats), 'スプラトゥーン3');
+  assert.equal(core.resolveCategoryText('', 'Splatoon 3', '20', ytCats), 'Splatoon 3');
+  assert.equal(core.resolveCategoryText('', '', '20', ytCats), 'ゲーム');
+  assert.equal(core.resolveCategoryText('', '', '999', ytCats), '');
+  assert.equal(core.resolveCategoryText('', '', '', ytCats), '');
+});
+
+test('validateExpandedTitle checks Twitch 140, YouTube 100 and < >, end_time warning', () => {
+  assert.equal(core.validateExpandedTitle('twitch', 'a'.repeat(140)).ok, true);
+  assert.equal(core.validateExpandedTitle('twitch', 'a'.repeat(141)).ok, false);
+
+  assert.equal(core.validateExpandedTitle('youtube', 'あ'.repeat(100)).ok, true);
+  assert.equal(core.validateExpandedTitle('youtube', 'あ'.repeat(101)).ok, false);
+  assert.equal(core.validateExpandedTitle('youtube', '配信 <テスト>').ok, false);
+  assert.equal(core.validateExpandedTitle('youtube', '配信 > テスト').ok, false);
+
+  const warnRes = core.validateExpandedTitle('twitch', '雑談（）', {
+    template: '{title}（{end_time}）',
+    endTime: '',
+  });
+  assert.equal(warnRes.ok, true);
+  assert.equal(warnRes.warnings.length, 1);
+
+  assert.equal(core.validateExpandedTitle('twitcasting', 'a'.repeat(200)).ok, true);
+  assert.equal(core.validateExpandedTitle('twitcasting', 'a\nb').ok, false);
+});
+
+test('computePlatformVisibility covers all 7 linked combinations plus 0 linked', () => {
+  for (const tw of [false, true]) {
+    for (const yt of [false, true]) {
+      for (const tc of [false, true]) {
+        const vis = core.computePlatformVisibility({
+          twitch: { linked: tw },
+          youtube: { linked: yt },
+          twitcasting: { linked: tc },
+        });
+        assert.equal(vis.showTwitch, tw);
+        assert.equal(vis.showYoutube, yt);
+        assert.equal(vis.showTwitcasting, tc);
+        const count = Number(tw) + Number(yt) + Number(tc);
+        assert.equal(vis.linkedPlatforms.length, count);
+        assert.equal(vis.unlinkedPlatforms.length, 3 - count);
+        assert.equal(vis.showZeroLinkedBanner, count === 0);
+        assert.equal(vis.showUnlinkedNotice, count > 0 && count < 3);
+        assert.equal(vis.hasApiTargets, tw || yt);
+      }
+    }
+  }
+});
+
+test('computeRetryTargets returns only failed platforms', () => {
+  const retry = core.computeRetryTargets({
+    twitch: { status: 'ok' },
+    youtube: { status: 'error', error_category: 'quota_exceeded' },
+    twitcasting: { status: 'skipped', copy_only: true },
+  });
+  assert.deepEqual(retry, ['youtube']);
+  assert.deepEqual(core.computeRetryTargets({ twitch: { status: 'ok' } }), []);
+});
+
+test('generatePresetId avoids collisions', () => {
+  const id1 = core.generatePresetId([]);
+  assert.match(id1, /^preset_[a-z0-9_]+$/);
+  const id2 = core.generatePresetId([id1]);
+  assert.notEqual(id2, id1);
+});

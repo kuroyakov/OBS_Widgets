@@ -320,6 +320,29 @@ except ImportError as e:
     _stop_chatcanvas = None
     _CHATCANVAS_ENABLED = False
 
+try:
+    from .stream_prep import (
+        StreamPrepValidationError as _StreamPrepValidationError,
+        apply_stream_prep as _apply_stream_prep,
+        get_stream_prep_state as _get_stream_prep_state,
+        record_recent_category as _record_stream_prep_recent_category,
+        update_stream_prep_config as _update_stream_prep_config,
+    )
+    _STREAM_PREP_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "stream_prep.py")):
+        print(
+            f"[handler] 警告: server/stream_prep.py は存在しますが import に失敗しました"
+            f" (配信準備補助ボード API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    _StreamPrepValidationError = ValueError
+    _apply_stream_prep = None
+    _get_stream_prep_state = None
+    _record_stream_prep_recent_category = None
+    _update_stream_prep_config = None
+    _STREAM_PREP_ENABLED = False
+
 from .voicevox import (
     fetch_voicevox_speakers,
     synthesize_voicevox_wav,
@@ -1134,6 +1157,7 @@ _BLOCKED_STATIC_FILENAMES = frozenset({
     "subtitle_mute_link_state.json",
     "away_mic_mute_state.json",
     "comment_viewer_users.json",
+    "stream_prep.json",
     "youtube_api_client_secret.json",
     "youtube_api_state.json",
 })
@@ -1144,6 +1168,7 @@ _BLOCKED_STATIC_FILENAME_PREFIXES = (
     "subtitle_mute_link_state.json.",
     "away_mic_mute_state.json.",
     "comment_viewer_users.json.",
+    "stream_prep.json.",
     "youtube_api_client_secret.json.",
     "youtube_api_state.json.",
     "env-config.local.js.",
@@ -2421,6 +2446,20 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 })
             except Exception as exc:
                 self._send_youtube_live_api_error(exc)
+            return
+
+        # 6-C2. 配信準備補助ボード 状態取得 API (Issue #191 Phase 1, 厳格ガード)
+        if parsed.path == "/api/stream-prep/state":
+            if not _STREAM_PREP_ENABLED or _get_stream_prep_state is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._require_strict_write_access():
+                return
+            try:
+                self.send_json(_get_stream_prep_state())
+            except Exception as exc:
+                print(f"[handler] /api/stream-prep/state failed: {exc}", file=sys.stderr)
+                self.send_json({"error": "配信準備ボードの状態取得に失敗しました。"}, 500)
             return
 
         # 6-D. ツイキャス（TwitCasting）コメントポーリング＆ OAuth 2.0 認可 (Issue #131)
@@ -4672,6 +4711,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/users/delete",
             "/api/comment-viewer/status",
             "/api/comment-viewer/command",
+            "/api/stream-prep/config",
+            "/api/stream-prep/apply",
         )
         if parsed.path in state_changing_paths and self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
@@ -4687,6 +4728,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
         if (
             parsed.path.startswith("/api/youtube/live/")
+            or parsed.path.startswith("/api/stream-prep/")
             or parsed.path in ("/api/twitch/set-category", "/api/twitch/set-title")
         ) and not self._require_strict_write_access():
             return
@@ -4718,6 +4760,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/users/delete",
             "/api/comment-viewer/status",
             "/api/comment-viewer/command",
+            "/api/stream-prep/config",
+            "/api/stream-prep/apply",
         ) and (not json_valid or not isinstance(req_data, dict)):
             self.send_json({"error": "Invalid JSON body"}, 400)
             return
@@ -5237,6 +5281,18 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 config = load_twitch_config()
                 c_data, _ = twitch_request(f"channels?broadcaster_id={b_id}", "GET", config=config)
                 latest = c_data["data"][0] if (isinstance(c_data, dict) and c_data.get("data")) else None
+                if _STREAM_PREP_ENABLED and _record_stream_prep_recent_category is not None:
+                    rec_gid = (latest or {}).get("game_id") if isinstance(latest, dict) else ""
+                    rec_gname = (latest or {}).get("game_name") if isinstance(latest, dict) else ""
+                    rec_gid = str(rec_gid or game_id or "").strip()
+                    if rec_gid:
+                        try:
+                            _record_stream_prep_recent_category(rec_gid, str(rec_gname or ""))
+                        except Exception as rec_exc:
+                            print(
+                                f"[handler] stream_prep カテゴリ履歴の記録に失敗しました (継続): {rec_exc}",
+                                file=sys.stderr,
+                            )
                 self.send_json({
                     "status": "success",
                     "message": "配信情報を更新しました！",
@@ -5479,6 +5535,45 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 })
             except Exception as exc:
                 self._send_youtube_live_api_error(exc)
+            return
+
+        # 6-B3. 配信準備補助ボード 設定保存・一括適用 API (Issue #191 Phase 1)
+        if parsed.path == "/api/stream-prep/config":
+            if not _STREAM_PREP_ENABLED or _update_stream_prep_config is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                saved = _update_stream_prep_config(req_data)
+                self.send_json({
+                    "status": "ok",
+                    "config": saved,
+                })
+            except _StreamPrepValidationError as exc:
+                self.send_json({"error": str(exc)}, 400)
+            except Exception as exc:
+                print(f"[handler] /api/stream-prep/config failed: {exc}", file=sys.stderr)
+                self.send_json({"error": "配信準備設定の保存に失敗しました。"}, 500)
+            return
+
+        if parsed.path == "/api/stream-prep/apply":
+            if not _STREAM_PREP_ENABLED or _apply_stream_prep is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                def _invalidate_tw_cache():
+                    with _STATUS_VALIDATION_CACHE_LOCK:
+                        _STATUS_VALIDATION_CACHE["expires_at"] = 0.0
+
+                result = _apply_stream_prep(
+                    req_data,
+                    invalidate_twitch_status_cache=_invalidate_tw_cache,
+                )
+                self.send_json(result)
+            except _StreamPrepValidationError as exc:
+                self.send_json({"error": str(exc)}, 400)
+            except Exception as exc:
+                print(f"[handler] /api/stream-prep/apply failed: {exc}", file=sys.stderr)
+                self.send_json({"error": "配信準備の一括適用に失敗しました。"}, 500)
             return
 
         # 6-C. ミニドック用：周辺アプリの一括起動・一括終了・個別起動/停止

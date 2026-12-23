@@ -80,6 +80,7 @@ PACKAGES = {
         ],
         "shared": "ALL",
         "exclude": [
+            "Admin/test/",
             "ChatCanvas/test/",
             "CommentViewer/test/",
             "Ticker/test/",
@@ -106,6 +107,7 @@ PACKAGES = {
             "server/obs_hub.py",
             "server/obs_ws.py",
             "server/pngtuber_audio.py",
+            "server/stream_prep.py",
             "server/subtitle_lang.py",
             "server/subtitle_mute_link.py",
             "server/translator.py",

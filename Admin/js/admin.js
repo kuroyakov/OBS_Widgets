@@ -312,6 +312,31 @@
       twitcasting: { fingerprint: null, lastTestRes: null, epoch: 0 },
       youtube: { fingerprint: null, lastTestRes: null, epoch: 0 },
     },
+    streamPrep: {
+      initialized: false,
+      loaded: false,
+      loadError: '',
+      corruptRecovered: false,
+      corruptMessage: '',
+      platforms: null,
+      presets: [],
+      templates: { twitch: '{title}', youtube: '{title}', twitcasting: '{title}' },
+      recentCategories: [],
+      youtubeCategories: [],
+      selectedPresetId: '',
+      editingPresetId: null,
+      editingTwitchCategory: null,
+      currentTwitchCategory: null,
+      lastResults: {},
+      loadEpoch: 0,
+      searchEpoch: 0,
+      saveEpoch: 0,
+      applyEpoch: 0,
+      savingCount: 0,
+      applyingCount: 0,
+      ytSingleCount: 0,
+      searchingCount: 0,
+    },
   };
 
   function parseObsPortInput(rawValue) {
@@ -759,7 +784,7 @@
 
   function applyHashTab() {
     const hash = (window.location.hash || '').replace(/^#/, '').trim();
-    const validTabs = ['dashboard', 'integrations', 'styles', 'ticker', 'common'];
+    const validTabs = ['dashboard', 'stream-prep', 'integrations', 'styles', 'ticker', 'common'];
     if (validTabs.includes(hash)) {
       switchTab(hash);
     }
@@ -865,6 +890,9 @@
       startTickerLivePolling({ immediate: prevTab !== 'ticker' || !state.tickerPollTimer });
     } else {
       stopTickerLivePolling();
+    }
+    if (tabName === 'stream-prep') {
+      loadStreamPrepState({ preserveInputs: state.streamPrep.initialized });
     }
   }
 
@@ -2579,6 +2607,9 @@
       document.getElementById('token-panel').hidden = true;
       showToast('API トークンを適用しました');
       refreshObsStatus({ force: true });
+      if (state.activeTab === 'stream-prep' || state.streamPrep.initialized || state.streamPrep.loadError) {
+        loadStreamPrepState({ preserveInputs: state.streamPrep.initialized });
+      }
     });
 
     // Style Editor events
@@ -3168,6 +3199,9 @@
       ytBc.onmessage = () => {
         refreshYouTubeLiveStatus({ preserveInputs: true });
         refreshDashboardConfig();
+        if (state.activeTab === 'stream-prep' || state.streamPrep.initialized) {
+          loadStreamPrepState({ preserveInputs: true });
+        }
       };
     } catch (e) {}
 
@@ -3176,6 +3210,9 @@
       twBc.onmessage = () => {
         refreshAllIntegrations({ preserveInputs: true });
         refreshDashboardConfig();
+        if (state.activeTab === 'stream-prep' || state.streamPrep.initialized) {
+          loadStreamPrepState({ preserveInputs: true });
+        }
       };
     } catch (e) {}
 
@@ -3184,6 +3221,9 @@
       tcBc.onmessage = () => {
         refreshAllIntegrations({ preserveInputs: true });
         refreshDashboardConfig();
+        if (state.activeTab === 'stream-prep' || state.streamPrep.initialized) {
+          loadStreamPrepState({ preserveInputs: true });
+        }
       };
     } catch (e) {}
 
@@ -3240,6 +3280,897 @@
 
     window.addEventListener('beforeunload', () => {
       stopTickerLivePolling();
+    });
+
+    bindStreamPrepEvents();
+  }
+
+  // --- Stream Prep Board (Issue #191 Phase 1) ---
+  function getSpCore() {
+    return window.StreamPrepCore;
+  }
+
+  async function spApiFetch(url, options) {
+    const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    const res = await doFetch(url, options);
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 || res.status === 403) {
+      const panel = document.getElementById('token-panel');
+      if (panel) panel.hidden = false;
+      throw new Error(data.error || '認証が必要です。LAN 端末の場合は API トークンを入力してください。');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `リクエストに失敗しました (${res.status})`);
+    }
+    return data;
+  }
+
+  function spGetCurrentTemplates() {
+    const sp = state.streamPrep;
+    const vis = getSpCore().computePlatformVisibility(sp.platforms);
+    if (vis.showZeroLinkedBanner) {
+      return {
+        twitch: (document.getElementById('sp-zero-tpl-twitch')?.value ?? sp.templates.twitch ?? '{title}'),
+        youtube: (document.getElementById('sp-zero-tpl-youtube')?.value ?? sp.templates.youtube ?? '{title}'),
+        twitcasting: (document.getElementById('sp-zero-tpl-twitcasting')?.value ?? sp.templates.twitcasting ?? '{title}'),
+      };
+    }
+    return {
+      twitch: vis.showTwitch ? (document.getElementById('sp-tpl-twitch')?.value ?? sp.templates.twitch ?? '{title}') : (sp.templates.twitch ?? '{title}'),
+      youtube: vis.showYoutube ? (document.getElementById('sp-tpl-youtube')?.value ?? sp.templates.youtube ?? '{title}') : (sp.templates.youtube ?? '{title}'),
+      twitcasting: vis.showTwitcasting ? (document.getElementById('sp-tpl-twitcasting')?.value ?? sp.templates.twitcasting ?? '{title}') : (sp.templates.twitcasting ?? '{title}'),
+    };
+  }
+
+  function spPopulateYoutubeCategorySelects() {
+    const sp = state.streamPrep;
+    const cats = Array.isArray(sp.youtubeCategories) ? sp.youtubeCategories : [];
+    for (const id of ['sp-yt-category', 'sp-preset-yt-cat']) {
+      const sel = document.getElementById(id);
+      if (!sel) continue;
+      const prev = sel.value;
+      sel.innerHTML = '';
+      const emptyOpt = document.createElement('option');
+      emptyOpt.value = '';
+      emptyOpt.textContent = '（指定なし）';
+      sel.appendChild(emptyOpt);
+      for (const c of cats) {
+        const opt = document.createElement('option');
+        opt.value = String(c.id || '');
+        opt.textContent = `${c.title || ''} (${c.id || ''})`;
+        sel.appendChild(opt);
+      }
+      if (prev && cats.some((c) => String(c.id) === prev)) {
+        sel.value = prev;
+      }
+    }
+  }
+
+  function spRenderPresets() {
+    const sp = state.streamPrep;
+    const listEl = document.getElementById('sp-preset-list');
+    const emptyEl = document.getElementById('sp-preset-empty');
+    const countEl = document.getElementById('sp-preset-count');
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    if (countEl) countEl.textContent = `${sp.presets.length} / 20 件`;
+    if (emptyEl) emptyEl.hidden = sp.presets.length > 0;
+
+    for (const preset of sp.presets) {
+      const wrap = document.createElement('div');
+      wrap.className = `sp-preset-item${sp.selectedPresetId === preset.id ? ' active' : ''}`;
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'sp-preset-select-btn';
+      selectBtn.textContent = preset.label;
+      selectBtn.title = preset.base_title || preset.label;
+      selectBtn.addEventListener('click', () => spApplyPresetToForm(preset));
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'sp-preset-edit-btn';
+      editBtn.textContent = '編集';
+      editBtn.setAttribute('aria-label', `${preset.label} を編集`);
+      editBtn.addEventListener('click', () => spOpenPresetEditor(preset));
+
+      wrap.appendChild(selectBtn);
+      wrap.appendChild(editBtn);
+      listEl.appendChild(wrap);
+    }
+  }
+
+  function spApplyPresetToForm(preset) {
+    const sp = state.streamPrep;
+    sp.selectedPresetId = preset.id;
+    const titleEl = document.getElementById('sp-base-title');
+    const catLabelEl = document.getElementById('sp-category-label');
+    const ytCatEl = document.getElementById('sp-yt-category');
+    if (titleEl) titleEl.value = preset.base_title || '';
+    if (catLabelEl) catLabelEl.value = preset.category_label || '';
+    sp.currentTwitchCategory = preset.twitch_category ? { ...preset.twitch_category } : null;
+    if (ytCatEl) ytCatEl.value = preset.youtube_category_id || '';
+    spRenderPresets();
+    spRenderSelectedTwitchCategory();
+    spUpdatePreviews();
+    showToast(`ストック「${preset.label}」を読み込みました`);
+  }
+
+  function spOpenPresetEditor(preset) {
+    const sp = state.streamPrep;
+    const editor = document.getElementById('sp-preset-editor');
+    const titleEl = document.getElementById('sp-preset-editor-title');
+    const delBtn = document.getElementById('btn-sp-preset-delete');
+    if (!editor) return;
+
+    if (preset) {
+      sp.editingPresetId = preset.id;
+      if (titleEl) titleEl.textContent = `ストックを編集: ${preset.label}`;
+      document.getElementById('sp-preset-label').value = preset.label || '';
+      document.getElementById('sp-preset-base-title').value = preset.base_title || '';
+      document.getElementById('sp-preset-cat-label').value = preset.category_label || '';
+      document.getElementById('sp-preset-yt-cat').value = preset.youtube_category_id || '';
+      sp.editingTwitchCategory = preset.twitch_category ? { ...preset.twitch_category } : null;
+      if (delBtn) delBtn.hidden = false;
+    } else {
+      sp.editingPresetId = null;
+      if (titleEl) titleEl.textContent = 'ストックを追加';
+      document.getElementById('sp-preset-label').value = '';
+      document.getElementById('sp-preset-base-title').value = (document.getElementById('sp-base-title')?.value || '').trim();
+      document.getElementById('sp-preset-cat-label').value = (document.getElementById('sp-category-label')?.value || '').trim();
+      document.getElementById('sp-preset-yt-cat').value = document.getElementById('sp-yt-category')?.value || '';
+      sp.editingTwitchCategory = sp.currentTwitchCategory ? { ...sp.currentTwitchCategory } : null;
+      if (delBtn) delBtn.hidden = true;
+    }
+    spRenderEditorTwitchCatDisplay();
+    editor.hidden = false;
+  }
+
+  function spRenderEditorTwitchCatDisplay() {
+    const el = document.getElementById('sp-preset-tw-cat-display');
+    if (!el) return;
+    const cat = state.streamPrep.editingTwitchCategory;
+    el.textContent = cat && cat.game_id ? `${cat.game_name || cat.game_id} (ID: ${cat.game_id})` : '（未設定）';
+  }
+
+  function spRenderSelectedTwitchCategory() {
+    const badge = document.getElementById('sp-tw-cat-selected');
+    const cardCat = document.getElementById('sp-tw-card-cat');
+    const cat = state.streamPrep.currentTwitchCategory;
+    if (cat && cat.game_id) {
+      const label = cat.game_name ? `${cat.game_name} (${cat.game_id})` : `ID: ${cat.game_id}`;
+      if (badge) {
+        badge.textContent = label;
+        badge.className = 'pill pill-ok';
+      }
+      if (cardCat) cardCat.textContent = `カテゴリ: ${label}`;
+    } else {
+      if (badge) {
+        badge.textContent = '未選択';
+        badge.className = 'pill pill-muted';
+      }
+      if (cardCat) cardCat.textContent = 'カテゴリ: （変更なし）';
+    }
+  }
+
+  function spRenderRecentCategories() {
+    const sp = state.streamPrep;
+    const wrap = document.getElementById('sp-tw-recent-wrap');
+    const list = document.getElementById('sp-tw-recent-cats');
+    if (!wrap || !list) return;
+    list.innerHTML = '';
+    if (!Array.isArray(sp.recentCategories) || sp.recentCategories.length === 0) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    for (const item of sp.recentCategories) {
+      const chip = document.createElement('span');
+      chip.className = 'sp-chip';
+
+      const pickBtn = document.createElement('button');
+      pickBtn.type = 'button';
+      pickBtn.className = 'sp-preset-select-btn';
+      pickBtn.style.padding = '0';
+      pickBtn.style.fontSize = '12px';
+      pickBtn.textContent = item.game_name || item.game_id;
+      pickBtn.addEventListener('click', () => {
+        sp.currentTwitchCategory = { game_id: item.game_id, game_name: item.game_name || '' };
+        spRenderSelectedTwitchCategory();
+        spUpdatePreviews();
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'sp-chip-del';
+      delBtn.textContent = '×';
+      delBtn.title = '履歴から削除';
+      delBtn.addEventListener('click', async () => {
+        const nextRecent = sp.recentCategories.filter((r) => r.game_id !== item.game_id);
+        await spSaveConfigAtomic({ recent_categories: nextRecent }, 'カテゴリ履歴を削除しました');
+      });
+
+      chip.appendChild(pickBtn);
+      chip.appendChild(delBtn);
+      list.appendChild(chip);
+    }
+  }
+
+  function spRenderPlatformVisibility() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const vis = core.computePlatformVisibility(sp.platforms);
+
+    const zeroBanner = document.getElementById('sp-zero-linked-banner');
+    const zeroTemplates = document.getElementById('sp-zero-templates-editor');
+    const twCatGroup = document.getElementById('sp-twitch-cat-group');
+    const ytCatGroup = document.getElementById('sp-youtube-cat-group');
+    const cardTw = document.getElementById('sp-card-twitch');
+    const cardYt = document.getElementById('sp-card-youtube');
+    const cardTc = document.getElementById('sp-card-twitcasting');
+    const unlinkedNotice = document.getElementById('sp-unlinked-notice');
+
+    if (zeroBanner) zeroBanner.hidden = !vis.showZeroLinkedBanner;
+    if (zeroTemplates) zeroTemplates.hidden = !vis.showZeroLinkedBanner;
+    if (twCatGroup) twCatGroup.hidden = !vis.showTwitch;
+    if (ytCatGroup) ytCatGroup.hidden = !vis.showYoutube;
+    if (cardTw) cardTw.hidden = !vis.showTwitch;
+    if (cardYt) cardYt.hidden = !vis.showYoutube;
+    if (cardTc) cardTc.hidden = !vis.showTwitcasting;
+
+    if (unlinkedNotice) {
+      unlinkedNotice.hidden = !vis.showUnlinkedNotice;
+      if (vis.showUnlinkedNotice) {
+        const names = vis.unlinkedPlatforms.map((p) => core.PLATFORM_LABELS[p] || p).join('・');
+        const sumEl = document.getElementById('sp-unlinked-summary');
+        const detEl = document.getElementById('sp-unlinked-detail');
+        if (sumEl) sumEl.textContent = `未連携: ${names}（連携するとここに表示されます）`;
+        if (detEl) detEl.textContent = `${names} は現在未連携のため、対応する入力欄・カードは非表示にしています。`;
+      }
+    }
+
+    // YouTube stream status & duplicate warning
+    if (vis.showYoutube && sp.platforms && sp.platforms.youtube) {
+      const yt = sp.platforms.youtube;
+      const streamBadge = document.getElementById('sp-yt-stream-badge');
+      const streamWarn = document.getElementById('sp-yt-stream-warn');
+      if (yt.stream_selected) {
+        if (streamBadge) {
+          streamBadge.textContent = `ストリーム選択済${yt.selected_stream?.title ? `: ${yt.selected_stream.title}` : ''}`;
+          streamBadge.className = 'pill pill-ok';
+        }
+        if (streamWarn) streamWarn.hidden = true;
+      } else {
+        if (streamBadge) {
+          streamBadge.textContent = 'ストリーム未選択';
+          streamBadge.className = 'pill pill-warn';
+        }
+        if (streamWarn) streamWarn.hidden = false;
+      }
+
+      const dupWarn = document.getElementById('sp-yt-dup-warning');
+      const dupDetail = document.getElementById('sp-yt-dup-detail');
+      const dupLink = document.getElementById('sp-yt-dup-link');
+      const lb = yt.last_broadcast;
+      if (lb && (lb.broadcast_id || lb.watch_url)) {
+        if (dupWarn) dupWarn.hidden = false;
+        if (dupDetail) dupDetail.textContent = `${lb.title || '直近の枠'} (${lb.watch_url || lb.broadcast_id})`;
+        if (dupLink) {
+          if (lb.watch_url) {
+            dupLink.href = lb.watch_url;
+            dupLink.hidden = false;
+          } else {
+            dupLink.hidden = true;
+          }
+        }
+      } else if (dupWarn) {
+        dupWarn.hidden = true;
+      }
+    }
+
+    // TwitCasting token expiry warning
+    if (vis.showTwitcasting && sp.platforms && sp.platforms.twitcasting) {
+      const tcWarn = document.getElementById('sp-tc-reauth-warning');
+      if (tcWarn) tcWarn.hidden = !sp.platforms.twitcasting.needs_reauth;
+    }
+  }
+
+  function spBuildContext() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const baseTitle = (document.getElementById('sp-base-title')?.value || '').trim();
+    const categoryLabel = (document.getElementById('sp-category-label')?.value || '').trim();
+    const endTime = (document.getElementById('sp-end-time')?.value || '').trim();
+    const ytCatId = (document.getElementById('sp-yt-category')?.value || '').trim();
+    const twGameName = sp.currentTwitchCategory?.game_name || '';
+    const dateStr = core.formatTodayDate();
+    const dateDisp = document.getElementById('sp-date-display');
+    if (dateDisp) dateDisp.textContent = dateStr;
+
+    const category = core.resolveCategoryText(categoryLabel, twGameName, ytCatId, sp.youtubeCategories);
+    return {
+      baseTitle,
+      categoryLabel,
+      endTime,
+      ytCatId,
+      dateStr,
+      context: {
+        title: baseTitle,
+        category,
+        end_time: endTime,
+        date: dateStr,
+      },
+    };
+  }
+
+  function spRenderValidationMessages(containerId, validation) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    el.innerHTML = '';
+    const hasItems = (validation.errors.length + validation.warnings.length) > 0;
+    el.hidden = !hasItems;
+    for (const err of validation.errors) {
+      const div = document.createElement('div');
+      div.className = 'sp-msg-err';
+      div.textContent = err;
+      el.appendChild(div);
+    }
+    for (const warn of validation.warnings) {
+      const div = document.createElement('div');
+      div.className = 'sp-msg-warn';
+      div.textContent = warn;
+      el.appendChild(div);
+    }
+  }
+
+  function spUpdatePreviews() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const { endTime, ytCatId, context } = spBuildContext();
+    const templates = spGetCurrentTemplates();
+
+    // Twitch preview
+    const twExpanded = core.expandTemplate(templates.twitch, context).trim();
+    const twVal = core.validateExpandedTitle('twitch', twExpanded, { template: templates.twitch, endTime });
+    const twPrevEl = document.getElementById('sp-preview-twitch');
+    const twCntEl = document.getElementById('sp-count-twitch');
+    if (twPrevEl) twPrevEl.textContent = twExpanded || '（空）';
+    if (twCntEl) {
+      twCntEl.textContent = `${twVal.length} / ${core.TWITCH_TITLE_MAX_LEN}`;
+      twCntEl.className = `pill ${twVal.ok ? 'pill-muted' : 'pill-err'}`;
+    }
+    spRenderValidationMessages('sp-msg-twitch', twVal);
+
+    // YouTube preview
+    const ytExpanded = core.expandTemplate(templates.youtube, context).trim();
+    const ytVal = core.validateExpandedTitle('youtube', ytExpanded, { template: templates.youtube, endTime });
+    const ytPrevEl = document.getElementById('sp-preview-youtube');
+    const ytCntEl = document.getElementById('sp-count-youtube');
+    const ytCardCat = document.getElementById('sp-yt-card-cat');
+    if (ytPrevEl) ytPrevEl.textContent = ytExpanded || '（空）';
+    if (ytCntEl) {
+      ytCntEl.textContent = `${ytVal.length} / ${core.YOUTUBE_TITLE_MAX_LEN}`;
+      ytCntEl.className = `pill ${ytVal.ok ? 'pill-muted' : 'pill-err'}`;
+    }
+    if (ytCardCat) {
+      const found = (sp.youtubeCategories || []).find((c) => String(c.id) === ytCatId);
+      ytCardCat.textContent = found ? `カテゴリ: ${found.title} (${found.id})` : 'カテゴリ: （指定なし）';
+    }
+    spRenderValidationMessages('sp-msg-youtube', ytVal);
+
+    // TwitCasting preview
+    const tcExpanded = core.expandTemplate(templates.twitcasting, context).trim();
+    const tcVal = core.validateExpandedTitle('twitcasting', tcExpanded, { template: templates.twitcasting, endTime });
+    const tcPrevEl = document.getElementById('sp-preview-twitcasting');
+    const tcCntEl = document.getElementById('sp-count-twitcasting');
+    if (tcPrevEl) tcPrevEl.textContent = tcExpanded || '（空）';
+    if (tcCntEl) tcCntEl.textContent = `${tcVal.length} 文字`;
+    spRenderValidationMessages('sp-msg-twitcasting', tcVal);
+
+    sp.latestValidations = { twitch: twVal, youtube: ytVal, twitcasting: tcVal };
+    sp.latestExpanded = { twitch: twExpanded, youtube: ytExpanded, twitcasting: tcExpanded };
+    syncStreamPrepControls();
+  }
+
+  function spRenderApplyResults() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+
+    for (const plat of ['twitch', 'youtube']) {
+      const box = document.getElementById(`sp-result-${plat}`);
+      const retryBtn = document.getElementById(`btn-sp-retry-${plat}`);
+      const reauthBtn = document.getElementById(`btn-sp-reauth-${plat}`);
+      if (!box) continue;
+
+      const r = sp.lastResults[plat];
+      if (!r) {
+        box.hidden = true;
+        box.innerHTML = '';
+        if (retryBtn) retryBtn.hidden = true;
+        if (reauthBtn) reauthBtn.hidden = true;
+        continue;
+      }
+
+      box.hidden = false;
+      box.innerHTML = '';
+      box.className = `sp-result-box ${r.status === 'ok' ? 'ok' : 'err'}`;
+
+      const strong = document.createElement('strong');
+      if (r.status === 'ok') {
+        strong.textContent = `✅ ${r.message || '適用しました'}`;
+      } else {
+        const label = r.error_label ? `[${r.error_label}] ` : '';
+        strong.textContent = `⚠️ ${label}${r.message || '適用に失敗しました'}`;
+      }
+      box.appendChild(strong);
+
+      if (plat === 'youtube' && r.status === 'ok' && r.broadcast_url) {
+        const urlRow = document.createElement('div');
+        urlRow.className = 'inline-controls';
+        const link = document.createElement('a');
+        link.href = r.broadcast_url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.className = 'btn btn-sm btn-ghost';
+        link.textContent = `${r.broadcast_url} ↗`;
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn btn-sm btn-secondary';
+        copyBtn.textContent = 'URL コピー';
+        copyBtn.addEventListener('click', () => copyText(r.broadcast_url));
+        urlRow.appendChild(link);
+        urlRow.appendChild(copyBtn);
+        box.appendChild(urlRow);
+      }
+
+      if (Array.isArray(r.warnings) && r.warnings.length > 0) {
+        for (const w of r.warnings) {
+          const wp = document.createElement('span');
+          wp.className = 'hint';
+          wp.textContent = typeof w === 'string' ? w : (w.message || JSON.stringify(w));
+          box.appendChild(wp);
+        }
+      }
+
+      if (retryBtn) retryBtn.hidden = r.status !== 'error';
+      if (reauthBtn) reauthBtn.hidden = !(r.status === 'error' && r.needs_reauth);
+    }
+
+    const failedTargets = core.computeRetryTargets(sp.lastResults);
+    const retryFailedBtn = document.getElementById('btn-sp-retry-failed');
+    if (retryFailedBtn) {
+      retryFailedBtn.hidden = failedTargets.length === 0;
+      if (failedTargets.length > 0) {
+        const labels = failedTargets.map((p) => core.PLATFORM_LABELS[p] || p).join('・');
+        retryFailedBtn.textContent = `失敗分のみ再試行（${labels}）`;
+      }
+    }
+  }
+
+  function syncStreamPrepControls() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const vis = core.computePlatformVisibility(sp.platforms);
+    const vals = sp.latestValidations || {};
+
+    const saveBusy = sp.savingCount > 0;
+    const applyBusy = sp.applyingCount > 0;
+    const ytSingleBusy = sp.ytSingleCount > 0;
+    const searchBusy = sp.searchingCount > 0;
+
+    const btnSaveTpl = document.getElementById('btn-sp-save-templates');
+    const btnPresetSave = document.getElementById('btn-sp-preset-save');
+    const btnPresetDel = document.getElementById('btn-sp-preset-delete');
+    const btnCatSearch = document.getElementById('btn-sp-tw-cat-search');
+    if (btnSaveTpl) btnSaveTpl.disabled = saveBusy || !sp.loaded;
+    if (btnPresetSave) btnPresetSave.disabled = saveBusy || !sp.loaded;
+    if (btnPresetDel) btnPresetDel.disabled = saveBusy || !sp.loaded;
+    if (btnCatSearch) btnCatSearch.disabled = searchBusy || !vis.showTwitch;
+
+    const twChecked = vis.showTwitch && Boolean(document.getElementById('sp-check-twitch')?.checked);
+    const ytChecked = vis.showYoutube && Boolean(document.getElementById('sp-check-youtube')?.checked);
+    const twValid = !twChecked || (vals.twitch?.ok !== false);
+    const ytStreamOk = Boolean(sp.platforms?.youtube?.stream_selected);
+    const ytTitleNonEmpty = Boolean((sp.latestExpanded?.youtube || '').trim());
+    const ytValid = !ytChecked || (vals.youtube?.ok !== false && ytStreamOk && ytTitleNonEmpty);
+
+    const btnApplyAll = document.getElementById('btn-sp-apply-all');
+    if (btnApplyAll) {
+      btnApplyAll.disabled = applyBusy || ytSingleBusy || !sp.loaded || !(twChecked || ytChecked) || !twValid || !ytValid;
+    }
+
+    const btnRetryFailed = document.getElementById('btn-sp-retry-failed');
+    if (btnRetryFailed) btnRetryFailed.disabled = applyBusy || ytSingleBusy || !sp.loaded;
+
+    const btnRetryTw = document.getElementById('btn-sp-retry-twitch');
+    if (btnRetryTw) btnRetryTw.disabled = applyBusy || !sp.loaded;
+
+    const btnRetryYt = document.getElementById('btn-sp-retry-youtube');
+    if (btnRetryYt) btnRetryYt.disabled = applyBusy || ytSingleBusy || !sp.loaded;
+
+    const btnYtSingle = document.getElementById('btn-sp-yt-create-single');
+    if (btnYtSingle) {
+      btnYtSingle.disabled = ytSingleBusy || applyBusy || !sp.loaded || !vis.showYoutube || !ytStreamOk || !ytTitleNonEmpty || (vals.youtube?.ok === false);
+    }
+  }
+
+  async function loadStreamPrepState({ preserveInputs = false } = {}) {
+    const sp = state.streamPrep;
+    const myEpoch = ++sp.loadEpoch;
+    const errBanner = document.getElementById('sp-load-error');
+    const errDetail = document.getElementById('sp-load-error-detail');
+    const corruptBanner = document.getElementById('sp-corrupt-banner');
+    const corruptDetail = document.getElementById('sp-corrupt-detail');
+
+    try {
+      const data = await spApiFetch('/api/stream-prep/state', { cache: 'no-store' });
+      if (sp.loadEpoch !== myEpoch) return;
+
+      sp.loaded = true;
+      sp.initialized = true;
+      sp.loadError = '';
+      sp.platforms = data.platforms || {};
+      sp.presets = Array.isArray(data.config?.presets) ? data.config.presets : [];
+      sp.templates = { ...getSpCore().DEFAULT_TEMPLATES, ...(data.config?.templates || {}) };
+      sp.recentCategories = Array.isArray(data.config?.recent_categories) ? data.config.recent_categories : [];
+      sp.youtubeCategories = Array.isArray(data.platforms?.youtube?.categories) ? data.platforms.youtube.categories : [];
+      sp.corruptRecovered = Boolean(data.corrupt_recovered);
+      sp.corruptMessage = data.corrupt_message || '';
+
+      if (errBanner) errBanner.hidden = true;
+      if (corruptBanner) {
+        corruptBanner.hidden = !sp.corruptRecovered;
+        if (corruptDetail) corruptDetail.textContent = sp.corruptMessage;
+      }
+
+      spPopulateYoutubeCategorySelects();
+      spRenderPlatformVisibility();
+
+      if (!preserveInputs) {
+        for (const plat of ['twitch', 'youtube', 'twitcasting']) {
+          const el = document.getElementById(`sp-tpl-${plat}`);
+          if (el) el.value = sp.templates[plat] ?? '{title}';
+          const zel = document.getElementById(`sp-zero-tpl-${plat}`);
+          if (zel) zel.value = sp.templates[plat] ?? '{title}';
+        }
+      }
+
+      spRenderPresets();
+      spRenderSelectedTwitchCategory();
+      spRenderRecentCategories();
+      spRenderApplyResults();
+      spUpdatePreviews();
+    } catch (err) {
+      if (sp.loadEpoch !== myEpoch) return;
+      sp.loadError = err.message || '状態を取得できませんでした。';
+      if (errBanner) errBanner.hidden = false;
+      if (errDetail) errDetail.textContent = sp.loadError;
+      syncStreamPrepControls();
+    }
+  }
+
+  async function spSaveConfigAtomic(payload, successMsg) {
+    const sp = state.streamPrep;
+    const myEpoch = ++sp.saveEpoch;
+    sp.savingCount += 1;
+    syncStreamPrepControls();
+    try {
+      const data = await spApiFetch('/api/stream-prep/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (sp.saveEpoch !== myEpoch) return false;
+      if (data.config) {
+        sp.presets = Array.isArray(data.config.presets) ? data.config.presets : sp.presets;
+        sp.templates = { ...getSpCore().DEFAULT_TEMPLATES, ...(data.config.templates || sp.templates) };
+        sp.recentCategories = Array.isArray(data.config.recent_categories) ? data.config.recent_categories : sp.recentCategories;
+      }
+      // ST-2: 保存成功で破損復帰警告をクリア
+      sp.corruptRecovered = false;
+      sp.corruptMessage = '';
+      const corruptBanner = document.getElementById('sp-corrupt-banner');
+      if (corruptBanner) corruptBanner.hidden = true;
+
+      spRenderPresets();
+      spRenderRecentCategories();
+      spUpdatePreviews();
+      if (successMsg) showToast(successMsg);
+      return true;
+    } catch (err) {
+      if (sp.saveEpoch !== myEpoch) return false;
+      showToast(err.message || '保存に失敗しました', true);
+      return false;
+    } finally {
+      sp.savingCount = Math.max(0, sp.savingCount - 1);
+      syncStreamPrepControls();
+    }
+  }
+
+  async function spExecuteApply(targets, { isYtSingle = false } = {}) {
+    const sp = state.streamPrep;
+    if (!Array.isArray(targets) || targets.length === 0) return;
+
+    const myEpoch = ++sp.applyEpoch;
+    if (isYtSingle) {
+      sp.ytSingleCount += 1;
+    } else {
+      sp.applyingCount += 1;
+    }
+    syncStreamPrepControls();
+
+    const batchStatus = document.getElementById('sp-batch-status');
+    if (batchStatus) batchStatus.textContent = '適用中...';
+
+    const { baseTitle, categoryLabel, endTime, ytCatId, dateStr } = spBuildContext();
+    const templates = spGetCurrentTemplates();
+    const payload = {
+      targets,
+      base_title: baseTitle,
+      category_label: categoryLabel,
+      end_time: endTime,
+      date: dateStr,
+      templates,
+      twitch: {
+        game_id: sp.currentTwitchCategory?.game_id || '',
+        game_name: sp.currentTwitchCategory?.game_name || '',
+      },
+      youtube: {
+        category_id: ytCatId,
+        privacy_status: document.getElementById('sp-yt-privacy')?.value || 'public',
+        description: document.getElementById('sp-yt-description')?.value || '',
+      },
+    };
+
+    try {
+      const data = await spApiFetch('/api/stream-prep/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (sp.applyEpoch !== myEpoch) return;
+
+      const results = data.results || {};
+      // 成功済みプラットフォームの結果を保持しつつ今回の対象だけ更新（再試行時に成功分を消さない）
+      for (const plat of Object.keys(results)) {
+        sp.lastResults[plat] = results[plat];
+      }
+
+      if (results.youtube?.status === 'ok' && results.youtube.broadcast && sp.platforms?.youtube) {
+        sp.platforms.youtube.last_broadcast = results.youtube.broadcast;
+        spRenderPlatformVisibility();
+      }
+      if (results.twitch?.status === 'ok' && results.twitch.game_id) {
+        // カテゴリ履歴の最新化
+        loadStreamPrepState({ preserveInputs: true });
+      }
+
+      spRenderApplyResults();
+      if (data.status === 'ok') {
+        if (batchStatus) batchStatus.textContent = '適用が完了しました。';
+        showToast('適用が完了しました');
+      } else if (data.status === 'partial') {
+        if (batchStatus) batchStatus.textContent = '一部のプラットフォームで失敗しました。「失敗分のみ再試行」からやり直せます。';
+        showToast('一部のプラットフォームで失敗しました', true);
+      } else {
+        if (batchStatus) batchStatus.textContent = '適用に失敗しました。各カードのエラー内容を確認してください。';
+        showToast('適用に失敗しました', true);
+      }
+    } catch (err) {
+      if (sp.applyEpoch !== myEpoch) return;
+      if (batchStatus) batchStatus.textContent = err.message || '適用に失敗しました。';
+      showToast(err.message || '適用に失敗しました', true);
+    } finally {
+      if (isYtSingle) {
+        sp.ytSingleCount = Math.max(0, sp.ytSingleCount - 1);
+      } else {
+        sp.applyingCount = Math.max(0, sp.applyingCount - 1);
+      }
+      syncStreamPrepControls();
+    }
+  }
+
+  function bindStreamPrepEvents() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+
+    document.getElementById('btn-sp-reload')?.addEventListener('click', () => {
+      loadStreamPrepState({ preserveInputs: sp.initialized });
+    });
+    document.getElementById('btn-sp-refresh')?.addEventListener('click', () => {
+      loadStreamPrepState({ preserveInputs: true });
+    });
+
+    for (const btnId of [
+      'btn-sp-zero-goto-integrations',
+      'btn-sp-yt-goto-integrations',
+      'btn-sp-tc-goto-integrations',
+      'btn-sp-goto-integrations',
+      'btn-sp-reauth-twitch',
+      'btn-sp-reauth-youtube',
+    ]) {
+      document.getElementById(btnId)?.addEventListener('click', () => switchTab('integrations'));
+    }
+
+    // Common inputs & templates -> real-time preview
+    for (const inputId of [
+      'sp-base-title',
+      'sp-category-label',
+      'sp-end-time',
+      'sp-yt-category',
+      'sp-tpl-twitch',
+      'sp-tpl-youtube',
+      'sp-tpl-twitcasting',
+      'sp-zero-tpl-twitch',
+      'sp-zero-tpl-youtube',
+      'sp-zero-tpl-twitcasting',
+      'sp-check-twitch',
+      'sp-check-youtube',
+    ]) {
+      document.getElementById(inputId)?.addEventListener('input', spUpdatePreviews);
+      document.getElementById(inputId)?.addEventListener('change', spUpdatePreviews);
+    }
+
+    document.getElementById('btn-sp-clear-end-time')?.addEventListener('click', () => {
+      const el = document.getElementById('sp-end-time');
+      if (el) el.value = '';
+      spUpdatePreviews();
+    });
+
+    // Save templates (ST-4 atomic)
+    document.getElementById('btn-sp-save-templates')?.addEventListener('click', async () => {
+      const templates = spGetCurrentTemplates();
+      await spSaveConfigAtomic({ templates }, 'プラットフォーム別テンプレートを保存しました');
+    });
+
+    // Preset CRUD (ST-4 atomic)
+    document.getElementById('btn-sp-preset-new')?.addEventListener('click', () => spOpenPresetEditor(null));
+    document.getElementById('btn-sp-preset-cancel')?.addEventListener('click', () => {
+      const editor = document.getElementById('sp-preset-editor');
+      if (editor) editor.hidden = true;
+    });
+    document.getElementById('btn-sp-preset-use-current-tw')?.addEventListener('click', () => {
+      sp.editingTwitchCategory = sp.currentTwitchCategory ? { ...sp.currentTwitchCategory } : null;
+      spRenderEditorTwitchCatDisplay();
+    });
+    document.getElementById('btn-sp-preset-clear-tw')?.addEventListener('click', () => {
+      sp.editingTwitchCategory = null;
+      spRenderEditorTwitchCatDisplay();
+    });
+
+    document.getElementById('btn-sp-preset-save')?.addEventListener('click', async () => {
+      const label = (document.getElementById('sp-preset-label')?.value || '').trim();
+      if (!label) {
+        showToast('ストック名を入力してください', true);
+        return;
+      }
+      const nextPreset = {
+        id: sp.editingPresetId || core.generatePresetId(sp.presets.map((p) => p.id)),
+        label,
+        base_title: (document.getElementById('sp-preset-base-title')?.value || '').trim(),
+        category_label: (document.getElementById('sp-preset-cat-label')?.value || '').trim(),
+        twitch_category: sp.editingTwitchCategory ? { ...sp.editingTwitchCategory } : null,
+        youtube_category_id: (document.getElementById('sp-preset-yt-cat')?.value || '').trim(),
+      };
+      const nextPresets = sp.editingPresetId
+        ? sp.presets.map((p) => (p.id === sp.editingPresetId ? nextPreset : p))
+        : [...sp.presets, nextPreset];
+      const ok = await spSaveConfigAtomic({ presets: nextPresets }, 'ストックを保存しました');
+      if (ok) {
+        const editor = document.getElementById('sp-preset-editor');
+        if (editor) editor.hidden = true;
+      }
+    });
+
+    document.getElementById('btn-sp-preset-delete')?.addEventListener('click', async () => {
+      if (!sp.editingPresetId) return;
+      const nextPresets = sp.presets.filter((p) => p.id !== sp.editingPresetId);
+      const ok = await spSaveConfigAtomic({ presets: nextPresets }, 'ストックを削除しました');
+      if (ok) {
+        if (sp.selectedPresetId === sp.editingPresetId) sp.selectedPresetId = '';
+        sp.editingPresetId = null;
+        const editor = document.getElementById('sp-preset-editor');
+        if (editor) editor.hidden = true;
+      }
+    });
+
+    // Twitch category search (ST-3 epoch + counter)
+    document.getElementById('btn-sp-tw-cat-search')?.addEventListener('click', async () => {
+      const q = (document.getElementById('sp-tw-cat-query')?.value || '').trim();
+      if (!q) {
+        showToast('検索キーワードを入力してください', true);
+        return;
+      }
+      const myEpoch = ++sp.searchEpoch;
+      sp.searchingCount += 1;
+      syncStreamPrepControls();
+      const resultsEl = document.getElementById('sp-tw-cat-results');
+      try {
+        const data = await spApiFetch(`/api/twitch/categories?q=${encodeURIComponent(q)}&first=10`, { cache: 'no-store' });
+        if (sp.searchEpoch !== myEpoch) return;
+        const items = Array.isArray(data.categories) ? data.categories : (Array.isArray(data.data) ? data.data : []);
+        if (resultsEl) {
+          resultsEl.innerHTML = '';
+          resultsEl.hidden = false;
+          if (items.length === 0) {
+            const span = document.createElement('span');
+            span.className = 'hint';
+            span.textContent = '該当するカテゴリが見つかりませんでした。';
+            resultsEl.appendChild(span);
+          } else {
+            for (const item of items) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'sp-chip';
+              btn.textContent = item.name || item.id;
+              btn.addEventListener('click', () => {
+                sp.currentTwitchCategory = { game_id: String(item.id || ''), game_name: String(item.name || '') };
+                resultsEl.hidden = true;
+                spRenderSelectedTwitchCategory();
+                spUpdatePreviews();
+              });
+              resultsEl.appendChild(btn);
+            }
+          }
+        }
+      } catch (err) {
+        if (sp.searchEpoch !== myEpoch) return;
+        showToast(err.message || 'カテゴリ検索に失敗しました', true);
+      } finally {
+        sp.searchingCount = Math.max(0, sp.searchingCount - 1);
+        syncStreamPrepControls();
+      }
+    });
+
+    document.getElementById('btn-sp-tw-cat-clear')?.addEventListener('click', () => {
+      sp.currentTwitchCategory = null;
+      spRenderSelectedTwitchCategory();
+      spUpdatePreviews();
+    });
+
+    // Batch apply / single YouTube / partial retry / TwitCasting copy
+    document.getElementById('btn-sp-apply-all')?.addEventListener('click', async () => {
+      const vis = core.computePlatformVisibility(sp.platforms);
+      const targets = [];
+      if (vis.showTwitch && document.getElementById('sp-check-twitch')?.checked) targets.push('twitch');
+      if (vis.showYoutube && document.getElementById('sp-check-youtube')?.checked) targets.push('youtube');
+      if (targets.length === 0) return;
+      sp.lastResults = {};
+      spRenderApplyResults();
+      await spExecuteApply(targets);
+    });
+
+    document.getElementById('btn-sp-retry-failed')?.addEventListener('click', async () => {
+      const failed = core.computeRetryTargets(sp.lastResults);
+      if (failed.length === 0) return;
+      await spExecuteApply(failed);
+    });
+
+    document.getElementById('btn-sp-retry-twitch')?.addEventListener('click', async () => {
+      await spExecuteApply(['twitch']);
+    });
+
+    document.getElementById('btn-sp-retry-youtube')?.addEventListener('click', async () => {
+      await spExecuteApply(['youtube']);
+    });
+
+    document.getElementById('btn-sp-yt-create-single')?.addEventListener('click', async () => {
+      await spExecuteApply(['youtube'], { isYtSingle: true });
+    });
+
+    document.getElementById('btn-sp-yt-dup-copy')?.addEventListener('click', () => {
+      const url = sp.platforms?.youtube?.last_broadcast?.watch_url || '';
+      if (url) copyText(url);
+    });
+
+    document.getElementById('btn-sp-tc-copy')?.addEventListener('click', () => {
+      const text = (sp.latestExpanded?.twitcasting || '').trim();
+      if (!text) {
+        showToast('コピーするタイトルが空です', true);
+        return;
+      }
+      copyText(text);
     });
   }
 
