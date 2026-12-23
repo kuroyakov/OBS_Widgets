@@ -510,6 +510,13 @@ REQUIRED_SCOPES = [
     "bits:read"
 ]
 
+# 配信準備ボード Phase 2（Twitch 固定コメント投稿・ピン留め）用の任意スコープ。
+# REQUIRED_SCOPES とは分離し、既存利用者の missing_scopes 判定や接続テストを破壊しない。
+OPTIONAL_PINNED_COMMENT_SCOPES = [
+    "user:write:chat",
+    "moderator:manage:chat_messages",
+]
+
 # カテゴリプリセット定義
 # プリセット自体は公開側の Widget では使用しない個々の利用者向け設定のため、
 # コードには組み込まず、twitch_config.json の category_presets で定義します

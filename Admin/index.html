@@ -923,6 +923,132 @@
         </div>
       </div>
 
+      <!-- 固定コメントカード (Issue #191 Phase 2: 別系統ストック・コピー支援・Twitch 無期限ピン留め) -->
+      <div id="sp-pinned-card" class="card">
+        <div class="card-head">
+          <div>
+            <h2>固定コメント（別系統ストック・コピー・Twitch ピン留め）</h2>
+            <p class="hint">タイトル＋カテゴリストックとは別系統で管理します。本文はプレーンテキスト（改行不可・最大 500 文字・プレースホルダー展開なし）です。</p>
+          </div>
+          <button id="btn-sp-pin-preset-new" type="button" class="btn btn-sm btn-primary">ストックを追加</button>
+        </div>
+
+        <!-- 1. 今回使う / 付けない 明示選択 -->
+        <div class="sp-pin-mode-bar" role="radiogroup" aria-label="今回の配信で固定コメントを使うか選択">
+          <label class="sp-radio-pill">
+            <input id="sp-pin-mode-off" type="radio" name="sp-pin-enabled" value="off" checked>
+            <span>付けない（既定）</span>
+          </label>
+          <label class="sp-radio-pill">
+            <input id="sp-pin-mode-on" type="radio" name="sp-pin-enabled" value="on">
+            <span>今回の配信で使う</span>
+          </label>
+          <span id="sp-pin-disabled-auto-note" class="hint" hidden>「付けない」選択中のため、配信開始時の自動送信はスキップされます。</span>
+        </div>
+
+        <!-- 2. 別系統ストック（最大 20 件） -->
+        <div class="sp-section">
+          <div class="sp-section-head">
+            <strong>固定コメント ストック</strong>
+            <span id="sp-pin-preset-count" class="hint">0 / 20 件</span>
+          </div>
+          <div id="sp-pin-preset-list" class="sp-preset-list"></div>
+          <p id="sp-pin-preset-empty" class="hint">固定コメントストックはまだありません。「ストックを追加」から定型案内・ルール等を登録できます。</p>
+        </div>
+
+        <!-- 固定コメントストック追加・編集フォーム -->
+        <div id="sp-pin-preset-editor" class="sp-preset-editor" hidden>
+          <div class="sp-section-head">
+            <strong id="sp-pin-preset-editor-title">固定コメントストックを追加</strong>
+            <button id="btn-sp-pin-preset-cancel" type="button" class="btn btn-sm btn-ghost">閉じる</button>
+          </div>
+          <div class="field">
+            <label for="sp-pin-preset-label">ストック名（必須・80 文字以内）</label>
+            <input id="sp-pin-preset-label" type="text" maxlength="80" placeholder="例: 視聴ルール・ネタバレ禁止">
+          </div>
+          <div class="field">
+            <label for="sp-pin-preset-body">本文（必須・プレーンテキスト・改行不可・500 文字以内）</label>
+            <textarea id="sp-pin-preset-body" rows="2" maxlength="500" placeholder="例: 初見プレイ中です！ネタバレ・指示コメントはご遠慮ください。"></textarea>
+          </div>
+          <div id="sp-pin-preset-editor-msg" class="sp-msg-list" hidden></div>
+          <div class="sp-editor-actions">
+            <button id="btn-sp-pin-preset-save" type="button" class="btn btn-primary">ストックを保存</button>
+            <button id="btn-sp-pin-preset-delete" type="button" class="btn btn-danger" hidden>このストックを削除</button>
+          </div>
+        </div>
+
+        <hr class="sp-divider">
+
+        <!-- 3. 本文編集・文字数カウンタ・1 クリックコピー -->
+        <div class="field">
+          <div class="sp-section-head">
+            <label for="sp-pin-text">今回の固定コメント本文</label>
+            <span id="sp-pin-char-count" class="pill pill-muted">0 / 500</span>
+          </div>
+          <textarea id="sp-pin-text" rows="2" maxlength="500" placeholder="ストックから選ぶか、ここに直接入力してください（改行不可・最大 500 文字）"></textarea>
+        </div>
+        <div id="sp-pin-msg" class="sp-msg-list" hidden></div>
+
+        <div class="sp-pin-common-actions">
+          <button id="btn-sp-pin-copy" type="button" class="btn btn-secondary">固定コメントをコピー</button>
+          <button id="btn-sp-pin-save-settings" type="button" class="btn btn-secondary">固定コメント設定を保存</button>
+        </div>
+        <p id="sp-pin-copy-only-note" class="hint" hidden>※ YouTube / ツイキャスは API 非対応のため、固定コメントをコピーして各配信画面で固定してください。</p>
+
+        <!-- 4. Twitch ピン留め・自動送信エリア（Twitch 連携時のみ表示） -->
+        <div id="sp-pin-twitch-area" class="sp-subbox" hidden>
+          <div class="sp-section-head">
+            <strong>Twitch 固定コメント送信・自動ピン留め</strong>
+            <span id="sp-pin-auth-badge" class="pill pill-muted">権限確認中</span>
+          </div>
+
+          <div id="sp-pin-auth-error" class="alert alert-warn sp-inline-alert" hidden>
+            <span id="sp-pin-auth-error-detail">Twitch 固定コメント権限の確認に失敗しました。</span>
+            <button id="btn-sp-pin-auth-retry" type="button" class="btn btn-sm btn-secondary">再確認</button>
+          </div>
+
+          <div id="sp-pin-reauth-banner" class="alert alert-warn sp-inline-alert" hidden>
+            <div>
+              <strong>固定コメントの投稿・ピン留めには追加権限が必要です</strong>
+              <p class="hint">既存のタイトル更新・コメント表示はそのまま使えます。固定コメントを使う場合は下のボタンから Twitch を再認可してください（完了後に自動復帰します）。</p>
+            </div>
+            <div class="inline-controls">
+              <button id="btn-sp-pin-reauth" type="button" class="btn btn-sm btn-primary">Twitch を再認可（固定コメント対応）</button>
+              <button id="btn-sp-pin-auth-refresh" type="button" class="btn btn-sm btn-ghost">権限を再確認</button>
+            </div>
+          </div>
+
+          <div class="sp-pin-send-row">
+            <button id="btn-sp-pin-send" type="button" class="btn btn-primary" disabled>今すぐ Twitch に投稿してピン留め</button>
+            <button id="btn-sp-pin-retry-pin" type="button" class="btn btn-secondary" hidden>ピン留めのみ再試行</button>
+          </div>
+          <div id="sp-pin-result" class="sp-result-box" hidden></div>
+
+          <div class="sp-pin-auto-box">
+            <label class="sp-check-label">
+              <input id="sp-pin-auto-enabled" type="checkbox">
+              <span>OBS 配信開始時に自動で投稿＆ピン留めする（オプトイン）</span>
+            </label>
+            <div class="inline-controls">
+              <label for="sp-pin-auto-delay" class="hint">配信開始からの遅延秒数（0〜60 秒・既定 5 秒）:</label>
+              <input id="sp-pin-auto-delay" type="number" min="0" max="60" step="1" value="5" class="sp-pin-delay-input">
+              <span class="hint">秒</span>
+            </div>
+            <p class="hint">※ OBS Hub の配信開始イベント（<code>OBS_WEBSOCKET_OUTPUT_STARTED</code>）でのみ 1 セッション 1 回発火します（再接続やサーバー再起動跨ぎでは実ピン照合で重複送信を抑止します）。設定変更後は「固定コメント設定を保存」を押してください。</p>
+          </div>
+
+          <details id="sp-pin-diag-details" class="sp-desc-details">
+            <summary>固定コメント診断ログ（直近 50 件・非秘密）</summary>
+            <div class="sp-pin-diag-head">
+              <span id="sp-pin-diag-runtime" class="hint">状態未取得</span>
+              <button id="btn-sp-pin-diag-refresh" type="button" class="btn btn-sm btn-ghost">ログを再読込</button>
+            </div>
+            <div id="sp-pin-diag-error" class="sp-msg-err" hidden></div>
+            <div id="sp-pin-diag-list" class="sp-pin-diag-list"></div>
+          </details>
+        </div>
+      </div>
+
       <!-- 下部: 未連携サービスの控えめな案内 -->
       <details id="sp-unlinked-notice" class="card sp-unlinked-notice" hidden>
         <summary id="sp-unlinked-summary">未連携のサービスがあります</summary>

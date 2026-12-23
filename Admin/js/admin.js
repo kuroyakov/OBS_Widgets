@@ -336,6 +336,41 @@
       applyingCount: 0,
       ytSingleCount: 0,
       searchingCount: 0,
+      // Phase 2: 固定コメント独立状態・epoch・カウンタ (ST-3)
+      pinnedPresets: [],
+      pinnedComment: {
+        enabled: false,
+        selected_preset_id: '',
+        text: '',
+        auto_pin_on_stream_start: false,
+        auto_pin_delay_sec: 5,
+      },
+      editingPinnedPresetId: null,
+      pinAuth: {
+        loaded: false,
+        linked: false,
+        token_valid: false,
+        pinned_comment_authorized: false,
+        missing_optional_scopes: [],
+        error_type: '',
+        error: '',
+      },
+      pinLastResult: null,
+      pinPartialMessageId: '',
+      pinDiagnostics: {
+        loaded: false,
+        runtime: null,
+        entries: [],
+        error: '',
+      },
+      pinSaveEpoch: 0,
+      pinSendEpoch: 0,
+      pinAuthEpoch: 0,
+      diagEpoch: 0,
+      pinSavingCount: 0,
+      pinSendingCount: 0,
+      pinAuthLoadingCount: 0,
+      diagLoadingCount: 0,
     },
   };
 
@@ -3801,6 +3836,8 @@
     if (btnYtSingle) {
       btnYtSingle.disabled = ytSingleBusy || applyBusy || !sp.loaded || !vis.showYoutube || !ytStreamOk || !ytTitleNonEmpty || (vals.youtube?.ok === false);
     }
+
+    syncPinnedCommentControls();
   }
 
   function spSyncTemplateInputsFromState() {
@@ -3837,6 +3874,11 @@
       sp.presets = Array.isArray(data.config?.presets) ? data.config.presets : [];
       sp.templates = { ...getSpCore().DEFAULT_TEMPLATES, ...(data.config?.templates || {}) };
       sp.recentCategories = Array.isArray(data.config?.recent_categories) ? data.config.recent_categories : [];
+      sp.pinnedPresets = Array.isArray(data.config?.pinned_comment_presets) ? data.config.pinned_comment_presets : [];
+      sp.pinnedComment = {
+        ...getSpCore().DEFAULT_PINNED_COMMENT,
+        ...(data.config?.pinned_comment || {}),
+      };
       sp.youtubeCategories = Array.isArray(data.platforms?.youtube?.categories) ? data.platforms.youtube.categories : [];
       sp.corruptRecovered = Boolean(data.corrupt_recovered);
       sp.corruptMessage = data.corrupt_message || '';
@@ -3856,12 +3898,38 @@
       if (!preserveInputs || zeroModeChanged) {
         spSyncTemplateInputsFromState();
       }
+      if (!preserveInputs) {
+        spSyncPinnedInputsFromState();
+      }
 
       spRenderPresets();
       spRenderSelectedTwitchCategory();
       spRenderRecentCategories();
       spRenderApplyResults();
       spUpdatePreviews();
+      spRenderPinnedPresets();
+      spRenderPinnedCommentSection();
+
+      if (sp.platforms?.twitch?.linked) {
+        loadPinnedCommentAuthStatus({ forceRefresh: false });
+        if (document.getElementById('sp-pin-diag-details')?.open) {
+          loadPinnedCommentDiagnostics();
+        }
+      } else {
+        sp.pinAuthEpoch += 1;
+        sp.pinAuth = {
+          loaded: false,
+          linked: false,
+          token_valid: false,
+          pinned_comment_authorized: false,
+          missing_optional_scopes: [],
+          error_type: '',
+          error: '',
+        };
+        sp.pinLastResult = null;
+        sp.pinPartialMessageId = '';
+        spRenderPinnedCommentSection();
+      }
     } catch (err) {
       if (sp.loadEpoch !== myEpoch) return;
       sp.loadError = err.message || '状態を取得できませんでした。';
@@ -4199,6 +4267,612 @@
         return;
       }
       copyText(text);
+    });
+
+    bindPinnedCommentEvents();
+  }
+
+  // --- Stream Prep Board Phase 2: Pinned Comment (ST-1 / ST-2 / ST-3 / ST-4) ---
+  function spReadPinnedFormDraft() {
+    const core = getSpCore();
+    const sp = state.streamPrep;
+    const enabled = Boolean(document.getElementById('sp-pin-mode-on')?.checked);
+    const text = document.getElementById('sp-pin-text')?.value ?? '';
+    const autoEnabled = Boolean(document.getElementById('sp-pin-auto-enabled')?.checked);
+    const delaySec = core.clampAutoPinDelaySec(document.getElementById('sp-pin-auto-delay')?.value);
+    return {
+      enabled,
+      selected_preset_id: sp.pinnedComment.selected_preset_id || '',
+      text,
+      auto_pin_on_stream_start: autoEnabled,
+      auto_pin_delay_sec: delaySec,
+    };
+  }
+
+  function spSyncPinnedInputsFromState() {
+    const sp = state.streamPrep;
+    const pc = sp.pinnedComment || getSpCore().DEFAULT_PINNED_COMMENT;
+    const modeOn = document.getElementById('sp-pin-mode-on');
+    const modeOff = document.getElementById('sp-pin-mode-off');
+    if (modeOn) modeOn.checked = pc.enabled === true;
+    if (modeOff) modeOff.checked = pc.enabled !== true;
+    const textEl = document.getElementById('sp-pin-text');
+    if (textEl) textEl.value = pc.text || '';
+    const autoEl = document.getElementById('sp-pin-auto-enabled');
+    if (autoEl) autoEl.checked = pc.auto_pin_on_stream_start === true;
+    const delayEl = document.getElementById('sp-pin-auto-delay');
+    if (delayEl) delayEl.value = String(getSpCore().clampAutoPinDelaySec(pc.auto_pin_delay_sec));
+  }
+
+  function spRenderPinnedPresets() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const listEl = document.getElementById('sp-pin-preset-list');
+    const emptyEl = document.getElementById('sp-pin-preset-empty');
+    const countEl = document.getElementById('sp-pin-preset-count');
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    if (countEl) countEl.textContent = `${sp.pinnedPresets.length} / ${core.MAX_PINNED_PRESETS} 件`;
+    if (emptyEl) emptyEl.hidden = sp.pinnedPresets.length > 0;
+
+    for (const preset of sp.pinnedPresets) {
+      const wrap = document.createElement('div');
+      wrap.className = `sp-preset-item${sp.pinnedComment.selected_preset_id === preset.id ? ' active' : ''}`;
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'sp-preset-select-btn';
+      selectBtn.textContent = preset.label;
+      selectBtn.title = preset.body || preset.label;
+      selectBtn.addEventListener('click', () => {
+        sp.pinnedComment.selected_preset_id = preset.id;
+        const textEl = document.getElementById('sp-pin-text');
+        if (textEl) textEl.value = preset.body || '';
+        const modeOn = document.getElementById('sp-pin-mode-on');
+        if (modeOn) modeOn.checked = true;
+        spRenderPinnedPresets();
+        spRenderPinnedCommentSection();
+        showToast(`固定コメントストック「${preset.label}」を読み込みました`);
+      });
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'sp-preset-edit-btn';
+      editBtn.textContent = '編集';
+      editBtn.setAttribute('aria-label', `${preset.label} を編集`);
+      editBtn.addEventListener('click', () => spOpenPinnedPresetEditor(preset));
+
+      wrap.appendChild(selectBtn);
+      wrap.appendChild(editBtn);
+      listEl.appendChild(wrap);
+    }
+  }
+
+  function spOpenPinnedPresetEditor(preset) {
+    const sp = state.streamPrep;
+    const editor = document.getElementById('sp-pin-preset-editor');
+    const titleEl = document.getElementById('sp-pin-preset-editor-title');
+    const delBtn = document.getElementById('btn-sp-pin-preset-delete');
+    const msgEl = document.getElementById('sp-pin-preset-editor-msg');
+    if (!editor) return;
+
+    if (msgEl) {
+      msgEl.innerHTML = '';
+      msgEl.hidden = true;
+    }
+
+    if (preset) {
+      sp.editingPinnedPresetId = preset.id;
+      if (titleEl) titleEl.textContent = `固定コメントストックを編集: ${preset.label}`;
+      document.getElementById('sp-pin-preset-label').value = preset.label || '';
+      document.getElementById('sp-pin-preset-body').value = preset.body || '';
+      if (delBtn) delBtn.hidden = false;
+    } else {
+      sp.editingPinnedPresetId = null;
+      if (titleEl) titleEl.textContent = '固定コメントストックを追加';
+      document.getElementById('sp-pin-preset-label').value = '';
+      document.getElementById('sp-pin-preset-body').value = (document.getElementById('sp-pin-text')?.value || '').trim();
+      if (delBtn) delBtn.hidden = true;
+    }
+    editor.hidden = false;
+    syncPinnedCommentControls();
+  }
+
+  function spRenderPinnedResult() {
+    const sp = state.streamPrep;
+    const box = document.getElementById('sp-pin-result');
+    const retryPinBtn = document.getElementById('btn-sp-pin-retry-pin');
+    if (!box) return;
+
+    const r = sp.pinLastResult;
+    if (!r) {
+      box.hidden = true;
+      box.innerHTML = '';
+    } else {
+      box.hidden = false;
+      box.innerHTML = '';
+      box.className = `sp-result-box ${r.status === 'ok' ? 'ok' : 'err'}`;
+      const strong = document.createElement('strong');
+      if (r.status === 'ok') {
+        strong.textContent = `✅ ${r.message || '固定コメントを送信・ピン留めしました。'}`;
+      } else if (r.status === 'partial') {
+        const label = r.error_label ? `[${r.error_label}] ` : '';
+        strong.textContent = `⚠️ ${label}${r.message || 'チャット投稿済みですがピン留めに失敗しました。「ピン留めのみ再試行」をお試しください。'}`;
+      } else {
+        const label = r.error_label ? `[${r.error_label}] ` : '';
+        strong.textContent = `⚠️ ${label}${r.message || '固定コメントの送信に失敗しました。'}`;
+      }
+      box.appendChild(strong);
+      if (r.message_id) {
+        const idHint = document.createElement('span');
+        idHint.className = 'hint';
+        idHint.textContent = `message_id: ${r.message_id}`;
+        box.appendChild(idHint);
+      }
+    }
+
+    if (retryPinBtn) {
+      retryPinBtn.hidden = !sp.pinPartialMessageId;
+    }
+  }
+
+  function spRenderPinnedDiagnostics() {
+    const sp = state.streamPrep;
+    const runtimeEl = document.getElementById('sp-pin-diag-runtime');
+    const errEl = document.getElementById('sp-pin-diag-error');
+    const listEl = document.getElementById('sp-pin-diag-list');
+    if (!listEl) return;
+
+    if (errEl) {
+      errEl.hidden = !sp.pinDiagnostics.error;
+      errEl.textContent = sp.pinDiagnostics.error || '';
+    }
+
+    const rt = sp.pinDiagnostics.runtime;
+    if (runtimeEl) {
+      if (!rt) {
+        runtimeEl.textContent = sp.diagLoadingCount > 0 ? '診断ログを取得中...' : '状態未取得';
+      } else {
+        const parts = [
+          `セッション送信済: ${rt.session_sent ? 'はい' : 'いいえ'}`,
+          `待機タイマー: ${rt.pending_timer ? `あり (${rt.pending_delay_sec ?? '-'}s)` : 'なし'}`,
+          `ワーカー: ${rt.worker_started ? '稼働中' : '停止'}`,
+        ];
+        if (rt.last_message_id) parts.push(`最終ID: ${rt.last_message_id}`);
+        runtimeEl.textContent = parts.join(' / ');
+      }
+    }
+
+    listEl.innerHTML = '';
+    const entries = Array.isArray(sp.pinDiagnostics.entries) ? sp.pinDiagnostics.entries : [];
+    if (entries.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'hint';
+      empty.textContent = sp.pinDiagnostics.loaded ? '診断ログはまだありません。' : '開くか「ログを再読込」を押すと表示します。';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    const newestFirst = [...entries].reverse();
+    for (const item of newestFirst) {
+      const row = document.createElement('div');
+      const cls = item.outcome === 'ok' ? ' ok' : (item.outcome === 'error' || item.outcome === 'partial' ? ' err' : '');
+      row.className = `sp-pin-diag-row${cls}`;
+      const segs = [item.ts || '-', item.trigger || '-', item.outcome || '-'];
+      if (item.skipped_reason) segs.push(`skip=${item.skipped_reason}`);
+      if (item.error_category) segs.push(`err=${item.error_category}`);
+      if (item.http_status !== null && item.http_status !== undefined) segs.push(`http=${item.http_status}`);
+      if (item.drop_reason_code) segs.push(`drop=${item.drop_reason_code}`);
+      if (item.delay_sec !== null && item.delay_sec !== undefined) segs.push(`delay=${item.delay_sec}s`);
+      if (item.hub_epoch !== null && item.hub_epoch !== undefined) segs.push(`epoch=${item.hub_epoch}`);
+      if (item.text_len !== null && item.text_len !== undefined) segs.push(`len=${item.text_len}`);
+      if (item.message_id) segs.push(`msg=${item.message_id}`);
+      row.textContent = segs.join(' | ');
+      listEl.appendChild(row);
+    }
+  }
+
+  function spRenderPinnedCommentSection() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const draft = spReadPinnedFormDraft();
+    const textVal = core.validatePinnedCommentText(draft.text, { allowEmpty: true });
+    const ui = core.computePinnedCommentUiState(sp.platforms, sp.pinAuth, draft);
+
+    // 文字数カウンタとリアルタイム検証
+    const charCountEl = document.getElementById('sp-pin-char-count');
+    if (charCountEl) {
+      charCountEl.textContent = `${textVal.length} / ${core.PINNED_COMMENT_MAX_LEN}`;
+      charCountEl.className = `pill ${textVal.ok ? 'pill-muted' : 'pill-err'}`;
+    }
+    spRenderValidationMessages('sp-pin-msg', { errors: textVal.errors, warnings: [] });
+
+    const disabledAutoNote = document.getElementById('sp-pin-disabled-auto-note');
+    if (disabledAutoNote) disabledAutoNote.hidden = !ui.showDisabledAutoNote;
+
+    const copyOnlyNote = document.getElementById('sp-pin-copy-only-note');
+    if (copyOnlyNote) copyOnlyNote.hidden = !ui.showCopyOnlyNote;
+
+    // Twitch エリア（Twitch 未連携時は非表示）
+    const twArea = document.getElementById('sp-pin-twitch-area');
+    if (twArea) twArea.hidden = !ui.showTwitchArea;
+
+    if (ui.showTwitchArea) {
+      const badge = document.getElementById('sp-pin-auth-badge');
+      if (badge) {
+        if (ui.authChecking || sp.pinAuthLoadingCount > 0) {
+          badge.textContent = '権限確認中';
+          badge.className = 'pill pill-muted';
+        } else if (ui.twitchAuthorized) {
+          badge.textContent = '固定コメント認可済';
+          badge.className = 'pill pill-ok';
+        } else if (ui.showAuthError) {
+          badge.textContent = '権限確認エラー';
+          badge.className = 'pill pill-warn';
+        } else {
+          badge.textContent = '追加権限が必要';
+          badge.className = 'pill pill-warn';
+        }
+      }
+
+      const authErrBox = document.getElementById('sp-pin-auth-error');
+      const authErrDetail = document.getElementById('sp-pin-auth-error-detail');
+      if (authErrBox) authErrBox.hidden = !ui.showAuthError;
+      if (authErrDetail && ui.showAuthError) {
+        authErrDetail.textContent = sp.pinAuth.error || 'Twitch API への接続に失敗しました。時間をおいて再確認してください。';
+      }
+
+      const reauthBanner = document.getElementById('sp-pin-reauth-banner');
+      if (reauthBanner) reauthBanner.hidden = !ui.showReauthBanner;
+    }
+
+    spRenderPinnedResult();
+    spRenderPinnedDiagnostics();
+    syncPinnedCommentControls();
+  }
+
+  function syncPinnedCommentControls() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const draft = spReadPinnedFormDraft();
+    const textVal = core.validatePinnedCommentText(draft.text, { allowEmpty: true });
+    const ui = core.computePinnedCommentUiState(sp.platforms, sp.pinAuth, draft);
+
+    const pinSaveBusy = sp.pinSavingCount > 0;
+    const pinSendBusy = sp.pinSendingCount > 0;
+    const pinAuthBusy = sp.pinAuthLoadingCount > 0;
+    const diagBusy = sp.diagLoadingCount > 0;
+
+    const btnSaveSettings = document.getElementById('btn-sp-pin-save-settings');
+    if (btnSaveSettings) btnSaveSettings.disabled = pinSaveBusy || !sp.loaded || !textVal.ok;
+
+    const btnPinPresetSave = document.getElementById('btn-sp-pin-preset-save');
+    if (btnPinPresetSave) btnPinPresetSave.disabled = pinSaveBusy || !sp.loaded;
+
+    const btnPinPresetDel = document.getElementById('btn-sp-pin-preset-delete');
+    if (btnPinPresetDel) btnPinPresetDel.disabled = pinSaveBusy || !sp.loaded;
+
+    const btnPinCopy = document.getElementById('btn-sp-pin-copy');
+    if (btnPinCopy) btnPinCopy.disabled = !textVal.ok || textVal.length === 0;
+
+    const btnPinSend = document.getElementById('btn-sp-pin-send');
+    if (btnPinSend) {
+      btnPinSend.disabled = pinSendBusy || !sp.loaded || !ui.canManualSend || !textVal.ok || textVal.length === 0;
+    }
+
+    const btnRetryPin = document.getElementById('btn-sp-pin-retry-pin');
+    if (btnRetryPin) {
+      btnRetryPin.disabled = pinSendBusy || !sp.loaded || !ui.twitchAuthorized || !sp.pinPartialMessageId;
+    }
+
+    const autoCheck = document.getElementById('sp-pin-auto-enabled');
+    const autoDelay = document.getElementById('sp-pin-auto-delay');
+    if (autoCheck) autoCheck.disabled = !ui.canToggleAutoPin || pinSaveBusy;
+    if (autoDelay) autoDelay.disabled = !ui.canToggleAutoPin || pinSaveBusy;
+
+    const btnAuthRetry = document.getElementById('btn-sp-pin-auth-retry');
+    const btnAuthRefresh = document.getElementById('btn-sp-pin-auth-refresh');
+    if (btnAuthRetry) btnAuthRetry.disabled = pinAuthBusy;
+    if (btnAuthRefresh) btnAuthRefresh.disabled = pinAuthBusy;
+
+    const btnDiagRefresh = document.getElementById('btn-sp-pin-diag-refresh');
+    if (btnDiagRefresh) btnDiagRefresh.disabled = diagBusy;
+  }
+
+  async function loadPinnedCommentAuthStatus({ forceRefresh = false } = {}) {
+    const sp = state.streamPrep;
+    if (!sp.platforms?.twitch?.linked) return;
+    const myEpoch = ++sp.pinAuthEpoch;
+    sp.pinAuthLoadingCount += 1;
+    syncPinnedCommentControls();
+    try {
+      const url = forceRefresh
+        ? '/api/stream-prep/pinned-comment/auth-status?refresh=1'
+        : '/api/stream-prep/pinned-comment/auth-status';
+      const data = await spApiFetch(url, { cache: 'no-store' });
+      if (sp.pinAuthEpoch !== myEpoch) return;
+      sp.pinAuth = {
+        loaded: true,
+        linked: Boolean(data.linked),
+        token_valid: Boolean(data.token_valid),
+        pinned_comment_authorized: Boolean(data.pinned_comment_authorized),
+        missing_optional_scopes: Array.isArray(data.missing_optional_scopes) ? data.missing_optional_scopes : [],
+        error_type: String(data.error_type || ''),
+        error: '',
+      };
+      spRenderPinnedCommentSection();
+    } catch (err) {
+      if (sp.pinAuthEpoch !== myEpoch) return;
+      sp.pinAuth = {
+        loaded: true,
+        linked: true,
+        token_valid: false,
+        pinned_comment_authorized: false,
+        missing_optional_scopes: [],
+        error_type: 'network_error',
+        error: err.message || '固定コメント権限の確認に失敗しました。',
+      };
+      spRenderPinnedCommentSection();
+    } finally {
+      sp.pinAuthLoadingCount = Math.max(0, sp.pinAuthLoadingCount - 1);
+      syncPinnedCommentControls();
+    }
+  }
+
+  async function loadPinnedCommentDiagnostics() {
+    const sp = state.streamPrep;
+    const myEpoch = ++sp.diagEpoch;
+    sp.diagLoadingCount += 1;
+    syncPinnedCommentControls();
+    try {
+      const data = await spApiFetch('/api/stream-prep/diagnostics', { cache: 'no-store' });
+      if (sp.diagEpoch !== myEpoch) return;
+      sp.pinDiagnostics = {
+        loaded: true,
+        runtime: data.runtime || null,
+        entries: Array.isArray(data.entries) ? data.entries : [],
+        error: '',
+      };
+      spRenderPinnedDiagnostics();
+    } catch (err) {
+      if (sp.diagEpoch !== myEpoch) return;
+      sp.pinDiagnostics = {
+        ...sp.pinDiagnostics,
+        loaded: true,
+        error: err.message || '診断ログの取得に失敗しました。',
+      };
+      spRenderPinnedDiagnostics();
+    } finally {
+      sp.diagLoadingCount = Math.max(0, sp.diagLoadingCount - 1);
+      syncPinnedCommentControls();
+    }
+  }
+
+  async function spSavePinnedConfigAtomic(payload, successMsg) {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+    const myEpoch = ++sp.pinSaveEpoch;
+    sp.pinSavingCount += 1;
+    syncPinnedCommentControls();
+    try {
+      const data = await spApiFetch('/api/stream-prep/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (sp.pinSaveEpoch !== myEpoch) return false;
+      if (data.config) {
+        sp.pinnedPresets = Array.isArray(data.config.pinned_comment_presets)
+          ? data.config.pinned_comment_presets
+          : sp.pinnedPresets;
+        sp.pinnedComment = {
+          ...core.DEFAULT_PINNED_COMMENT,
+          ...(data.config.pinned_comment || sp.pinnedComment),
+        };
+      }
+      // ST-2: 保存成功で破損復帰警告をクリア
+      sp.corruptRecovered = false;
+      sp.corruptMessage = '';
+      const corruptBanner = document.getElementById('sp-corrupt-banner');
+      if (corruptBanner) corruptBanner.hidden = true;
+
+      if (payload && Object.prototype.hasOwnProperty.call(payload, 'pinned_comment')) {
+        spSyncPinnedInputsFromState();
+      }
+      spRenderPinnedPresets();
+      spRenderPinnedCommentSection();
+      if (successMsg) showToast(successMsg);
+      return true;
+    } catch (err) {
+      if (sp.pinSaveEpoch !== myEpoch) return false;
+      showToast(err.message || '固定コメント設定の保存に失敗しました', true);
+      return false;
+    } finally {
+      sp.pinSavingCount = Math.max(0, sp.pinSavingCount - 1);
+      syncPinnedCommentControls();
+    }
+  }
+
+  async function spExecutePinnedSend(payload) {
+    const sp = state.streamPrep;
+    const myEpoch = ++sp.pinSendEpoch;
+    sp.pinSendingCount += 1;
+    syncPinnedCommentControls();
+    try {
+      const data = await spApiFetch('/api/stream-prep/pinned-comment/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (sp.pinSendEpoch !== myEpoch) return;
+      sp.pinLastResult = data;
+      if (data.status === 'ok') {
+        sp.pinPartialMessageId = '';
+        showToast(data.message || '固定コメントをピン留めしました');
+      } else if (data.status === 'partial' && data.message_id) {
+        sp.pinPartialMessageId = String(data.message_id);
+        showToast('投稿済みですがピン留めに失敗しました。「ピン留めのみ再試行」を試してください', true);
+      } else {
+        if (data.mode === 'pin_only' && data.message_id) {
+          sp.pinPartialMessageId = String(data.message_id);
+        }
+        if (data.error_category === 'insufficient_scope' || data.needs_reauth) {
+          loadPinnedCommentAuthStatus({ forceRefresh: true });
+        }
+        showToast(data.message || '固定コメントの送信に失敗しました', true);
+      }
+      spRenderPinnedCommentSection();
+      if (document.getElementById('sp-pin-diag-details')?.open) {
+        loadPinnedCommentDiagnostics();
+      }
+    } catch (err) {
+      if (sp.pinSendEpoch !== myEpoch) return;
+      sp.pinLastResult = {
+        status: 'error',
+        error_label: '通信エラー',
+        message: err.message || '固定コメント送信リクエストに失敗しました。',
+      };
+      spRenderPinnedCommentSection();
+      showToast(err.message || '固定コメントの送信に失敗しました', true);
+    } finally {
+      sp.pinSendingCount = Math.max(0, sp.pinSendingCount - 1);
+      syncPinnedCommentControls();
+    }
+  }
+
+  function bindPinnedCommentEvents() {
+    const sp = state.streamPrep;
+    const core = getSpCore();
+
+    for (const id of ['sp-pin-mode-off', 'sp-pin-mode-on', 'sp-pin-text', 'sp-pin-auto-enabled', 'sp-pin-auto-delay']) {
+      document.getElementById(id)?.addEventListener('input', spRenderPinnedCommentSection);
+      document.getElementById(id)?.addEventListener('change', spRenderPinnedCommentSection);
+    }
+
+    document.getElementById('btn-sp-pin-preset-new')?.addEventListener('click', () => spOpenPinnedPresetEditor(null));
+    document.getElementById('btn-sp-pin-preset-cancel')?.addEventListener('click', () => {
+      const editor = document.getElementById('sp-pin-preset-editor');
+      if (editor) editor.hidden = true;
+    });
+
+    document.getElementById('btn-sp-pin-preset-save')?.addEventListener('click', async () => {
+      const label = (document.getElementById('sp-pin-preset-label')?.value || '').trim();
+      const rawBody = document.getElementById('sp-pin-preset-body')?.value ?? '';
+      const bodyVal = core.validatePinnedCommentText(rawBody, { allowEmpty: false });
+      const errs = [];
+      if (!label) errs.push('ストック名を入力してください。');
+      if (/[\x00-\x1f\x7f]/.test(document.getElementById('sp-pin-preset-label')?.value || '')) {
+        errs.push('ストック名に改行や制御文字は使用できません。');
+      }
+      errs.push(...bodyVal.errors);
+      spRenderValidationMessages('sp-pin-preset-editor-msg', { errors: errs, warnings: [] });
+      if (errs.length > 0) {
+        showToast(errs[0], true);
+        return;
+      }
+
+      const nextPreset = {
+        id: sp.editingPinnedPresetId || core.generatePinnedPresetId(sp.pinnedPresets.map((p) => p.id)),
+        label,
+        body: bodyVal.text,
+      };
+      const nextPresets = sp.editingPinnedPresetId
+        ? sp.pinnedPresets.map((p) => (p.id === sp.editingPinnedPresetId ? nextPreset : p))
+        : [...sp.pinnedPresets, nextPreset];
+      const ok = await spSavePinnedConfigAtomic({ pinned_comment_presets: nextPresets }, '固定コメントストックを保存しました');
+      if (ok) {
+        const editor = document.getElementById('sp-pin-preset-editor');
+        if (editor) editor.hidden = true;
+      }
+    });
+
+    document.getElementById('btn-sp-pin-preset-delete')?.addEventListener('click', async () => {
+      if (!sp.editingPinnedPresetId) return;
+      const deletingId = sp.editingPinnedPresetId;
+      const nextPresets = sp.pinnedPresets.filter((p) => p.id !== deletingId);
+      const payload = { pinned_comment_presets: nextPresets };
+      if (sp.pinnedComment.selected_preset_id === deletingId) {
+        payload.pinned_comment = { selected_preset_id: '' };
+      }
+      const ok = await spSavePinnedConfigAtomic(payload, '固定コメントストックを削除しました');
+      if (ok) {
+        sp.editingPinnedPresetId = null;
+        const editor = document.getElementById('sp-pin-preset-editor');
+        if (editor) editor.hidden = true;
+      }
+    });
+
+    document.getElementById('btn-sp-pin-copy')?.addEventListener('click', () => {
+      const raw = document.getElementById('sp-pin-text')?.value ?? '';
+      const val = core.validatePinnedCommentText(raw, { allowEmpty: false });
+      if (!val.ok) {
+        showToast(val.errors[0] || 'コピーする本文が空または不正です', true);
+        return;
+      }
+      copyText(val.text);
+    });
+
+    document.getElementById('btn-sp-pin-save-settings')?.addEventListener('click', async () => {
+      const draft = spReadPinnedFormDraft();
+      const val = core.validatePinnedCommentText(draft.text, { allowEmpty: true });
+      if (!val.ok) {
+        showToast(val.errors[0] || '入力内容を確認してください', true);
+        return;
+      }
+      await spSavePinnedConfigAtomic(
+        {
+          pinned_comment: {
+            enabled: draft.enabled,
+            selected_preset_id: draft.selected_preset_id,
+            text: val.text,
+            auto_pin_on_stream_start: draft.auto_pin_on_stream_start,
+            auto_pin_delay_sec: draft.auto_pin_delay_sec,
+          },
+        },
+        '固定コメント設定を保存しました'
+      );
+    });
+
+    document.getElementById('btn-sp-pin-reauth')?.addEventListener('click', () => {
+      window.open('/api/twitch/auth', '_blank', 'noopener');
+    });
+
+    document.getElementById('btn-sp-pin-auth-retry')?.addEventListener('click', () => {
+      loadPinnedCommentAuthStatus({ forceRefresh: true });
+    });
+
+    document.getElementById('btn-sp-pin-auth-refresh')?.addEventListener('click', () => {
+      loadPinnedCommentAuthStatus({ forceRefresh: true });
+    });
+
+    document.getElementById('btn-sp-pin-send')?.addEventListener('click', async () => {
+      const draft = spReadPinnedFormDraft();
+      if (!draft.enabled) {
+        showToast('「今回の配信で使う」を選択してから送信してください', true);
+        return;
+      }
+      const val = core.validatePinnedCommentText(draft.text, { allowEmpty: false });
+      if (!val.ok) {
+        showToast(val.errors[0] || '固定コメント本文を確認してください', true);
+        return;
+      }
+      await spExecutePinnedSend({ mode: 'send_and_pin', text: val.text });
+    });
+
+    document.getElementById('btn-sp-pin-retry-pin')?.addEventListener('click', async () => {
+      if (!sp.pinPartialMessageId) return;
+      await spExecutePinnedSend({ mode: 'pin_only', message_id: sp.pinPartialMessageId });
+    });
+
+    document.getElementById('btn-sp-pin-diag-refresh')?.addEventListener('click', () => {
+      loadPinnedCommentDiagnostics();
+    });
+
+    document.getElementById('sp-pin-diag-details')?.addEventListener('toggle', (ev) => {
+      if (ev.target && ev.target.open) {
+        loadPinnedCommentDiagnostics();
+      }
     });
   }
 

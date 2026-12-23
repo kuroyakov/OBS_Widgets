@@ -1123,5 +1123,115 @@ function createHarness(initialStatusHandler) {
         self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stdout}\n{proc.stderr}")
 
 
+class TestOptionalPinnedCommentScopesAndChatApis(unittest.TestCase):
+    def test_optional_scopes_separated_from_required_scopes_and_connection_test_preserved(self):
+        from server import config as server_config
+
+        self.assertEqual(
+            list(server_config.OPTIONAL_PINNED_COMMENT_SCOPES),
+            ["user:write:chat", "moderator:manage:chat_messages"],
+        )
+        for opt_scope in server_config.OPTIONAL_PINNED_COMMENT_SCOPES:
+            self.assertNotIn(opt_scope, server_config.REQUIRED_SCOPES)
+
+        # 既存利用者のトークン（REQUIRED_SCOPES のみ・任意スコープなし）
+        existing_scopes = list(server_config.REQUIRED_SCOPES)
+        cfg = {
+            "client_id": "cid-1",
+            "access_token": "tok-existing",
+        }
+        with mock.patch.object(
+            twitch_api.urllib.request,
+            "urlopen",
+            return_value=_FakeHttpResponse({
+                "client_id": "cid-1",
+                "login": "streamer",
+                "user_id": "1001",
+                "scopes": existing_scopes,
+                "expires_in": 3600,
+            }),
+        ):
+            val = twitch_api.validate_twitch_token(cfg)
+            self.assertTrue(val["valid"])
+            self.assertEqual(val["missing_scopes"], [])
+            self.assertEqual(
+                val["missing_optional_scopes"],
+                ["user:write:chat", "moderator:manage:chat_messages"],
+            )
+            self.assertFalse(val["pinned_comment_authorized"])
+
+            # 既存の接続テストは missing_scopes のみを参照し ok=True を維持すること
+            conn = twitch_api.test_twitch_connection(cfg, validate_fn=lambda _c: val)
+            self.assertTrue(conn["ok"])
+            self.assertEqual(conn["missing_scopes"], [])
+
+        # 全スコープ付与時は pinned_comment_authorized=True
+        full_scopes = existing_scopes + list(server_config.OPTIONAL_PINNED_COMMENT_SCOPES)
+        with mock.patch.object(
+            twitch_api.urllib.request,
+            "urlopen",
+            return_value=_FakeHttpResponse({
+                "client_id": "cid-1",
+                "login": "streamer",
+                "user_id": "1001",
+                "scopes": full_scopes,
+                "expires_in": 3600,
+            }),
+        ):
+            val_full = twitch_api.validate_twitch_token(cfg)
+            self.assertTrue(val_full["valid"])
+            self.assertEqual(val_full["missing_scopes"], [])
+            self.assertEqual(val_full["missing_optional_scopes"], [])
+            self.assertTrue(val_full["pinned_comment_authorized"])
+
+    def test_chat_message_and_pins_api_helpers(self):
+        captured = []
+
+        def fake_req(endpoint, method="GET", body=None, config=None):
+            captured.append((method, endpoint, body))
+            return {"data": [{"message_id": "m-1", "is_sent": True, "drop_reason": None}]}, 200
+
+        # send_twitch_chat_message: POST chat/messages, pin キーを含めない
+        data, code = twitch_api.send_twitch_chat_message("123", "123", "  テスト本文 {title}  ", twitch_req_fn=fake_req)
+        self.assertEqual(code, 200)
+        self.assertEqual(captured[-1][0], "POST")
+        self.assertEqual(captured[-1][1], "chat/messages")
+        self.assertEqual(captured[-1][2], {
+            "broadcaster_id": "123",
+            "sender_id": "123",
+            "message": "テスト本文 {title}",
+        })
+        self.assertNotIn("pin", captured[-1][2])
+
+        # 改行・制御文字・500 文字超は外部呼出せず 400
+        before_len = len(captured)
+        for bad_msg in ("", "   ", "line1\nline2", "trail\r", "a" * 501):
+            _, bad_code = twitch_api.send_twitch_chat_message("123", "123", bad_msg, twitch_req_fn=fake_req)
+            self.assertEqual(bad_code, 400)
+        self.assertEqual(len(captured), before_len)
+
+        # pin_twitch_chat_message: PUT chat/pins, クエリパラメータのみ, duration_seconds 省略
+        _, pin_code = twitch_api.pin_twitch_chat_message("123", "123", "msg-abc", twitch_req_fn=fake_req)
+        self.assertEqual(pin_code, 200)
+        self.assertEqual(captured[-1][0], "PUT")
+        self.assertIsNone(captured[-1][2])
+        ep = captured[-1][1]
+        self.assertTrue(ep.startswith("chat/pins?"))
+        qs = urllib.parse.parse_qs(ep.split("?", 1)[1])
+        self.assertEqual(qs, {
+            "broadcaster_id": ["123"],
+            "moderator_id": ["123"],
+            "message_id": ["msg-abc"],
+        })
+        self.assertNotIn("duration_seconds", qs)
+
+        # get_twitch_pinned_message: GET chat/pins
+        _, get_code = twitch_api.get_twitch_pinned_message("123", "123", twitch_req_fn=fake_req)
+        self.assertEqual(get_code, 200)
+        self.assertEqual(captured[-1][0], "GET")
+        qs_get = urllib.parse.parse_qs(captured[-1][1].split("?", 1)[1])
+        self.assertEqual(qs_get, {"broadcaster_id": ["123"], "moderator_id": ["123"]})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

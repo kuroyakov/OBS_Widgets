@@ -46,7 +46,7 @@
 | `GET /api/config` | ローカル設定値（OBS 接続先・チャンネル名・表示設定）の軽量返却 |
 | `GET /api/status` (`/api/twitch/status`) | Twitch 認証状態・現在のチャンネル情報・カテゴリプリセット・表示設定の一括取得（`?refresh=1` は `can_write` 時のみ検証キャッシュをバイパス） |
 | `GET /api/twitch/categories` | Twitch Helix `search/categories` によるカテゴリ候補検索（`id`/`name` のみ返却、`Origin` + `_can_write` 保護） |
-| `GET /api/twitch/auth` / `GET /api/twitch/callback` | Twitch OAuth 認可フロー（トークンは `data/twitch_config.json` に保存） |
+| `GET /api/twitch/auth` / `GET /api/twitch/callback` | Twitch OAuth 認可フロー（既定で `REQUIRED_SCOPES + OPTIONAL_PINNED_COMMENT_SCOPES` を一括要求。既存利用者の `missing_scopes` 判定は `REQUIRED_SCOPES` のみ維持し、トークンは `data/twitch_config.json` に保存） |
 | `GET /api/voicevox/speakers` (`/api/voicevox/status`) | ローカル VOICEVOX Engine の話者・スタイル一覧 |
 | `GET /api/subtitle/lang` / `POST /api/subtitle/lang` | 字幕連動用の翻訳言語とタイマー状態の取得・更新 |
 | `GET /api/youtube/poll?since=<seq>` | YouTube Live チャット＆スパチャの差分取得 |
@@ -56,8 +56,11 @@
 | `POST /api/youtube/live/stream` | 配信枠に紐づける既存ストリーム ID・タイトルの選択保存（`Origin` + `_can_write` 保護） |
 | `POST /api/youtube/live/broadcast` | YouTube 配信枠の作成 (`liveBroadcasts.insert`) ＆選択済み既存ストリームへの紐づけ (`liveBroadcasts.bind`)。任意 `categoryId` / `category_id` 指定時は `videos.list` → `videos.update` でカテゴリ設定し、カテゴリ設定失敗時は枠作成成功 (`200`) ＋トップレベル `warnings` を返却 |
 | `GET /api/stream-prep/state` | 配信準備ボード（`#stream-prep`）向け 3 社連携状態集約（外部 API 未呼出）と `data/stream_prep.json` 設定取得（`Origin` + `_can_write` 保護） |
-| `POST /api/stream-prep/config` | `data/stream_prep.json` へのストック（最大 20 件）・プラットフォーム別テンプレート・カテゴリ履歴の原子検証保存（`0o600`、`Origin` + `_can_write` 保護） |
+| `POST /api/stream-prep/config` | `data/stream_prep.json` へのタイトル＋カテゴリストック（最大 20 件）・テンプレート・カテゴリ履歴・固定コメント別系統ストック（最大 20 件）・固定コメント設定の原子検証保存（`0o600`、`Origin` + `_can_write` 保護） |
 | `POST /api/stream-prep/apply` | 選択プラットフォームへの一括適用（Twitch タイトル/カテゴリ更新、YouTube 枠生成、ツイキャスは API 非対応のため展開文面返却・コピー支援専用）。部分失敗を許容しプラットフォーム別結果を返却（`Origin` + `_can_write` 保護） |
+| `POST /api/stream-prep/pinned-comment/send` | Twitch 固定コメントの 2 段階投稿＆無期限ピン留め（`mode: "send_and_pin"`：`POST /helix/chat/messages` の `is_sent` 検証 → `PUT /helix/chat/pins` `duration_seconds` 省略・`404` 短時間リトライ）およびピン留め単独再試行（`mode: "pin_only"`）。本文はプレーンテキスト・改行/制御文字拒否・最大 500 文字（`Origin` + `_can_write` 保護）。YouTube / ツイキャスはコピー支援のみ |
+| `GET /api/stream-prep/pinned-comment/auth-status` | Twitch 固定コメント用任意スコープ（`user:write:chat` / `moderator:manage:chat_messages`）の認可状態確認（検証キャッシュ優先参照、`?refresh=1` で再検証、非秘密、`Origin` + `_can_write` 保護） |
+| `GET /api/stream-prep/diagnostics` | 配信準備ボード固定コメントの構造化診断ログ（直近 50 件、本文・トークン非含有）と OBS 連動ランタイム状態の取得（`Origin` + `_can_write` 保護） |
 | `GET /api/pngtuber/stream` | PNGTuber 向け音声レベルの SSE 配信 |
 | `GET /api/pngtuber/level` | PNGTuber 向け音声レベルの単発取得 |
 | `GET /api/pngtuber/config` | PNGTuber の解決済み設定（画像 URL・しきい値・瞬き設定） |

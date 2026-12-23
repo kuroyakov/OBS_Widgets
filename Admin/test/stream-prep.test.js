@@ -176,3 +176,156 @@ test('admin.js regression (PR #220 Gate 3): preset Twitch category button shows 
   assert.match(block, /if\s*\(\s*!sp\.currentTwitchCategory\s*\)/);
   assert.match(block, /showToast\('先に共通フォームでTwitchカテゴリを選択してください',\s*true\)/);
 });
+
+// --- Phase 2: Pinned Comment unit & regression tests ---
+test('validatePinnedCommentText enforces 500 char limit, plain text, and rejects newlines/control chars', () => {
+  assert.equal(core.validatePinnedCommentText('a'.repeat(500)).ok, true);
+  assert.equal(core.validatePinnedCommentText('a'.repeat(501)).ok, false);
+  assert.equal(core.validatePinnedCommentText('初見歓迎 {title} {date}').text, '初見歓迎 {title} {date}');
+  assert.equal(core.validatePinnedCommentText('line1\nline2').ok, false);
+  assert.equal(core.validatePinnedCommentText('trailing\n').ok, false);
+  assert.equal(core.validatePinnedCommentText('cr\rtest').ok, false);
+  assert.equal(core.validatePinnedCommentText('tab\ttest').ok, false);
+  assert.equal(core.validatePinnedCommentText('', { allowEmpty: true }).ok, true);
+  assert.equal(core.validatePinnedCommentText('   ', { allowEmpty: false }).ok, false);
+});
+
+test('clampAutoPinDelaySec clamps 0..60 and falls back to 5 for invalid inputs', () => {
+  assert.equal(core.clampAutoPinDelaySec(0), 0);
+  assert.equal(core.clampAutoPinDelaySec(5), 5);
+  assert.equal(core.clampAutoPinDelaySec(60), 60);
+  assert.equal(core.clampAutoPinDelaySec(-5), 0);
+  assert.equal(core.clampAutoPinDelaySec(120), 60);
+  assert.equal(core.clampAutoPinDelaySec('15'), 15);
+  assert.equal(core.clampAutoPinDelaySec(true), 5);
+  assert.equal(core.clampAutoPinDelaySec(false), 5);
+  assert.equal(core.clampAutoPinDelaySec(''), 5);
+  assert.equal(core.clampAutoPinDelaySec('abc'), 5);
+});
+
+test('computePinnedCommentUiState covers all 7 linked combinations + 0 linked and auth/disabled states', () => {
+  const authorizedAuth = {
+    loaded: true,
+    linked: true,
+    token_valid: true,
+    pinned_comment_authorized: true,
+    missing_optional_scopes: [],
+    error_type: '',
+    error: '',
+  };
+  const missingScopeAuth = {
+    loaded: true,
+    linked: true,
+    token_valid: true,
+    pinned_comment_authorized: false,
+    missing_optional_scopes: ['user:write:chat', 'moderator:manage:chat_messages'],
+    error_type: '',
+    error: '',
+  };
+  const transientErrAuth = {
+    loaded: true,
+    linked: true,
+    token_valid: false,
+    pinned_comment_authorized: false,
+    missing_optional_scopes: [],
+    error_type: 'network_error',
+    error: '',
+  };
+
+  for (const tw of [false, true]) {
+    for (const yt of [false, true]) {
+      for (const tc of [false, true]) {
+        const platforms = {
+          twitch: { linked: tw },
+          youtube: { linked: yt },
+          twitcasting: { linked: tc },
+        };
+        const ui = core.computePinnedCommentUiState(platforms, authorizedAuth, {
+          enabled: true,
+          auto_pin_on_stream_start: true,
+        });
+        assert.equal(ui.showTwitchArea, tw);
+        assert.equal(ui.showCopyOnlyNote, yt || tc);
+        assert.equal(ui.canManualSend, tw);
+        assert.equal(ui.canToggleAutoPin, tw);
+        assert.equal(ui.showReauthBanner, false);
+      }
+    }
+  }
+
+  // Twitch linked + missing optional scopes -> reauth banner shown, send & auto-pin disabled
+  const reauthUi = core.computePinnedCommentUiState(
+    { twitch: { linked: true } },
+    missingScopeAuth,
+    { enabled: true, auto_pin_on_stream_start: false }
+  );
+  assert.equal(reauthUi.showTwitchArea, true);
+  assert.equal(reauthUi.showReauthBanner, true);
+  assert.equal(reauthUi.canManualSend, false);
+  assert.equal(reauthUi.canToggleAutoPin, false);
+
+  // Twitch linked + transient error -> auth error shown instead of permanent reauth banner
+  const errUi = core.computePinnedCommentUiState(
+    { twitch: { linked: true } },
+    transientErrAuth,
+    { enabled: true, auto_pin_on_stream_start: false }
+  );
+  assert.equal(errUi.showAuthError, true);
+  assert.equal(errUi.showReauthBanner, false);
+  assert.equal(errUi.canManualSend, false);
+
+  // Twitch linked + authorized + enabled=false ("付けない") + auto_pin=true
+  const offUi = core.computePinnedCommentUiState(
+    { twitch: { linked: true } },
+    authorizedAuth,
+    { enabled: false, auto_pin_on_stream_start: true }
+  );
+  assert.equal(offUi.canManualSend, false);
+  assert.equal(offUi.canToggleAutoPin, true);
+  assert.equal(offUi.showDisabledAutoNote, true);
+});
+
+test('generatePinnedPresetId avoids collisions', () => {
+  const id1 = core.generatePinnedPresetId([]);
+  assert.match(id1, /^pin_[a-z0-9_]+$/);
+  const id2 = core.generatePinnedPresetId([id1]);
+  assert.notEqual(id2, id1);
+});
+
+test('Phase 2 UI wiring: admin.js uses isolated epochs/counters (ST-3) and index.html has pinned card', () => {
+  const htmlPath = path.join(__dirname, '..', 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  for (const id of [
+    'sp-pinned-card',
+    'sp-pin-mode-off',
+    'sp-pin-mode-on',
+    'sp-pin-preset-list',
+    'sp-pin-text',
+    'btn-sp-pin-copy',
+    'btn-sp-pin-save-settings',
+    'sp-pin-twitch-area',
+    'sp-pin-reauth-banner',
+    'btn-sp-pin-reauth',
+    'btn-sp-pin-send',
+    'btn-sp-pin-retry-pin',
+    'sp-pin-auto-enabled',
+    'sp-pin-auto-delay',
+    'sp-pin-diag-details',
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `Missing #${id} in Admin/index.html`);
+  }
+
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  for (const sym of [
+    'pinSaveEpoch',
+    'pinSendEpoch',
+    'pinAuthEpoch',
+    'diagEpoch',
+    'pinSavingCount',
+    'pinSendingCount',
+    'pinAuthLoadingCount',
+    'diagLoadingCount',
+  ]) {
+    assert.ok(src.includes(sym), `Missing ST-3 symbol ${sym} in Admin/js/admin.js`);
+  }
+});

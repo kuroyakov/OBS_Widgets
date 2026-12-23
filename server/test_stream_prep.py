@@ -532,5 +532,747 @@ class TestStreamPrepHttpIntegration(unittest.TestCase):
             self.assertEqual(body2["status"], "success")
 
 
+class _FakeTimer:
+    """テスト用の決定的タイマー（実時間 sleep なしで手動発火・キャンセルを検証）。"""
+
+    def __init__(self, delay, fn, args=()):
+        self.delay = delay
+        self.fn = fn
+        self.args = args
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        if not self.cancelled:
+            self.fn(*self.args)
+
+
+class TestStreamPrepPhase2PinnedComment(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.prep_file = os.path.join(self.tmpdir.name, "stream_prep.json")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_backward_compat_schema_and_corrupt_element_sanitization(self):
+        # Phase 1 形式（4 キーのみ）の JSON を後方互換読込
+        with open(self.prep_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "presets": [{"id": "p1", "label": "雑談", "base_title": "夜雑談"}],
+                    "templates": {"twitch": "{title}", "youtube": "{title}", "twitcasting": "{title}"},
+                    "recent_categories": [],
+                },
+                f,
+            )
+        cfg, corrupt, _ = stream_prep.load_stream_prep_config(self.prep_file)
+        self.assertFalse(corrupt)
+        self.assertEqual(cfg["pinned_comment_presets"], [])
+        self.assertEqual(cfg["pinned_comment"], {
+            "enabled": False,
+            "selected_preset_id": "",
+            "text": "",
+            "auto_pin_on_stream_start": False,
+            "auto_pin_delay_sec": 5,
+        })
+
+        # 破損・不正型要素混在のサニタイズ (ST-2 / T4)
+        with open(self.prep_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "pinned_comment_presets": [
+                        {"id": "ok1", "label": "ルール", "body": "ネタバレ禁止です {title}"},
+                        {"id": "bad_nl", "label": "改行あり", "body": "line1\nline2"},
+                        {"id": "ok1", "label": "重複ID", "body": "重複"},
+                    ],
+                    "pinned_comment": {
+                        "enabled": "false",  # 不正型 -> 既定 False
+                        "selected_preset_id": "missing_id",  # 未存在 -> ""
+                        "text": "line1\nline2",  # 改行 -> ""
+                        "auto_pin_on_stream_start": 1,  # 不正型 -> 既定 False
+                        "auto_pin_delay_sec": True,  # bool -> 既定 5
+                    },
+                },
+                f,
+            )
+        cfg2, corrupt2, _ = stream_prep.load_stream_prep_config(self.prep_file)
+        self.assertFalse(corrupt2)
+        self.assertEqual(len(cfg2["pinned_comment_presets"]), 1)
+        self.assertEqual(cfg2["pinned_comment_presets"][0]["body"], "ネタバレ禁止です {title}")
+        self.assertFalse(cfg2["pinned_comment"]["enabled"])
+        self.assertEqual(cfg2["pinned_comment"]["selected_preset_id"], "")
+        self.assertEqual(cfg2["pinned_comment"]["text"], "")
+        self.assertFalse(cfg2["pinned_comment"]["auto_pin_on_stream_start"])
+        self.assertEqual(cfg2["pinned_comment"]["auto_pin_delay_sec"], 5)
+
+    def test_pinned_config_validation_atomic_and_no_side_effects_on_reject(self):
+        # 正常保存（Phase 1 キーと共存、遅延クランプ、プレースホルダー非展開）
+        saved = stream_prep.update_stream_prep_config(
+            {
+                "presets": [{"id": "title_p1", "label": "雑談枠", "base_title": "雑談"}],
+                "pinned_comment_presets": [
+                    {"id": "pin_1", "label": "注意書き", "body": "初見歓迎 {title} {date}"},
+                ],
+                "pinned_comment": {
+                    "enabled": True,
+                    "selected_preset_id": "pin_1",
+                    "text": "初見歓迎 {title} {date}",
+                    "auto_pin_on_stream_start": True,
+                    "auto_pin_delay_sec": 120,  # 60 へクランプ
+                },
+            },
+            file_path=self.prep_file,
+        )
+        self.assertEqual(saved["pinned_comment"]["auto_pin_delay_sec"], 60)
+        self.assertEqual(saved["pinned_comment"]["text"], "初見歓迎 {title} {date}")
+        self.assertEqual(len(saved["presets"]), 1)
+
+        # 部分更新で Phase 1 presets が消えないこと (T2)
+        saved2 = stream_prep.update_stream_prep_config(
+            {"pinned_comment": {"auto_pin_delay_sec": -10}},
+            file_path=self.prep_file,
+        )
+        self.assertEqual(saved2["pinned_comment"]["auto_pin_delay_sec"], 0)
+        self.assertTrue(saved2["pinned_comment"]["enabled"])
+        self.assertEqual(len(saved2["presets"]), 1)
+
+        # 存在しない selected_preset_id はサニタイズされ全体を落とさない
+        saved3 = stream_prep.update_stream_prep_config(
+            {"pinned_comment": {"selected_preset_id": "nonexistent_id"}},
+            file_path=self.prep_file,
+        )
+        self.assertEqual(saved3["pinned_comment"]["selected_preset_id"], "")
+
+        with open(self.prep_file, "r", encoding="utf-8") as f:
+            before = f.read()
+
+        # 拒否系（改行・制御文字・型不正・上限超過・重複ID）でファイル不変 (T3/T7/ST-4)
+        bad_payloads = [
+            {"pinned_comment": {"text": "line1\nline2"}},
+            {"pinned_comment": {"text": "trailing\n"}},
+            {"pinned_comment": {"text": "tab\tng"}},
+            {"pinned_comment": {"text": "a" * 501}},
+            {"pinned_comment": {"enabled": "false"}},
+            {"pinned_comment": {"auto_pin_on_stream_start": 1}},
+            {"pinned_comment": {"auto_pin_delay_sec": True}},
+            {"pinned_comment": {"auto_pin_delay_sec": "5"}},
+            {"pinned_comment": {"unknown_subkey": 1}},
+            {"pinned_comment_presets": [{"id": "p1", "label": "ok", "body": "ng\nbody"}]},
+            {"pinned_comment_presets": [{"id": "p1", "label": "ng\nlabel", "body": "ok"}]},
+            {"pinned_comment_presets": [{"id": "p1", "label": "A", "body": "x"}, {"id": "p1", "label": "B", "body": "y"}]},
+            {"pinned_comment_presets": [{"id": f"p{i}", "label": f"L{i}", "body": f"B{i}"} for i in range(21)]},
+        ]
+        for bad in bad_payloads:
+            with self.assertRaises(stream_prep.StreamPrepValidationError):
+                stream_prep.update_stream_prep_config(bad, file_path=self.prep_file)
+            with open(self.prep_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), before)
+
+    def test_state_reports_api_pin_true_and_phase2_limits(self):
+        st = stream_prep.get_stream_prep_state(
+            stream_prep_file=self.prep_file,
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok"},
+            youtube_status_loader=lambda: {"active": False},
+        )
+        self.assertTrue(st["platforms"]["twitch"]["capabilities"]["api_pin"])
+        self.assertFalse(st["platforms"]["youtube"]["capabilities"]["api_pin"])
+        self.assertFalse(st["platforms"]["twitcasting"]["capabilities"]["api_pin"])
+        self.assertEqual(st["limits"]["pinned_comment_max"], 500)
+        self.assertEqual(st["limits"]["max_pinned_presets"], 20)
+        self.assertEqual(st["limits"]["auto_pin_delay_min"], 0)
+        self.assertEqual(st["limits"]["auto_pin_delay_max"], 60)
+
+    def test_send_pinned_comment_two_stage_404_retry_partial_and_pin_only(self):
+        worker = stream_prep.StreamPrepAutoPinWorker()
+        calls = []
+        sleeps = []
+
+        # (1) 1回目 404 → リトライ 2回目 200 で成功（POST は 1 回のみ、duration_seconds なし）
+        pin_attempt = {"n": 0}
+
+        def fake_tw_retry_ok(endpoint, method="GET", body=None, config=None):
+            calls.append((method, endpoint, body))
+            if method == "POST" and endpoint == "chat/messages":
+                return {"data": [{"message_id": "msg-100", "is_sent": True, "drop_reason": None}]}, 200
+            if method == "PUT" and endpoint.startswith("chat/pins?"):
+                pin_attempt["n"] += 1
+                if pin_attempt["n"] == 1:
+                    return {"error": "Message not found", "code": 404}, 404
+                return {"status": "success"}, 200
+            return {}, 500
+
+        res = stream_prep.send_pinned_comment(
+            "ネタバレ禁止 {title}",
+            config_loader=lambda: {"client_id": "cid", "access_token": "secret-tok", "broadcaster_id": "555"},
+            twitch_req_fn=fake_tw_retry_ok,
+            sleep_fn=lambda s: sleeps.append(s),
+            worker=worker,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["sent"])
+        self.assertTrue(res["pinned"])
+        self.assertEqual(res["message_id"], "msg-100")
+        self.assertEqual(sleeps, [0.5])
+        post_calls = [c for c in calls if c[0] == "POST"]
+        put_calls = [c for c in calls if c[0] == "PUT"]
+        self.assertEqual(len(post_calls), 1)
+        self.assertEqual(post_calls[0][2]["message"], "ネタバレ禁止 {title}")
+        self.assertNotIn("pin", post_calls[0][2])
+        self.assertEqual(len(put_calls), 2)
+        self.assertNotIn("duration_seconds", put_calls[0][1])
+
+        # (2) 404 が上限超過（計 3 回失敗）→ partial + message_id 返却 → pin_only で復旧
+        calls.clear()
+        sleeps.clear()
+        worker2 = stream_prep.StreamPrepAutoPinWorker()
+
+        def fake_tw_always_404(endpoint, method="GET", body=None, config=None):
+            calls.append((method, endpoint, body))
+            if method == "POST":
+                return {"data": [{"message_id": "msg-200", "is_sent": True, "drop_reason": None}]}, 200
+            return {"error": "Message not found", "code": 404}, 404
+
+        res_part = stream_prep.send_pinned_comment(
+            "配信ルールです",
+            config_loader=lambda: {"client_id": "cid", "access_token": "secret-tok", "broadcaster_id": "555"},
+            twitch_req_fn=fake_tw_always_404,
+            sleep_fn=lambda s: sleeps.append(s),
+            worker=worker2,
+        )
+        self.assertEqual(res_part["status"], "partial")
+        self.assertTrue(res_part["sent"])
+        self.assertFalse(res_part["pinned"])
+        self.assertTrue(res_part["pin_retryable"])
+        self.assertEqual(res_part["message_id"], "msg-200")
+        self.assertEqual(res_part["error_category"], "pin_not_found")
+        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertEqual(len([c for c in calls if c[0] == "POST"]), 1)
+        self.assertEqual(len([c for c in calls if c[0] == "PUT"]), 3)
+
+        # pin_only 再試行: POST は呼ばれず PUT のみ呼ばれる（409 冪等成功も確認）
+        calls.clear()
+        res_pin_only = stream_prep.pin_existing_comment(
+            "msg-200",
+            config_loader=lambda: {"client_id": "cid", "access_token": "secret-tok", "broadcaster_id": "555"},
+            twitch_req_fn=lambda ep, method="GET", body=None, config=None: (
+                calls.append((method, ep, body)) or ({"error": "already pinned"}, 409)
+            ),
+            worker=worker2,
+        )
+        self.assertEqual(res_pin_only["status"], "ok")
+        self.assertTrue(res_pin_only["pinned"])
+        self.assertTrue(res_pin_only["already_pinned"])
+        self.assertEqual(len([c for c in calls if c[0] == "POST"]), 0)
+        self.assertEqual(len([c for c in calls if c[0] == "PUT"]), 1)
+
+    def test_send_pinned_comment_is_sent_false_and_t6_error_classification(self):
+        worker = stream_prep.StreamPrepAutoPinWorker()
+        calls = []
+
+        # (1) HTTP 200 でも is_sent: false -> PUT せず message_dropped
+        def fake_dropped(endpoint, method="GET", body=None, config=None):
+            calls.append((method, endpoint))
+            return {
+                "data": [{
+                    "message_id": "m-drop",
+                    "is_sent": False,
+                    "drop_reason": {"code": "slow_mode", "message": "Slow mode"},
+                }]
+            }, 200
+
+        res_drop = stream_prep.send_pinned_comment(
+            "テスト",
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "555"},
+            twitch_req_fn=fake_dropped,
+            worker=worker,
+        )
+        self.assertEqual(res_drop["status"], "error")
+        self.assertEqual(res_drop["error_category"], "message_dropped")
+        self.assertEqual(res_drop["drop_reason_code"], "slow_mode")
+        self.assertTrue(res_drop["transient"])
+        self.assertEqual(len(calls), 1)
+
+        # (2) 401 scope 不足 vs 401 トークン失効の判別 (T6)
+        res_scope = stream_prep.send_pinned_comment(
+            "テスト",
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "555"},
+            twitch_req_fn=lambda *a, **kw: ({"error": "Missing scope: user:write:chat", "code": 401}, 401),
+            worker=worker,
+        )
+        self.assertEqual(res_scope["error_category"], "insufficient_scope")
+        self.assertTrue(res_scope["needs_reauth"])
+
+        res_auth = stream_prep.send_pinned_comment(
+            "テスト",
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "555"},
+            twitch_req_fn=lambda *a, **kw: ({"error": "Invalid OAuth token", "code": 401}, 401),
+            worker=worker,
+        )
+        self.assertEqual(res_auth["error_category"], "auth_error")
+        self.assertTrue(res_auth["needs_reauth"])
+
+        # (3) scope_checker 事前検出で外部チャット API 未呼出 (T7)
+        api_called = []
+        res_pre = stream_prep.send_pinned_comment(
+            "テスト",
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "555"},
+            twitch_req_fn=lambda *a, **kw: api_called.append(True) or ({}, 200),
+            scope_checker=lambda: {
+                "token_valid": True,
+                "missing_optional_scopes": ["user:write:chat"],
+            },
+            worker=worker,
+        )
+        self.assertEqual(res_pre["error_category"], "insufficient_scope")
+        self.assertEqual(api_called, [])
+
+    def test_auto_pin_worker_obs_events_dedup_cancellation_and_non_secret_diagnostics(self):
+        timers: list[_FakeTimer] = []
+        sub_cbs = {}
+        unsubscribed = []
+
+        def fake_sub(cb, event_types=None):
+            self.assertEqual(set(event_types), {"stream_state_changed", "connection_state"})
+            sub_cbs[1] = cb
+            return 1
+
+        def fake_unsub(sid):
+            unsubscribed.append(sid)
+            sub_cbs.pop(sid, None)
+
+        secret_body = "極秘固定コメント本文_SHOULD_NOT_APPEAR_IN_DIAG"
+        secret_token = "oauth_secret_token_987654321"
+        stream_prep.update_stream_prep_config(
+            {
+                "pinned_comment": {
+                    "enabled": True,
+                    "text": secret_body,
+                    "auto_pin_on_stream_start": True,
+                    "auto_pin_delay_sec": 7,
+                }
+            },
+            file_path=self.prep_file,
+        )
+
+        api_calls = []
+        pinned_state = {"items": []}
+
+        def fake_tw_req(endpoint, method="GET", body=None, config=None):
+            api_calls.append((method, endpoint, body))
+            if method == "GET" and endpoint.startswith("chat/pins?"):
+                return {"data": list(pinned_state["items"])}, 200
+            if method == "POST" and endpoint == "chat/messages":
+                return {"data": [{"message_id": "auto-msg-1", "is_sent": True, "drop_reason": None}]}, 200
+            if method == "PUT" and endpoint.startswith("chat/pins?"):
+                return {"status": "success"}, 200
+            return {}, 500
+
+        worker = stream_prep.StreamPrepAutoPinWorker(
+            stream_prep_file=self.prep_file,
+            config_loader=lambda: {
+                "client_id": "cid",
+                "access_token": secret_token,
+                "broadcaster_id": "777",
+            },
+            twitch_req_fn=fake_tw_req,
+            subscribe_fn=fake_sub,
+            unsubscribe_fn=fake_unsub,
+            timer_factory=lambda d, fn, args=(): (timers.append(_FakeTimer(d, fn, args)) or timers[-1]),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(worker.start())
+        cb = sub_cbs[1]
+
+        # (1) STARTING / RECONNECTING では発火しない (T9)
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTING", "active": False})
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_RECONNECTING", "active": True})
+        self.assertEqual(len(timers), 0)
+
+        # (2) STARTED 厳密一致で遅延 7 秒タイマー予約 → 発火で 1 回送信＆ピン
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTED", "active": True})
+        self.assertEqual(len(timers), 1)
+        self.assertEqual(timers[0].delay, 7)
+        timers[0].fire()
+        self.assertEqual([c[0] for c in api_calls], ["GET", "POST", "PUT"])
+        self.assertTrue(worker.get_diagnostics()["runtime"]["session_sent"])
+
+        # (3) 同一セッション内の再 STARTED は session_already_sent で抑止
+        api_calls.clear()
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTED", "active": True})
+        self.assertEqual(len(timers), 1)
+        self.assertEqual(api_calls, [])
+        self.assertEqual(worker.get_diagnostics()["entries"][-1]["skipped_reason"], "session_already_sent")
+
+        # (4) STOPPED でセッションリセット → 次回 STARTED で発火、ただし実ピン一致なら already_pinned スキップ
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STOPPED", "active": False})
+        self.assertFalse(worker.get_diagnostics()["runtime"]["session_sent"])
+        pinned_state["items"] = [{"message_id": "existing-99", "message": {"text": secret_body}}]
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTED", "active": True})
+        self.assertEqual(len(timers), 2)
+        timers[1].fire()
+        self.assertEqual([c[0] for c in api_calls], ["GET"])  # POST/PUT されない
+        self.assertEqual(worker.get_diagnostics()["entries"][-1]["skipped_reason"], "already_pinned")
+        self.assertTrue(worker.get_diagnostics()["runtime"]["session_sent"])
+
+        # (5) タイマー待機中の切断 / epoch 変化 / 付けない変更でタイマー即破棄 (T1/T5)
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STOPPED", "active": False})
+        pinned_state["items"] = []
+        cb("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTED", "active": True})
+        self.assertEqual(len(timers), 3)
+        cb("connection_state", {"epoch": 2, "state": "reconnecting"})
+        self.assertTrue(timers[2].cancelled)
+
+        # (6) 「付けない」選択時は disabled_for_stream でスキップ
+        stream_prep.update_stream_prep_config(
+            {"pinned_comment": {"enabled": False}},
+            file_path=self.prep_file,
+        )
+        cb("stream_state_changed", {"epoch": 2, "state": "OBS_WEBSOCKET_OUTPUT_STARTED", "active": True})
+        self.assertEqual(len(timers), 3)
+        self.assertEqual(worker.get_diagnostics()["entries"][-1]["skipped_reason"], "disabled_for_stream")
+
+        # (7) 診断ログに固定コメント本文・トークンが含まれないこと、上限 50 件でリング保持
+        for i in range(60):
+            worker.record_diag(trigger="obs_event", outcome="ok", skipped_reason=f"pad_{i}")
+        diag = worker.get_diagnostics()
+        self.assertEqual(len(diag["entries"]), 50)
+        dumped = json.dumps(diag, ensure_ascii=False)
+        self.assertNotIn(secret_body, dumped)
+        self.assertNotIn(secret_token, dumped)
+
+        # (8) stop() で購読解除されること (監査観点 2)
+        worker.stop()
+        self.assertEqual(unsubscribed, [1])
+
+    def test_auto_pin_worker_get_pins_401_scope_aborts_without_posting(self):
+        timers: list[_FakeTimer] = []
+        stream_prep.update_stream_prep_config(
+            {
+                "pinned_comment": {
+                    "enabled": True,
+                    "text": "固定テスト",
+                    "auto_pin_on_stream_start": True,
+                    "auto_pin_delay_sec": 0,
+                }
+            },
+            file_path=self.prep_file,
+        )
+        calls = []
+
+        def fake_tw_scope_err(endpoint, method="GET", body=None, config=None):
+            calls.append((method, endpoint))
+            return {"error": "Missing scope: moderator:manage:chat_messages", "code": 401}, 401
+
+        worker = stream_prep.StreamPrepAutoPinWorker(
+            stream_prep_file=self.prep_file,
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "777"},
+            twitch_req_fn=fake_tw_scope_err,
+            timer_factory=lambda d, fn, args=(): (timers.append(_FakeTimer(d, fn, args)) or timers[-1]),
+        )
+        worker._on_obs_event("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTED"})
+        self.assertEqual(len(timers), 1)
+        timers[0].fire()
+        # GET /helix/chat/pins で 401 スコープ不足を検知し POST /helix/chat/messages へ進まないこと
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "GET")
+        self.assertEqual(worker.get_diagnostics()["entries"][-1]["error_category"], "insufficient_scope")
+
+    def test_auto_pin_worker_msg_duplicate_safe_skip_and_manual_cancels_timer(self):
+        timers: list[_FakeTimer] = []
+        stream_prep.update_stream_prep_config(
+            {
+                "pinned_comment": {
+                    "enabled": True,
+                    "text": "重複チェックテスト",
+                    "auto_pin_on_stream_start": True,
+                    "auto_pin_delay_sec": 5,
+                }
+            },
+            file_path=self.prep_file,
+        )
+
+        def fake_dup(endpoint, method="GET", body=None, config=None):
+            if method == "GET":
+                return {"data": []}, 200
+            return {
+                "data": [{
+                    "message_id": "",
+                    "is_sent": False,
+                    "drop_reason": {"code": "msg_duplicate", "message": "Duplicate"},
+                }]
+            }, 200
+
+        worker = stream_prep.StreamPrepAutoPinWorker(
+            stream_prep_file=self.prep_file,
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "777"},
+            twitch_req_fn=fake_dup,
+            timer_factory=lambda d, fn, args=(): (timers.append(_FakeTimer(d, fn, args)) or timers[-1]),
+        )
+        worker._on_obs_event("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTED"})
+        timers[0].fire()
+        self.assertEqual(worker.get_diagnostics()["entries"][-1]["skipped_reason"], "msg_duplicate")
+        self.assertTrue(worker.get_diagnostics()["runtime"]["session_sent"])
+
+        # リセット後に予約したタイマーは手動送信成功で即キャンセルされる
+        worker._on_obs_event("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STOPPED"})
+        worker._on_obs_event("stream_state_changed", {"epoch": 1, "state": "OBS_WEBSOCKET_OUTPUT_STARTED"})
+        self.assertEqual(len(timers), 2)
+        self.assertFalse(timers[1].cancelled)
+
+        res_manual = stream_prep.send_pinned_comment(
+            "手動送信",
+            config_loader=lambda: {"client_id": "cid", "access_token": "tok", "broadcaster_id": "777"},
+            twitch_req_fn=lambda ep, method="GET", body=None, config=None: (
+                ({"data": [{"message_id": "m-man", "is_sent": True}]}, 200)
+                if method == "POST"
+                else ({"status": "success"}, 200)
+            ),
+            worker=worker,
+        )
+        self.assertEqual(res_manual["status"], "ok")
+        self.assertTrue(timers[1].cancelled)
+        self.assertTrue(worker.get_diagnostics()["runtime"]["session_sent"])
+
+
+class TestStreamPrepPhase2HttpIntegration(unittest.TestCase):
+    def setUp(self):
+        stream_prep._AUTO_PIN_WORKER.reset_for_tests()
+        server_handler._invalidate_twitch_status_cache()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, "twitch_config.json")
+        self.prep_path = os.path.join(self.tmpdir.name, "stream_prep.json")
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "client_id": "cid",
+                    "access_token": "secret-access-token-xyz",
+                    "broadcaster_id": "99999",
+                    "channel_name": "mych",
+                    "api_token": "secret-token",
+                },
+                f,
+            )
+        self.patches = [
+            mock.patch.object(server_config, "CONFIG_FILE", self.cfg_path),
+            mock.patch.object(stream_prep, "STREAM_PREP_FILE", self.prep_path),
+        ]
+        for p in self.patches:
+            p.start()
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), server_handler.UnifiedWidgetHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+        for p in reversed(self.patches):
+            p.stop()
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+        server_handler._invalidate_twitch_status_cache()
+        stream_prep._AUTO_PIN_WORKER.reset_for_tests()
+        self.tmpdir.cleanup()
+
+    def test_phase2_endpoints_strict_write_access_and_json_guard(self):
+        for origin in ("https://evil.example", "null"):
+            st1, _ = _http_request(
+                self.port, "GET", "/api/stream-prep/pinned-comment/auth-status", headers={"Origin": origin}
+            )
+            self.assertEqual(st1, 403)
+            st2, _ = _http_request(
+                self.port, "GET", "/api/stream-prep/diagnostics", headers={"Origin": origin}
+            )
+            self.assertEqual(st2, 403)
+            st3, _ = _http_request(
+                self.port,
+                "POST",
+                "/api/stream-prep/pinned-comment/send",
+                body={"mode": "send_and_pin", "text": "hi"},
+                headers={"Origin": origin},
+            )
+            self.assertEqual(st3, 403)
+
+        # 不正 JSON ボディは 400
+        st_bad, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/stream-prep/pinned-comment/send",
+            body="{broken",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_bad, 400)
+
+    def test_twitch_auth_requests_required_plus_optional_scopes(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/api/twitch/auth", headers={"Host": f"127.0.0.1:{self.port}"})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 302)
+            location = resp.getheader("Location") or ""
+        finally:
+            conn.close()
+
+        import urllib.parse
+        parsed = urllib.parse.urlparse(location)
+        params = urllib.parse.parse_qs(parsed.query)
+        scopes = params.get("scope", [""])[0].split()
+        for req_s in server_config.REQUIRED_SCOPES:
+            self.assertIn(req_s, scopes)
+        for opt_s in server_config.OPTIONAL_PINNED_COMMENT_SCOPES:
+            self.assertIn(opt_s, scopes)
+
+    def test_auth_status_cache_refresh_and_send_diagnostics_roundtrip(self):
+        validate_calls = []
+
+        def fake_validate(_cfg):
+            validate_calls.append(True)
+            if len(validate_calls) == 1:
+                return {
+                    "valid": True,
+                    "scopes": list(server_config.REQUIRED_SCOPES),
+                    "missing_scopes": [],
+                    "missing_optional_scopes": list(server_config.OPTIONAL_PINNED_COMMENT_SCOPES),
+                    "pinned_comment_authorized": False,
+                }
+            return {
+                "valid": True,
+                "scopes": list(server_config.REQUIRED_SCOPES) + list(server_config.OPTIONAL_PINNED_COMMENT_SCOPES),
+                "missing_scopes": [],
+                "missing_optional_scopes": [],
+                "pinned_comment_authorized": True,
+            }
+
+        with mock.patch.object(server_handler, "validate_twitch_token", side_effect=fake_validate):
+            # 1 回目: 任意スコープ不足
+            st1, body1 = _http_request(self.port, "GET", "/api/stream-prep/pinned-comment/auth-status")
+            self.assertEqual(st1, 200)
+            self.assertTrue(body1["linked"])
+            self.assertTrue(body1["token_valid"])
+            self.assertFalse(body1["pinned_comment_authorized"])
+            self.assertEqual(body1["missing_optional_scopes"], ["user:write:chat", "moderator:manage:chat_messages"])
+            self.assertEqual(len(validate_calls), 1)
+
+            # 2 回目: キャッシュヒット（validate 未呼出）
+            st2, body2 = _http_request(self.port, "GET", "/api/stream-prep/pinned-comment/auth-status")
+            self.assertEqual(st2, 200)
+            self.assertTrue(body2["cached"])
+            self.assertEqual(len(validate_calls), 1)
+
+            # キャッシュ有効中に send を呼ぶと外部チャット API を叩かず insufficient_scope で拒否
+            with mock.patch.object(stream_prep, "twitch_request") as mock_tw:
+                st_rej, body_rej = _http_request(
+                    self.port,
+                    "POST",
+                    "/api/stream-prep/pinned-comment/send",
+                    body={"mode": "send_and_pin", "text": "極秘本文テスト"},
+                )
+                self.assertEqual(st_rej, 200)
+                self.assertEqual(body_rej["error_category"], "insufficient_scope")
+                mock_tw.assert_not_called()
+
+            # ?refresh=1 でキャッシュバイパスして認可済みへ復帰
+            st3, body3 = _http_request(self.port, "GET", "/api/stream-prep/pinned-comment/auth-status?refresh=1")
+            self.assertEqual(st3, 200)
+            self.assertTrue(body3["pinned_comment_authorized"])
+            self.assertEqual(body3["missing_optional_scopes"], [])
+            self.assertEqual(len(validate_calls), 2)
+
+        # 認可済み状態で手動 2 段階送信 -> OK & 診断ログは非秘密
+        def fake_tw_ok(endpoint, method="GET", body=None, config=None):
+            if method == "POST":
+                return {"data": [{"message_id": "http-msg-1", "is_sent": True, "drop_reason": None}]}, 200
+            return {"status": "success"}, 200
+
+        with mock.patch.object(stream_prep, "twitch_request", side_effect=fake_tw_ok):
+            st_send, body_send = _http_request(
+                self.port,
+                "POST",
+                "/api/stream-prep/pinned-comment/send",
+                body={"mode": "send_and_pin", "text": "極秘本文テスト"},
+            )
+            self.assertEqual(st_send, 200)
+            self.assertEqual(body_send["status"], "ok")
+            self.assertEqual(body_send["message_id"], "http-msg-1")
+
+        st_diag, body_diag = _http_request(self.port, "GET", "/api/stream-prep/diagnostics")
+        self.assertEqual(st_diag, 200)
+        self.assertTrue(body_diag["runtime"]["session_sent"])
+        self.assertEqual(body_diag["runtime"]["last_message_id"], "http-msg-1")
+        dumped = json.dumps(body_diag, ensure_ascii=False)
+        self.assertNotIn("極秘本文テスト", dumped)
+        self.assertNotIn("secret-access-token-xyz", dumped)
+
+    def test_save_config_invalidates_pinned_auth_cache_and_optional_modules_lifecycle(self):
+        validate_calls = []
+
+        def fake_validate(cfg):
+            validate_calls.append(cfg.get("access_token"))
+            tok = cfg.get("access_token")
+            authorized = tok == "new-authorized-token"
+            return {
+                "valid": True,
+                "user_id": "99999",
+                "scopes": (
+                    list(server_config.REQUIRED_SCOPES) + list(server_config.OPTIONAL_PINNED_COMMENT_SCOPES)
+                    if authorized
+                    else list(server_config.REQUIRED_SCOPES)
+                ),
+                "missing_scopes": [],
+                "missing_optional_scopes": [] if authorized else list(server_config.OPTIONAL_PINNED_COMMENT_SCOPES),
+                "pinned_comment_authorized": authorized,
+            }
+
+        with mock.patch.object(server_handler, "validate_twitch_token", side_effect=fake_validate):
+            st1, b1 = _http_request(self.port, "GET", "/api/stream-prep/pinned-comment/auth-status")
+            self.assertEqual(st1, 200)
+            self.assertFalse(b1["pinned_comment_authorized"])
+
+            # /api/twitch/save-config でトークン更新するとキャッシュが無効化され、refresh=1 なしでも再検証される
+            st_save, _ = _http_request(
+                self.port,
+                "POST",
+                "/api/twitch/save-config",
+                body={"access_token": "new-authorized-token"},
+            )
+            self.assertEqual(st_save, 200)
+
+            st2, b2 = _http_request(self.port, "GET", "/api/stream-prep/pinned-comment/auth-status")
+            self.assertEqual(st2, 200)
+            self.assertTrue(b2["pinned_comment_authorized"])
+            self.assertFalse(b2["cached"])
+
+        # start_optional_modules / stop_optional_modules の対称配線確認（OBS Hub の後で開始、前で停止）
+        order = []
+        with mock.patch.object(server_handler, "_OBS_HUB_ENABLED", True), \
+             mock.patch.object(server_handler, "_start_obs_hub", side_effect=lambda: order.append("start_obs")), \
+             mock.patch.object(server_handler, "_stop_obs_hub", side_effect=lambda: order.append("stop_obs")), \
+             mock.patch.object(server_handler, "_STREAM_PREP_ENABLED", True), \
+             mock.patch.object(server_handler, "_start_stream_prep_auto_pin", side_effect=lambda: order.append("start_sp")), \
+             mock.patch.object(server_handler, "_stop_stream_prep_auto_pin", side_effect=lambda: order.append("stop_sp")), \
+             mock.patch.object(server_handler, "_AWAY_REACTORS_ENABLED", False), \
+             mock.patch.object(server_handler, "_AWAY_STATE_ENABLED", False), \
+             mock.patch.object(server_handler, "_SUBTITLE_MUTE_LINK_ENABLED", False), \
+             mock.patch.object(server_handler, "_CHATCANVAS_ENABLED", False):
+            server_handler.start_optional_modules()
+            server_handler.stop_optional_modules()
+        self.assertEqual(order, ["start_obs", "start_sp", "stop_sp", "stop_obs"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
