@@ -3523,7 +3523,7 @@
     if (tcSettingsLink) {
       const tcUserId = String(sp.platforms?.twitcasting?.user_id || '').trim();
       tcSettingsLink.href = tcUserId
-        ? `https://twitcasting.tv/${encodeURIComponent(tcUserId)}/broadcastertool.php`
+        ? `https://twitcasting.tv/${encodeURIComponent(tcUserId)}/broadcastertool`
         : 'https://twitcasting.tv/';
     }
 

@@ -164,7 +164,7 @@ test('admin regression (PR #220 Gate 3): TwitCasting settings link uses user_id 
   const body = src.slice(start, end);
   assert.match(body, /getElementById\('sp-twitcasting-settings-link'\)/);
   assert.match(body, /sp\.platforms\?\.twitcasting\?\.user_id/);
-  assert.match(body, /https:\/\/twitcasting\.tv\/\$\{encodeURIComponent\(tcUserId\)\}\/broadcastertool\.php/);
+  assert.match(body, /https:\/\/twitcasting\.tv\/\$\{encodeURIComponent\(tcUserId\)\}\/broadcastertool/);
   assert.match(body, /'https:\/\/twitcasting\.tv\/'/);
 });
 
