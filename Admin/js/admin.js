@@ -3519,6 +3519,14 @@
     if (cardYt) cardYt.hidden = !vis.showYoutube;
     if (cardTc) cardTc.hidden = !vis.showTwitcasting;
 
+    const tcSettingsLink = document.getElementById('sp-twitcasting-settings-link');
+    if (tcSettingsLink) {
+      const tcUserId = String(sp.platforms?.twitcasting?.user_id || '').trim();
+      tcSettingsLink.href = tcUserId
+        ? `https://twitcasting.tv/${encodeURIComponent(tcUserId)}/broadcastertool.php`
+        : 'https://twitcasting.tv/';
+    }
+
     if (unlinkedNotice) {
       unlinkedNotice.hidden = !vis.showUnlinkedNotice;
       if (vis.showUnlinkedNotice) {
@@ -4047,7 +4055,11 @@
       if (editor) editor.hidden = true;
     });
     document.getElementById('btn-sp-preset-use-current-tw')?.addEventListener('click', () => {
-      sp.editingTwitchCategory = sp.currentTwitchCategory ? { ...sp.currentTwitchCategory } : null;
+      if (!sp.currentTwitchCategory) {
+        showToast('先に共通フォームでTwitchカテゴリを選択してください', true);
+        return;
+      }
+      sp.editingTwitchCategory = { ...sp.currentTwitchCategory };
       spRenderEditorTwitchCatDisplay();
     });
     document.getElementById('btn-sp-preset-clear-tw')?.addEventListener('click', () => {

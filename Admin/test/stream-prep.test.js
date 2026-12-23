@@ -150,3 +150,29 @@ test('admin.js regression (PR #220 R1): OAuth BroadcastChannel handlers respect 
   assert.match(saveBody, /hasOwnProperty\.call\(payload,\s*'templates'\)/);
   assert.match(saveBody, /spSyncTemplateInputsFromState\(\);/);
 });
+
+test('admin regression (PR #220 Gate 3): TwitCasting settings link uses user_id and falls back to root URL', () => {
+  const htmlPath = path.join(__dirname, '..', 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.match(html, /id="sp-twitcasting-settings-link"[^>]*href="https:\/\/twitcasting\.tv\/"/);
+  assert.doesNotMatch(html, /href="https:\/\/twitcasting\.tv\/broadcastertool\.php"/);
+
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  const start = src.indexOf('function spRenderPlatformVisibility()');
+  const end = src.indexOf('function spSyncTemplateInputsFromState()');
+  assert.ok(start !== -1 && end > start, 'spRenderPlatformVisibility block not found');
+  const body = src.slice(start, end);
+  assert.match(body, /getElementById\('sp-twitcasting-settings-link'\)/);
+  assert.match(body, /sp\.platforms\?\.twitcasting\?\.user_id/);
+  assert.match(body, /https:\/\/twitcasting\.tv\/\$\{encodeURIComponent\(tcUserId\)\}\/broadcastertool\.php/);
+  assert.match(body, /'https:\/\/twitcasting\.tv\/'/);
+});
+
+test('admin.js regression (PR #220 Gate 3): preset Twitch category button shows toast when unset', () => {
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  const idx = src.indexOf("getElementById('btn-sp-preset-use-current-tw')");
+  assert.ok(idx !== -1, 'btn-sp-preset-use-current-tw handler not found');
+  const block = src.slice(idx, idx + 350);
+  assert.match(block, /if\s*\(\s*!sp\.currentTwitchCategory\s*\)/);
+  assert.match(block, /showToast\('先に共通フォームでTwitchカテゴリを選択してください',\s*true\)/);
+});
