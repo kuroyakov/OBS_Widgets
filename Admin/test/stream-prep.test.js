@@ -1,0 +1,178 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const core = require('../js/stream-prep-core.js');
+
+const ADMIN_JS_PATH = path.join(__dirname, '..', 'js', 'admin.js');
+
+test('expandTemplate performs single-pass substitution and preserves unknown placeholders', () => {
+  const ctx = {
+    title: 'テスト {date} {category}',
+    category: 'スプラ3 {end_time}',
+    end_time: '23:00',
+    date: '2026/12/23',
+  };
+  const out = core.expandTemplate('【{category}】{title} ({end_time}) {date} {unknown}', ctx);
+  assert.equal(out, '【スプラ3 {end_time}】テスト {date} {category} (23:00) 2026/12/23 {unknown}');
+});
+
+test('resolveCategoryText follows category_label -> twitch -> youtube -> empty priority', () => {
+  const ytCats = [{ id: '20', title: 'ゲーム' }, { id: '10', title: '音楽' }];
+  assert.equal(core.resolveCategoryText('スプラトゥーン3', 'Splatoon 3', '20', ytCats), 'スプラトゥーン3');
+  assert.equal(core.resolveCategoryText('', 'Splatoon 3', '20', ytCats), 'Splatoon 3');
+  assert.equal(core.resolveCategoryText('', '', '20', ytCats), 'ゲーム');
+  assert.equal(core.resolveCategoryText('', '', '999', ytCats), '');
+  assert.equal(core.resolveCategoryText('', '', '', ytCats), '');
+});
+
+test('validateExpandedTitle checks Twitch 140, YouTube 100 and < >, end_time warning', () => {
+  assert.equal(core.validateExpandedTitle('twitch', 'a'.repeat(140)).ok, true);
+  assert.equal(core.validateExpandedTitle('twitch', 'a'.repeat(141)).ok, false);
+
+  assert.equal(core.validateExpandedTitle('youtube', 'あ'.repeat(100)).ok, true);
+  assert.equal(core.validateExpandedTitle('youtube', 'あ'.repeat(101)).ok, false);
+  assert.equal(core.validateExpandedTitle('youtube', '配信 <テスト>').ok, false);
+  assert.equal(core.validateExpandedTitle('youtube', '配信 > テスト').ok, false);
+
+  const warnRes = core.validateExpandedTitle('twitch', '雑談（）', {
+    template: '{title}（{end_time}）',
+    endTime: '',
+  });
+  assert.equal(warnRes.ok, true);
+  assert.equal(warnRes.warnings.length, 1);
+
+  assert.equal(core.validateExpandedTitle('twitcasting', 'a'.repeat(200)).ok, true);
+  assert.equal(core.validateExpandedTitle('twitcasting', 'a\nb').ok, false);
+});
+
+test('computePlatformVisibility covers all 7 linked combinations plus 0 linked', () => {
+  for (const tw of [false, true]) {
+    for (const yt of [false, true]) {
+      for (const tc of [false, true]) {
+        const vis = core.computePlatformVisibility({
+          twitch: { linked: tw },
+          youtube: { linked: yt },
+          twitcasting: { linked: tc },
+        });
+        assert.equal(vis.showTwitch, tw);
+        assert.equal(vis.showYoutube, yt);
+        assert.equal(vis.showTwitcasting, tc);
+        const count = Number(tw) + Number(yt) + Number(tc);
+        assert.equal(vis.linkedPlatforms.length, count);
+        assert.equal(vis.unlinkedPlatforms.length, 3 - count);
+        assert.equal(vis.showZeroLinkedBanner, count === 0);
+        assert.equal(vis.showUnlinkedNotice, count > 0 && count < 3);
+        assert.equal(vis.hasApiTargets, tw || yt);
+      }
+    }
+  }
+});
+
+test('computeRetryTargets returns only failed platforms', () => {
+  const retry = core.computeRetryTargets({
+    twitch: { status: 'ok' },
+    youtube: { status: 'error', error_category: 'quota_exceeded' },
+    twitcasting: { status: 'skipped', copy_only: true },
+  });
+  assert.deepEqual(retry, ['youtube']);
+  assert.deepEqual(core.computeRetryTargets({ twitch: { status: 'ok' } }), []);
+});
+
+test('generatePresetId avoids collisions', () => {
+  const id1 = core.generatePresetId([]);
+  assert.match(id1, /^preset_[a-z0-9_]+$/);
+  const id2 = core.generatePresetId([id1]);
+  assert.notEqual(id2, id1);
+});
+
+test('admin.js regression (PR #220 R1): all applyEpoch-sharing buttons disable on both applyBusy and ytSingleBusy', () => {
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  const start = src.indexOf('function syncStreamPrepControls()');
+  const end = src.indexOf('function spSyncTemplateInputsFromState()');
+  assert.ok(start !== -1 && end > start, 'syncStreamPrepControls block not found');
+  const body = src.slice(start, end);
+
+  for (const varName of ['btnApplyAll', 'btnRetryFailed', 'btnRetryTw', 'btnRetryYt', 'btnYtSingle']) {
+    const match = body.match(new RegExp(`${varName}\\.disabled\\s*=\\s*([^;]+);`));
+    assert.ok(match, `${varName}.disabled assignment not found`);
+    const expr = match[1];
+    assert.match(expr, /\bapplyBusy\b/, `${varName}.disabled must include applyBusy`);
+    assert.match(expr, /\bytSingleBusy\b/, `${varName}.disabled must include ytSingleBusy`);
+  }
+});
+
+test('admin.js regression (PR #220 R1): OAuth BroadcastChannel handlers respect initialized flag and sync template inputs', () => {
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+
+  for (const channel of [
+    'obs_widgets_youtube_auth_v1',
+    'obs_widgets_twitch_auth_v1',
+    'obs_widgets_twitcasting_auth_v1',
+  ]) {
+    const idx = src.indexOf(`new BroadcastChannel('${channel}')`);
+    assert.ok(idx !== -1, `BroadcastChannel ${channel} not found`);
+    const block = src.slice(idx, idx + 450);
+    assert.match(
+      block,
+      /loadStreamPrepState\(\{\s*preserveInputs:\s*state\.streamPrep\.initialized\s*\}\)/,
+      `${channel} must pass preserveInputs: state.streamPrep.initialized`
+    );
+    assert.doesNotMatch(
+      block,
+      /loadStreamPrepState\(\{\s*preserveInputs:\s*true\s*\}\)/,
+      `${channel} must not hardcode preserveInputs: true`
+    );
+  }
+
+  // spSyncTemplateInputsFromState syncs both sp-tpl-* and sp-zero-tpl-*
+  const syncStart = src.indexOf('function spSyncTemplateInputsFromState()');
+  const syncEnd = src.indexOf('async function loadStreamPrepState(');
+  assert.ok(syncStart !== -1 && syncEnd > syncStart, 'spSyncTemplateInputsFromState block not found');
+  const syncBody = src.slice(syncStart, syncEnd);
+  assert.match(syncBody, /sp-tpl-\$\{plat\}/);
+  assert.match(syncBody, /sp-zero-tpl-\$\{plat\}/);
+
+  // loadStreamPrepState calls spSyncTemplateInputsFromState on !preserveInputs || zeroModeChanged
+  const loadStart = src.indexOf('async function loadStreamPrepState(');
+  const loadEnd = src.indexOf('async function spSaveConfigAtomic(');
+  assert.ok(loadStart !== -1 && loadEnd > loadStart, 'loadStreamPrepState block not found');
+  const loadBody = src.slice(loadStart, loadEnd);
+  assert.match(loadBody, /if\s*\(\s*!preserveInputs\s*\|\|\s*zeroModeChanged\s*\)\s*\{\s*spSyncTemplateInputsFromState\(\);/);
+
+  // spSaveConfigAtomic calls spSyncTemplateInputsFromState when templates are saved
+  const saveStart = src.indexOf('async function spSaveConfigAtomic(');
+  const saveEnd = src.indexOf('async function spExecuteApply(');
+  assert.ok(saveStart !== -1 && saveEnd > saveStart, 'spSaveConfigAtomic block not found');
+  const saveBody = src.slice(saveStart, saveEnd);
+  assert.match(saveBody, /hasOwnProperty\.call\(payload,\s*'templates'\)/);
+  assert.match(saveBody, /spSyncTemplateInputsFromState\(\);/);
+});
+
+test('admin regression (PR #220 Gate 3): TwitCasting settings link uses user_id and falls back to root URL', () => {
+  const htmlPath = path.join(__dirname, '..', 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.match(html, /id="sp-twitcasting-settings-link"[^>]*href="https:\/\/twitcasting\.tv\/"/);
+  assert.doesNotMatch(html, /href="https:\/\/twitcasting\.tv\/broadcastertool\.php"/);
+
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  const start = src.indexOf('function spRenderPlatformVisibility()');
+  const end = src.indexOf('function spSyncTemplateInputsFromState()');
+  assert.ok(start !== -1 && end > start, 'spRenderPlatformVisibility block not found');
+  const body = src.slice(start, end);
+  assert.match(body, /getElementById\('sp-twitcasting-settings-link'\)/);
+  assert.match(body, /sp\.platforms\?\.twitcasting\?\.user_id/);
+  assert.match(body, /https:\/\/twitcasting\.tv\/\$\{encodeURIComponent\(tcUserId\)\}\/broadcastertool/);
+  assert.match(body, /'https:\/\/twitcasting\.tv\/'/);
+});
+
+test('admin.js regression (PR #220 Gate 3): preset Twitch category button shows toast when unset', () => {
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  const idx = src.indexOf("getElementById('btn-sp-preset-use-current-tw')");
+  assert.ok(idx !== -1, 'btn-sp-preset-use-current-tw handler not found');
+  const block = src.slice(idx, idx + 350);
+  assert.match(block, /if\s*\(\s*!sp\.currentTwitchCategory\s*\)/);
+  assert.match(block, /showToast\('先に共通フォームでTwitchカテゴリを選択してください',\s*true\)/);
+});

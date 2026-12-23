@@ -23,7 +23,7 @@
   `data/` 配下（環境変数 `OBS_WIDGETS_DATA_DIR` で上書き可）に集約します。旧ルート直下のファイルや
   `certs/`・`logs/`・`PngTuber/images/` のみが存在する場合は初回に `data/` へ移行し、旧側は
   `.migrated` として退避して併存させません。更新時は `data/` を持ち運ぶことで設定を引き継げます。
-- 機密保護: `data/` 配下全体および設定ファイル（`twitch_config.json`、`youtube_api_client_secret.json`、
+- 機密保護: `data/` 配下全体および設定ファイル（`twitch_config.json`、`stream_prep.json`、`youtube_api_client_secret.json`、
   `youtube_api_state.json` および `.corrupt*` / `.tmp.*` / `.migrated*` 等）や証明書への直接 HTTP アクセスは
   `403 Forbidden` を返します。
 - 状態変更系 POST は、同一オリジン（localhost）または有効なウィジェットトークン（`X-Widget-Token`、`shared/api-token.js` の仕組み）を要求します。`Origin: null` およびトークンなしの越境 `Origin` からの状態変更 POST・認証必須 GET・機密情報（`obs_password` 等）の取得は `403` / 空値で遮断します。
@@ -55,6 +55,9 @@
 | `GET /api/youtube/live/streams` | 認可済みチャンネルの既存ストリーム一覧取得（`liveStreams.list?mine=true`、非秘密メタ情報のみ、`Origin` + `_can_write` 保護） |
 | `POST /api/youtube/live/stream` | 配信枠に紐づける既存ストリーム ID・タイトルの選択保存（`Origin` + `_can_write` 保護） |
 | `POST /api/youtube/live/broadcast` | YouTube 配信枠の作成 (`liveBroadcasts.insert`) ＆選択済み既存ストリームへの紐づけ (`liveBroadcasts.bind`)。任意 `categoryId` / `category_id` 指定時は `videos.list` → `videos.update` でカテゴリ設定し、カテゴリ設定失敗時は枠作成成功 (`200`) ＋トップレベル `warnings` を返却 |
+| `GET /api/stream-prep/state` | 配信準備ボード（`#stream-prep`）向け 3 社連携状態集約（外部 API 未呼出）と `data/stream_prep.json` 設定取得（`Origin` + `_can_write` 保護） |
+| `POST /api/stream-prep/config` | `data/stream_prep.json` へのストック（最大 20 件）・プラットフォーム別テンプレート・カテゴリ履歴の原子検証保存（`0o600`、`Origin` + `_can_write` 保護） |
+| `POST /api/stream-prep/apply` | 選択プラットフォームへの一括適用（Twitch タイトル/カテゴリ更新、YouTube 枠生成、ツイキャスは API 非対応のため展開文面返却・コピー支援専用）。部分失敗を許容しプラットフォーム別結果を返却（`Origin` + `_can_write` 保護） |
 | `GET /api/pngtuber/stream` | PNGTuber 向け音声レベルの SSE 配信 |
 | `GET /api/pngtuber/level` | PNGTuber 向け音声レベルの単発取得 |
 | `GET /api/pngtuber/config` | PNGTuber の解決済み設定（画像 URL・しきい値・瞬き設定） |

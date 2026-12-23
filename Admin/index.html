@@ -42,6 +42,7 @@
     <!-- メインナビゲーション -->
     <nav class="tab-bar" role="tablist" aria-label="管理画面セクション">
       <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="dashboard">ダッシュボード</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="stream-prep">配信準備</button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="integrations">外部連携</button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="styles">見た目設定</button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="ticker">お知らせバー</button>
@@ -622,10 +623,320 @@
         </div>
       </div>
     </section>
+
+    <!-- タブ 6: 配信準備補助ボード (Issue #191 Phase 1) -->
+    <section id="tab-stream-prep" class="tab-pane" hidden>
+      <div id="sp-load-error" class="alert alert-err sp-banner-row" role="alert" hidden>
+        <div>
+          <strong>配信準備ボードの読み込みに失敗しました</strong>
+          <p id="sp-load-error-detail"></p>
+        </div>
+        <button id="btn-sp-reload" type="button" class="btn btn-sm btn-secondary">再読込</button>
+      </div>
+
+      <div id="sp-corrupt-banner" class="alert alert-warn" role="status" hidden>
+        <strong>配信準備設定ファイルを初期状態で復帰しました</strong>
+        <p id="sp-corrupt-detail"></p>
+      </div>
+
+      <div id="sp-zero-linked-banner" class="alert alert-warn sp-banner-row" role="status" hidden>
+        <div>
+          <strong>連携済みの配信サービスがありません</strong>
+          <p>Twitch・YouTube Live・ツイキャスライブのいずれかを「外部連携」タブで連携すると、プレビューと一括適用が使えます（ストック・テンプレートの事前編集は可能です）。</p>
+        </div>
+        <button id="btn-sp-zero-goto-integrations" type="button" class="btn btn-sm btn-primary">外部連携タブへ</button>
+      </div>
+
+      <!-- 上部: 共通入力＆「タイトル＋カテゴリ」ストック -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>配信準備ボード（タイトル・カテゴリ・ストック）</h2>
+            <p class="hint">よく使う「タイトル＋カテゴリ」ストックを選んで微修正し、連携済みプラットフォームへまとめて適用します。</p>
+          </div>
+          <div class="inline-controls">
+            <button id="btn-sp-refresh" type="button" class="btn btn-sm btn-secondary">状態を再取得</button>
+            <button id="btn-sp-preset-new" type="button" class="btn btn-sm btn-primary">ストックを追加</button>
+          </div>
+        </div>
+
+        <div class="sp-section">
+          <div class="sp-section-head">
+            <strong>タイトル＋カテゴリ ストック</strong>
+            <span id="sp-preset-count" class="hint">0 / 20 件</span>
+          </div>
+          <div id="sp-preset-list" class="sp-preset-list"></div>
+          <p id="sp-preset-empty" class="hint">ストックはまだありません。「ストックを追加」からよく使う配信内容（5 件程度）を登録すると 1 クリックで呼び出せます。</p>
+        </div>
+
+        <!-- ストック追加・編集フォーム -->
+        <div id="sp-preset-editor" class="sp-preset-editor" hidden>
+          <div class="sp-section-head">
+            <strong id="sp-preset-editor-title">ストックを追加</strong>
+            <button id="btn-sp-preset-cancel" type="button" class="btn btn-sm btn-ghost">閉じる</button>
+          </div>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="sp-preset-label">ストック名（必須）</label>
+              <input id="sp-preset-label" type="text" maxlength="80" placeholder="例: スプラ3 練習">
+            </div>
+            <div class="field">
+              <label for="sp-preset-base-title">ベースタイトル</label>
+              <input id="sp-preset-base-title" type="text" maxlength="200" placeholder="例: バンカラマッチ練習">
+            </div>
+            <div class="field">
+              <label for="sp-preset-cat-label">共通カテゴリ表示名（<code>{category}</code> 用・任意）</label>
+              <input id="sp-preset-cat-label" type="text" maxlength="80" placeholder="例: スプラトゥーン3">
+            </div>
+            <div class="field">
+              <label for="sp-preset-yt-cat">YouTube カテゴリ（任意）</label>
+              <select id="sp-preset-yt-cat">
+                <option value="">（指定なし）</option>
+              </select>
+            </div>
+          </div>
+          <div class="sp-preset-tw-row">
+            <span class="hint">Twitch カテゴリ: <strong id="sp-preset-tw-cat-display">（未設定）</strong></span>
+            <div class="inline-controls">
+              <button id="btn-sp-preset-use-current-tw" type="button" class="btn btn-sm btn-secondary">現在選択中の Twitch カテゴリを反映</button>
+              <button id="btn-sp-preset-clear-tw" type="button" class="btn btn-sm btn-ghost">クリア</button>
+            </div>
+          </div>
+          <div class="sp-editor-actions">
+            <button id="btn-sp-preset-save" type="button" class="btn btn-primary">ストックを保存</button>
+            <button id="btn-sp-preset-delete" type="button" class="btn btn-danger" hidden>このストックを削除</button>
+          </div>
+        </div>
+
+        <hr class="sp-divider">
+
+        <!-- 共通入力フォーム -->
+        <div class="form-grid-2">
+          <div class="field sp-col-span-2">
+            <label for="sp-base-title">ベースタイトル（<code>{title}</code>）</label>
+            <input id="sp-base-title" type="text" maxlength="200" placeholder="例: バンカラマッチ練習">
+          </div>
+          <div class="field">
+            <label for="sp-category-label">カテゴリ表示名（<code>{category}</code>・任意）</label>
+            <input id="sp-category-label" type="text" maxlength="80" placeholder="未入力時は Twitch カテゴリ名 → YouTube カテゴリ名を使用">
+          </div>
+          <div class="field">
+            <label for="sp-end-time">終了予定時刻（<code>{end_time}</code>・任意）</label>
+            <div class="inline-controls">
+              <input id="sp-end-time" type="time">
+              <button id="btn-sp-clear-end-time" type="button" class="btn btn-sm btn-ghost">クリア</button>
+              <span class="hint"><code>{date}</code> = <strong id="sp-date-display"></strong></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Twitch カテゴリ選択（Twitch 連携時のみ表示） -->
+        <div id="sp-twitch-cat-group" class="sp-subbox" hidden>
+          <div class="sp-section-head">
+            <strong>Twitch カテゴリ設定</strong>
+            <span id="sp-tw-cat-selected" class="pill pill-muted">未選択</span>
+          </div>
+          <div class="inline-controls sp-cat-search-row">
+            <input id="sp-tw-cat-query" type="text" maxlength="100" placeholder="カテゴリを検索（例: Splatoon 3, Just Chatting）">
+            <button id="btn-sp-tw-cat-search" type="button" class="btn btn-sm btn-secondary">検索</button>
+            <button id="btn-sp-tw-cat-clear" type="button" class="btn btn-sm btn-ghost">選択解除</button>
+          </div>
+          <div id="sp-tw-cat-results" class="sp-chip-list" hidden></div>
+          <div id="sp-tw-recent-wrap" class="sp-recent-wrap" hidden>
+            <span class="hint">よく使うカテゴリ履歴:</span>
+            <div id="sp-tw-recent-cats" class="sp-chip-list"></div>
+          </div>
+        </div>
+
+        <!-- YouTube カテゴリ選択（YouTube 連携時のみ表示） -->
+        <div id="sp-youtube-cat-group" class="sp-subbox" hidden>
+          <div class="field">
+            <label for="sp-yt-category">YouTube カテゴリ（標準 14 種）</label>
+            <select id="sp-yt-category">
+              <option value="">（指定なし）</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- 中部: 連携済みプラットフォーム別プレビュー＆実行カード -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>プラットフォーム別テンプレート・プレビュー・適用</h2>
+            <p class="hint">使用可能なプレースホルダー: <code>{title}</code> <code>{category}</code> <code>{end_time}</code> <code>{date}</code>（1 パス単純置換）</p>
+          </div>
+          <button id="btn-sp-save-templates" type="button" class="btn btn-secondary">テンプレートを保存</button>
+        </div>
+
+        <!-- 0 連携時のテンプレート事前編集用（連携済みが 0 のときのみ表示） -->
+        <div id="sp-zero-templates-editor" class="sp-zero-templates" hidden>
+          <p class="hint">連携前でも各プラットフォームの既定テンプレートを編集・保存できます。</p>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="sp-zero-tpl-twitch">Twitch テンプレート</label>
+              <input id="sp-zero-tpl-twitch" type="text" maxlength="300" placeholder="{title}（{end_time}まで）">
+            </div>
+            <div class="field">
+              <label for="sp-zero-tpl-youtube">YouTube テンプレート</label>
+              <input id="sp-zero-tpl-youtube" type="text" maxlength="300" placeholder="【{category}】{title}">
+            </div>
+            <div class="field">
+              <label for="sp-zero-tpl-twitcasting">ツイキャス テンプレート</label>
+              <input id="sp-zero-tpl-twitcasting" type="text" maxlength="300" placeholder="{title} #{category}">
+            </div>
+          </div>
+        </div>
+
+        <div id="sp-platform-cards" class="sp-platform-grid">
+          <!-- Twitch カード -->
+          <article id="sp-card-twitch" class="sp-platform-card" hidden>
+            <div class="sp-platform-head">
+              <div class="sp-platform-title">
+                <label class="sp-check-label">
+                  <input id="sp-check-twitch" type="checkbox" checked>
+                  <strong>Twitch</strong>
+                </label>
+                <span class="pill pill-ok">API 更新対応</span>
+              </div>
+              <span id="sp-count-twitch" class="pill pill-muted">0 / 140</span>
+            </div>
+            <div class="field">
+              <label for="sp-tpl-twitch">Twitch テンプレート</label>
+              <input id="sp-tpl-twitch" type="text" maxlength="300" placeholder="例: {title}（{end_time}まで）">
+            </div>
+            <div class="sp-preview-box">
+              <span class="sp-preview-label">展開プレビュー</span>
+              <p id="sp-preview-twitch" class="sp-preview-text"></p>
+              <span id="sp-tw-card-cat" class="hint">カテゴリ: （変更なし）</span>
+            </div>
+            <div id="sp-msg-twitch" class="sp-msg-list" hidden></div>
+            <div id="sp-result-twitch" class="sp-result-box" hidden></div>
+            <div class="sp-card-actions">
+              <button id="btn-sp-retry-twitch" type="button" class="btn btn-sm btn-secondary" hidden>Twitch のみ再試行</button>
+              <button id="btn-sp-reauth-twitch" type="button" class="btn btn-sm btn-ghost" hidden>外部連携で再認可</button>
+            </div>
+          </article>
+
+          <!-- YouTube Live カード -->
+          <article id="sp-card-youtube" class="sp-platform-card" hidden>
+            <div class="sp-platform-head">
+              <div class="sp-platform-title">
+                <label class="sp-check-label">
+                  <input id="sp-check-youtube" type="checkbox" checked>
+                  <strong>YouTube Live</strong>
+                </label>
+                <span id="sp-yt-stream-badge" class="pill pill-muted">ストリーム確認中</span>
+              </div>
+              <span id="sp-count-youtube" class="pill pill-muted">0 / 100</span>
+            </div>
+
+            <div id="sp-yt-stream-warn" class="alert alert-warn sp-inline-alert" hidden>
+              <span>YouTube の配信ストリームが未選択です。「外部連携」タブでストリームを選択してから枠を作成してください。</span>
+              <button id="btn-sp-yt-goto-integrations" type="button" class="btn btn-sm btn-ghost">外部連携タブへ</button>
+            </div>
+
+            <div id="sp-yt-dup-warning" class="alert alert-warn sp-inline-alert" hidden>
+              <div>
+                <strong>枠作成済み（再実行すると新しい枠が作られます）</strong>
+                <p id="sp-yt-dup-detail" class="hint"></p>
+              </div>
+              <div class="inline-controls">
+                <a id="sp-yt-dup-link" class="btn btn-sm btn-ghost" href="#" target="_blank" rel="noopener" hidden>視聴ページ ↗</a>
+                <button id="btn-sp-yt-dup-copy" type="button" class="btn btn-sm btn-secondary">URL コピー</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="sp-tpl-youtube">YouTube テンプレート</label>
+              <input id="sp-tpl-youtube" type="text" maxlength="300" placeholder="例: 【{category}】{title}">
+            </div>
+            <div class="sp-preview-box">
+              <span class="sp-preview-label">展開プレビュー</span>
+              <p id="sp-preview-youtube" class="sp-preview-text"></p>
+              <span id="sp-yt-card-cat" class="hint">カテゴリ: （指定なし）</span>
+            </div>
+            <div id="sp-msg-youtube" class="sp-msg-list" hidden></div>
+
+            <div class="sp-yt-options">
+              <div class="field">
+                <label for="sp-yt-privacy">公開範囲</label>
+                <select id="sp-yt-privacy">
+                  <option value="public">公開 (public)</option>
+                  <option value="unlisted">限定公開 (unlisted)</option>
+                  <option value="private">非公開 (private)</option>
+                </select>
+              </div>
+              <details class="sp-desc-details">
+                <summary>概要欄（任意）</summary>
+                <textarea id="sp-yt-description" rows="3" maxlength="5000" placeholder="配信の概要欄（空欄可）"></textarea>
+              </details>
+            </div>
+
+            <div id="sp-result-youtube" class="sp-result-box" hidden></div>
+            <div class="sp-card-actions">
+              <button id="btn-sp-yt-create-single" type="button" class="btn btn-sm btn-secondary">YouTube 枠を単体作成</button>
+              <button id="btn-sp-retry-youtube" type="button" class="btn btn-sm btn-secondary" hidden>YouTube のみ再試行</button>
+              <button id="btn-sp-reauth-youtube" type="button" class="btn btn-sm btn-ghost" hidden>外部連携で再認可</button>
+            </div>
+          </article>
+
+          <!-- ツイキャスライブ カード -->
+          <article id="sp-card-twitcasting" class="sp-platform-card" hidden>
+            <div class="sp-platform-head">
+              <div class="sp-platform-title">
+                <strong>ツイキャスライブ</strong>
+                <span class="pill pill-accent">コピー支援</span>
+              </div>
+              <span id="sp-count-twitcasting" class="pill pill-muted">0 文字</span>
+            </div>
+
+            <div id="sp-tc-reauth-warning" class="alert alert-warn sp-inline-alert" hidden>
+              <span>ツイキャスのアクセストークンが期限切れです（コピー支援は引き続き利用できます）。</span>
+              <button id="btn-sp-tc-goto-integrations" type="button" class="btn btn-sm btn-ghost">外部連携タブへ</button>
+            </div>
+
+            <div class="field">
+              <label for="sp-tpl-twitcasting">ツイキャス テンプレート</label>
+              <input id="sp-tpl-twitcasting" type="text" maxlength="300" placeholder="例: {title} #{category}">
+            </div>
+            <div class="sp-preview-box">
+              <span class="sp-preview-label">展開プレビュー（コピー用）</span>
+              <p id="sp-preview-twitcasting" class="sp-preview-text"></p>
+              <span class="hint">※ ツイキャス API v2 にはタイトル・カテゴリ設定 API がないため、1 クリックコピーで貼り付けを支援します。</span>
+            </div>
+            <div id="sp-msg-twitcasting" class="sp-msg-list" hidden></div>
+            <div class="sp-card-actions">
+              <button id="btn-sp-tc-copy" type="button" class="btn btn-sm btn-primary">展開文面をコピー</button>
+              <a id="sp-twitcasting-settings-link" class="btn btn-sm btn-ghost" href="https://twitcasting.tv/" target="_blank" rel="noopener">ツイキャス配信設定 ↗</a>
+            </div>
+          </article>
+        </div>
+
+        <!-- 一括適用アクションバー -->
+        <div id="sp-batch-bar" class="sp-batch-bar">
+          <div class="inline-controls">
+            <button id="btn-sp-apply-all" type="button" class="btn btn-primary" disabled>まとめて適用</button>
+            <button id="btn-sp-retry-failed" type="button" class="btn btn-secondary" hidden>失敗分のみ再試行</button>
+          </div>
+          <span id="sp-batch-status" class="hint"></span>
+        </div>
+      </div>
+
+      <!-- 下部: 未連携サービスの控えめな案内 -->
+      <details id="sp-unlinked-notice" class="card sp-unlinked-notice" hidden>
+        <summary id="sp-unlinked-summary">未連携のサービスがあります</summary>
+        <div class="sp-unlinked-body">
+          <p id="sp-unlinked-detail" class="hint"></p>
+          <button id="btn-sp-goto-integrations" type="button" class="btn btn-sm btn-secondary">外部連携タブへ</button>
+        </div>
+      </details>
+    </section>
   </div>
 
   <script src="../shared/api-token.js"></script>
   <script src="../shared/widget-style.js"></script>
+  <script src="js/stream-prep-core.js"></script>
   <script src="js/admin.js"></script>
 </body>
 </html>
