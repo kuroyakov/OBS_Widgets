@@ -47,6 +47,7 @@ from .config import (
     BASE_DIR,
     SSL_CONTEXT,
     REQUIRED_SCOPES,
+    OPTIONAL_PINNED_COMMENT_SCOPES,
     CATEGORY_PRESETS,
     DEFAULT_COMMENT_VIEWER_SETTINGS,
     OBS_WS_UPSTREAM_HOST,
@@ -324,8 +325,12 @@ try:
     from .stream_prep import (
         StreamPrepValidationError as _StreamPrepValidationError,
         apply_stream_prep as _apply_stream_prep,
+        execute_pinned_comment_action as _execute_stream_prep_pinned_comment,
+        get_stream_prep_diagnostics as _get_stream_prep_diagnostics,
         get_stream_prep_state as _get_stream_prep_state,
         record_recent_category as _record_stream_prep_recent_category,
+        start_stream_prep_auto_pin as _start_stream_prep_auto_pin,
+        stop_stream_prep_auto_pin as _stop_stream_prep_auto_pin,
         update_stream_prep_config as _update_stream_prep_config,
     )
     _STREAM_PREP_ENABLED = True
@@ -338,8 +343,12 @@ except ImportError as e:
         )
     _StreamPrepValidationError = ValueError
     _apply_stream_prep = None
+    _execute_stream_prep_pinned_comment = None
+    _get_stream_prep_diagnostics = None
     _get_stream_prep_state = None
     _record_stream_prep_recent_category = None
+    _start_stream_prep_auto_pin = None
+    _stop_stream_prep_auto_pin = None
     _update_stream_prep_config = None
     _STREAM_PREP_ENABLED = False
 
@@ -435,6 +444,116 @@ _STATUS_VALIDATION_CACHE = {
     "channel_info": None,
     "broadcaster_id": "",
 }
+# /api/stream-prep/pinned-comment/auth-status 専用の短期キャッシュ（/api/status の channel_info を破壊しない）
+_PINNED_AUTH_CACHE = {
+    "key": None,
+    "expires_at": 0.0,
+    "token_info": None,
+}
+
+
+def _invalidate_twitch_status_cache():
+    """Twitch トークン・設定更新時に検証キャッシュを即時無効化する。"""
+    with _STATUS_VALIDATION_CACHE_LOCK:
+        _STATUS_VALIDATION_CACHE["expires_at"] = 0.0
+        _PINNED_AUTH_CACHE["expires_at"] = 0.0
+
+
+def _build_pinned_auth_response(token_info, *, cached):
+    valid = bool(token_info.get("valid")) if isinstance(token_info, dict) else False
+    if valid:
+        if isinstance(token_info.get("missing_optional_scopes"), list):
+            missing_opt = list(token_info["missing_optional_scopes"])
+        else:
+            scopes = token_info.get("scopes") or []
+            missing_opt = [s for s in OPTIONAL_PINNED_COMMENT_SCOPES if s not in scopes]
+        authorized = len(missing_opt) == 0
+        error_type = ""
+    else:
+        missing_opt = list(OPTIONAL_PINNED_COMMENT_SCOPES)
+        authorized = False
+        error_type = str(token_info.get("error_type") or "") if isinstance(token_info, dict) else ""
+        if not error_type and isinstance(token_info, dict) and not token_info.get("error"):
+            error_type = "auth_error"
+    return {
+        "status": "ok",
+        "linked": True,
+        "token_valid": valid,
+        "pinned_comment_authorized": authorized,
+        "missing_optional_scopes": missing_opt,
+        "optional_scopes": list(OPTIONAL_PINNED_COMMENT_SCOPES),
+        "error_type": error_type,
+        "cached": bool(cached),
+    }
+
+
+def _get_cached_pinned_auth_status(config):
+    """キャッシュが有効な場合のみ非秘密の固定コメント認可状態を返す（外部 API 未呼出）。"""
+    if not isinstance(config, dict) or not (config.get("client_id") and config.get("access_token")):
+        return None
+    cache_key = (
+        config.get("access_token", ""),
+        config.get("client_id", ""),
+        config.get("broadcaster_id", ""),
+        config.get("channel_name", ""),
+    )
+    now = time.monotonic()
+    with _STATUS_VALIDATION_CACHE_LOCK:
+        if (
+            _STATUS_VALIDATION_CACHE["key"] == cache_key
+            and now < _STATUS_VALIDATION_CACHE["expires_at"]
+            and _STATUS_VALIDATION_CACHE["token_info"] is not None
+        ):
+            return _build_pinned_auth_response(
+                copy.deepcopy(_STATUS_VALIDATION_CACHE["token_info"]),
+                cached=True,
+            )
+        if (
+            _PINNED_AUTH_CACHE["key"] == cache_key
+            and now < _PINNED_AUTH_CACHE["expires_at"]
+            and _PINNED_AUTH_CACHE["token_info"] is not None
+        ):
+            return _build_pinned_auth_response(
+                copy.deepcopy(_PINNED_AUTH_CACHE["token_info"]),
+                cached=True,
+            )
+    return None
+
+
+def _get_twitch_pinned_auth_status(force_refresh=False):
+    """固定コメント用の任意スコープ認可状態を取得する（_STATUS_VALIDATION_CACHE 優先参照）。"""
+    config = load_twitch_config()
+    linked = bool(config.get("client_id") and config.get("access_token"))
+    if not linked:
+        return {
+            "status": "ok",
+            "linked": False,
+            "token_valid": False,
+            "pinned_comment_authorized": False,
+            "missing_optional_scopes": list(OPTIONAL_PINNED_COMMENT_SCOPES),
+            "optional_scopes": list(OPTIONAL_PINNED_COMMENT_SCOPES),
+            "error_type": "",
+            "cached": False,
+        }
+
+    if not force_refresh:
+        cached_res = _get_cached_pinned_auth_status(config)
+        if cached_res is not None:
+            return cached_res
+
+    token_info = validate_twitch_token(config)
+    fresh_cfg = load_twitch_config()
+    cache_key = (
+        fresh_cfg.get("access_token", ""),
+        fresh_cfg.get("client_id", ""),
+        fresh_cfg.get("broadcaster_id", ""),
+        fresh_cfg.get("channel_name", ""),
+    )
+    with _STATUS_VALIDATION_CACHE_LOCK:
+        _PINNED_AUTH_CACHE["key"] = cache_key
+        _PINNED_AUTH_CACHE["expires_at"] = time.monotonic() + _STATUS_VALIDATION_CACHE_TTL_SEC
+        _PINNED_AUTH_CACHE["token_info"] = copy.deepcopy(token_info)
+    return _build_pinned_auth_response(token_info, cached=False)
 
 # --- 拡張ディレクトリ機構 (Issue #220 / #222) ---
 # 環境変数 OBS_WIDGETS_EXTENSIONS_DIR (絶対パス) が指定されていればそれを優先し、
@@ -718,6 +837,15 @@ def start_optional_modules():
                 f" (サーバー起動は継続します): {e}",
                 file=sys.stderr,
             )
+    if _STREAM_PREP_ENABLED and callable(_start_stream_prep_auto_pin):
+        try:
+            _start_stream_prep_auto_pin()
+        except Exception as e:
+            print(
+                f"[handler] 警告: stream_prep 自動固定コメントの起動に失敗しました"
+                f" (サーバー起動は継続します): {e}",
+                file=sys.stderr,
+            )
     if _AWAY_REACTORS_ENABLED and callable(_start_away_reactors):
         try:
             _start_away_reactors()
@@ -753,6 +881,11 @@ def stop_optional_modules():
     if _AWAY_STATE_ENABLED and callable(_shutdown_away_reactors):
         try:
             _shutdown_away_reactors()
+        except Exception:
+            pass
+    if _STREAM_PREP_ENABLED and callable(_stop_stream_prep_auto_pin):
+        try:
+            _stop_stream_prep_auto_pin()
         except Exception:
             pass
     if _OBS_HUB_ENABLED and callable(_stop_obs_hub):
@@ -2111,7 +2244,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
 
             redirect_uri = _oauth_redirect_uri(self.headers.get("Host"), self.server.server_port)
             response_type = "code" if config.get("client_secret", "").strip() else "token"
-            scope_str = " ".join(REQUIRED_SCOPES)
+            scope_str = " ".join(REQUIRED_SCOPES + OPTIONAL_PINNED_COMMENT_SCOPES)
             auth_params = urllib.parse.urlencode({
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
@@ -2180,6 +2313,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                             "access_token": t_data.get("access_token", ""),
                             "refresh_token": t_data.get("refresh_token", "")
                         }, raise_on_error=True)
+                        _invalidate_twitch_status_cache()
                         self.send_html("""
                         <html><body style="background:#111216;color:#10b981;font-family:sans-serif;padding:32px;text-align:center;">
                         <h2>✅ Twitch 全スコープ認可＆トークン保存が完了しました！</h2>
@@ -2448,7 +2582,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self._send_youtube_live_api_error(exc)
             return
 
-        # 6-C2. 配信準備補助ボード 状態取得 API (Issue #191 Phase 1, 厳格ガード)
+        # 6-C2. 配信準備補助ボード 状態取得 API (Issue #191 Phase 1/2, 厳格ガード)
         if parsed.path == "/api/stream-prep/state":
             if not _STREAM_PREP_ENABLED or _get_stream_prep_state is None:
                 self.send_json({"error": "Not Found"}, 404)
@@ -2460,6 +2594,33 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 print(f"[handler] /api/stream-prep/state failed: {exc}", file=sys.stderr)
                 self.send_json({"error": "配信準備ボードの状態取得に失敗しました。"}, 500)
+            return
+
+        if parsed.path == "/api/stream-prep/pinned-comment/auth-status":
+            if not _STREAM_PREP_ENABLED:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._require_strict_write_access():
+                return
+            try:
+                force_refresh = query.get("refresh", [""])[0].strip().lower() in ("1", "true", "yes")
+                self.send_json(_get_twitch_pinned_auth_status(force_refresh=force_refresh))
+            except Exception as exc:
+                print(f"[handler] /api/stream-prep/pinned-comment/auth-status failed: {exc}", file=sys.stderr)
+                self.send_json({"error": "固定コメント権限状態の確認に失敗しました。"}, 500)
+            return
+
+        if parsed.path == "/api/stream-prep/diagnostics":
+            if not _STREAM_PREP_ENABLED or _get_stream_prep_diagnostics is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._require_strict_write_access():
+                return
+            try:
+                self.send_json(_get_stream_prep_diagnostics())
+            except Exception as exc:
+                print(f"[handler] /api/stream-prep/diagnostics failed: {exc}", file=sys.stderr)
+                self.send_json({"error": "診断ログの取得に失敗しました。"}, 500)
             return
 
         # 6-D. ツイキャス（TwitCasting）コメントポーリング＆ OAuth 2.0 認可 (Issue #131)
@@ -4713,6 +4874,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/command",
             "/api/stream-prep/config",
             "/api/stream-prep/apply",
+            "/api/stream-prep/pinned-comment/send",
         )
         if parsed.path in state_changing_paths and self._is_null_origin():
             self.send_json({"error": "Forbidden"}, 403)
@@ -4762,6 +4924,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             "/api/comment-viewer/command",
             "/api/stream-prep/config",
             "/api/stream-prep/apply",
+            "/api/stream-prep/pinned-comment/send",
         ) and (not json_valid or not isinstance(req_data, dict)):
             self.send_json({"error": "Invalid JSON body"}, 400)
             return
@@ -5170,6 +5333,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 global _viewer_settings_seq
                 with _comment_viewer_status_lock:
                     _viewer_settings_seq += 1
+            if any(k in req_data for k in ("access_token", "refresh_token", "client_id", "broadcaster_id", "channel_name")):
+                _invalidate_twitch_status_cache()
             if "obs_ws_port" in req_data or "obs_password" in req_data:
                 _invalidate_obs_status_cache()
                 if _OBS_HUB_ENABLED and callable(_notify_obs_hub_config_changed):
@@ -5560,13 +5725,9 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Not Found"}, 404)
                 return
             try:
-                def _invalidate_tw_cache():
-                    with _STATUS_VALIDATION_CACHE_LOCK:
-                        _STATUS_VALIDATION_CACHE["expires_at"] = 0.0
-
                 result = _apply_stream_prep(
                     req_data,
-                    invalidate_twitch_status_cache=_invalidate_tw_cache,
+                    invalidate_twitch_status_cache=_invalidate_twitch_status_cache,
                 )
                 self.send_json(result)
             except _StreamPrepValidationError as exc:
@@ -5574,6 +5735,23 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 print(f"[handler] /api/stream-prep/apply failed: {exc}", file=sys.stderr)
                 self.send_json({"error": "配信準備の一括適用に失敗しました。"}, 500)
+            return
+
+        if parsed.path == "/api/stream-prep/pinned-comment/send":
+            if not _STREAM_PREP_ENABLED or _execute_stream_prep_pinned_comment is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            try:
+                result = _execute_stream_prep_pinned_comment(
+                    req_data,
+                    scope_checker=lambda: _get_cached_pinned_auth_status(load_twitch_config()),
+                )
+                self.send_json(result)
+            except _StreamPrepValidationError as exc:
+                self.send_json({"error": str(exc)}, 400)
+            except Exception as exc:
+                print(f"[handler] /api/stream-prep/pinned-comment/send failed: {exc}", file=sys.stderr)
+                self.send_json({"error": "固定コメントの送信に失敗しました。"}, 500)
             return
 
         # 6-C. ミニドック用：周辺アプリの一括起動・一括終了・個別起動/停止

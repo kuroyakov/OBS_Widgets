@@ -17,6 +17,7 @@ import urllib.parse
 from .config import (
     SSL_CONTEXT,
     REQUIRED_SCOPES,
+    OPTIONAL_PINNED_COMMENT_SCOPES,
     load_twitch_config,
     save_twitch_config
 )
@@ -28,7 +29,13 @@ def validate_twitch_token(config=None, _retry_on_auth_fail=True):
         config = load_twitch_config()
     access_token = config.get("access_token", "").strip().replace("oauth:", "")
     if not access_token:
-        return {"valid": False, "scopes": [], "missing_scopes": REQUIRED_SCOPES}
+        return {
+            "valid": False,
+            "scopes": [],
+            "missing_scopes": REQUIRED_SCOPES,
+            "missing_optional_scopes": list(OPTIONAL_PINNED_COMMENT_SCOPES),
+            "pinned_comment_authorized": False,
+        }
 
     req = urllib.request.Request(
         "https://id.twitch.tv/oauth2/validate",
@@ -40,6 +47,7 @@ def validate_twitch_token(config=None, _retry_on_auth_fail=True):
             data = json.loads(resp.read().decode("utf-8"))
             scopes = data.get("scopes") or []
             missing = [s for s in REQUIRED_SCOPES if s not in scopes]
+            missing_optional = [s for s in OPTIONAL_PINNED_COMMENT_SCOPES if s not in scopes]
             return {
                 "valid": True,
                 "client_id": data.get("client_id", ""),
@@ -47,6 +55,8 @@ def validate_twitch_token(config=None, _retry_on_auth_fail=True):
                 "user_id": data.get("user_id", ""),
                 "scopes": scopes,
                 "missing_scopes": missing,
+                "missing_optional_scopes": missing_optional,
+                "pinned_comment_authorized": len(missing_optional) == 0,
                 "expires_in": data.get("expires_in", 0)
             }
     except urllib.error.HTTPError as e:
@@ -61,6 +71,8 @@ def validate_twitch_token(config=None, _retry_on_auth_fail=True):
                 "status_code": int(e.code),
                 "scopes": [],
                 "missing_scopes": REQUIRED_SCOPES,
+                "missing_optional_scopes": list(OPTIONAL_PINNED_COMMENT_SCOPES),
+                "pinned_comment_authorized": False,
             }
         return {
             "valid": False,
@@ -68,6 +80,8 @@ def validate_twitch_token(config=None, _retry_on_auth_fail=True):
             "status_code": 401,
             "scopes": [],
             "missing_scopes": REQUIRED_SCOPES,
+            "missing_optional_scopes": list(OPTIONAL_PINNED_COMMENT_SCOPES),
+            "pinned_comment_authorized": False,
         }
     except Exception as e:
         return {
@@ -76,6 +90,8 @@ def validate_twitch_token(config=None, _retry_on_auth_fail=True):
             "error_type": "network_error",
             "scopes": [],
             "missing_scopes": REQUIRED_SCOPES,
+            "missing_optional_scopes": list(OPTIONAL_PINNED_COMMENT_SCOPES),
+            "pinned_comment_authorized": False,
         }
 
 
@@ -310,6 +326,72 @@ def get_broadcaster_id_by_login(login_name, config):
     if code == 200 and data.get("data") and len(data["data"]) > 0:
         return data["data"][0]["id"]
     return None
+
+
+def send_twitch_chat_message(broadcaster_id, sender_id, message, config=None, twitch_req_fn=None):
+    """Twitch Helix POST /helix/chat/messages でチャットメッセージを投稿する。
+
+    注意: pin: true は常に 20 分固定（無期限不可）のため使用せず、投稿のみを行う。
+    呼び出し元で data[0].is_sent を検証した上で pin_twitch_chat_message() を実行すること。
+    """
+    b_id = str(broadcaster_id or "").strip()
+    s_id = str(sender_id or "").strip()
+    if not b_id or not s_id:
+        return {"error": "broadcaster_id と sender_id を指定してください。"}, 400
+    if not isinstance(message, str) or not message.strip():
+        return {"error": "message を指定してください。"}, 400
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in message):
+        return {"error": "message に改行や制御文字は使用できません。"}, 400
+    cleaned = message.strip()
+    if len(cleaned) > 500:
+        return {"error": "message は 500 文字以内で指定してください。"}, 400
+
+    req_fn = twitch_req_fn or twitch_request
+    payload = {
+        "broadcaster_id": b_id,
+        "sender_id": s_id,
+        "message": cleaned,
+    }
+    return req_fn("chat/messages", method="POST", body=payload, config=config)
+
+
+def pin_twitch_chat_message(broadcaster_id, moderator_id, message_id, config=None, twitch_req_fn=None):
+    """Twitch Helix PUT /helix/chat/pins で既存メッセージを無期限ピン留めする。
+
+    duration_seconds は省略し、配信終了までピン留めを維持する。
+    """
+    b_id = str(broadcaster_id or "").strip()
+    m_id = str(moderator_id or "").strip()
+    msg_id = str(message_id or "").strip()
+    if not b_id or not m_id or not msg_id:
+        return {"error": "broadcaster_id, moderator_id, message_id を指定してください。"}, 400
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in (b_id + m_id + msg_id)):
+        return {"error": "パラメータに制御文字は使用できません。"}, 400
+
+    req_fn = twitch_req_fn or twitch_request
+    params = urllib.parse.urlencode({
+        "broadcaster_id": b_id,
+        "moderator_id": m_id,
+        "message_id": msg_id,
+    })
+    return req_fn(f"chat/pins?{params}", method="PUT", body=None, config=config)
+
+
+def get_twitch_pinned_message(broadcaster_id, moderator_id, config=None, twitch_req_fn=None):
+    """Twitch Helix GET /helix/chat/pins で現在ピン留め中のメッセージを取得する。"""
+    b_id = str(broadcaster_id or "").strip()
+    m_id = str(moderator_id or "").strip()
+    if not b_id or not m_id:
+        return {"error": "broadcaster_id と moderator_id を指定してください。"}, 400
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in (b_id + m_id)):
+        return {"error": "パラメータに制御文字は使用できません。"}, 400
+
+    req_fn = twitch_req_fn or twitch_request
+    params = urllib.parse.urlencode({
+        "broadcaster_id": b_id,
+        "moderator_id": m_id,
+    })
+    return req_fn(f"chat/pins?{params}", method="GET", body=None, config=config)
 
 
 def search_twitch_categories(query, first=20, config=None):
