@@ -551,7 +551,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "Admin/index.html"
+          "value": "Admin/index.html, Admin/js/admin.js"
         }
       ]
     },
