@@ -84,6 +84,7 @@ PACKAGES = {
             "ChatCanvas/test/",
             "CommentViewer/test/",
             "Ticker/test/",
+            "jimakuChan-auto-lang/test/",
             "shared/test/",
         ],
         "extra": [

@@ -3,7 +3,7 @@
  * 音声認識字幕ちゃん (https://sayonari.github.io/jimakuChan/v2/ 等) 上で動作するコンテンツスクリプト。
  * - page_bridge.js (MAIN world) をページ開始時に注入し、翻訳リクエスト・言語切替・確定発話のみを中継
  * - サーバーへの HTTP 通信は background.js (MV3 Service Worker) 経由で X-Widget-Token を付与して実行
- * - OBS WebSocket (ws://localhost:4455) ブリッジを Isolated World 内で維持し、obs_password / api_token をページへ露出させない
+ * - OBS WebSocket (ws://localhost:<obs_ws_port>) ブリッジを Isolated World 内で維持し、obs_password / api_token をページへ露出させない
  * - 【重要】字幕ちゃんの音声認識セッションをリセットさせないよう、実際に翻訳言語が変化した瞬間だけ DOM 変更イベントを送出する
  */
 (() => {
@@ -14,7 +14,8 @@
     return;
   }
 
-  const OBS_WS_URL = 'ws://localhost:4455';
+  const DEFAULT_OBS_WS_PORT = 4455;
+  const OBS_WS_AUTH_FAILED_CLOSE_CODE = 4009;
   const FIVE_MIN_MS = 5 * 60 * 1000;
   const ALLOWED_ORIGINS = new Set([
     'https://sayonari.github.io',
@@ -31,11 +32,17 @@
       const isTokenVerifiedPost =
         method === 'POST' &&
         (path === '/api/subtitle/lang' || path === '/api/voice-command/utterance');
+      const isRedactedObsConfig =
+        method === 'GET' &&
+        path === '/api/config' &&
+        Boolean(res.data && res.data.obs_password === '' && res.data.obs_password_configured === true);
       const isTokenVerifiedConfig =
         method === 'GET' &&
         path === '/api/config' &&
         Boolean(res.data && typeof res.data.obs_password === 'string' && res.data.obs_password.length > 0);
-      if (isTokenVerifiedPost || isTokenVerifiedConfig) {
+      if (isRedactedObsConfig) {
+        authErrorHint = '要トークン設定';
+      } else if (isTokenVerifiedPost || isTokenVerifiedConfig) {
         authErrorHint = '';
       }
     } else if (res.errorType === 'no_token' || res.errorType === 'unauthorized') {
@@ -117,6 +124,7 @@
   };
   let lastAppliedLangToPage = 'en';
   let authErrorHint = '';
+  let obsWsErrorHint = '';
 
   // 2. 右下ステータスバッジUI（クリックで手動英語リセットも可能）
   let badge = null;
@@ -198,7 +206,8 @@
     const cleanCode = langCode || 'en';
     const jaName = LANG_NAMES_JA[cleanCode] || LANG_NAMES_JA[cleanCode.split('-')[0]] || cleanCode.toUpperCase();
     const isSwitched = remainingSec > 0 && cleanCode.toLowerCase() !== 'en';
-    const suffix = authErrorHint ? ` (${authErrorHint})` : '';
+    const hint = authErrorHint || obsWsErrorHint;
+    const suffix = hint ? ` (${hint})` : '';
 
     if (isSwitched) {
       badge.style.borderColor = '#38bdf8';
@@ -206,7 +215,7 @@
       dotEl.style.background = '#38bdf8';
       dotEl.style.boxShadow = '0 0 8px #38bdf8';
       textEl.textContent = `🌐 自動翻訳切替中: ${jaName} (${cleanCode.toUpperCase()}) ⏱ ${formatMmSs(remainingSec)}${suffix}`;
-    } else if (authErrorHint) {
+    } else if (hint) {
       badge.style.borderColor = '#f59e0b';
       badge.style.background = 'rgba(17, 18, 24, 0.92)';
       dotEl.style.background = '#f59e0b';
@@ -274,16 +283,103 @@
    * OBS WebSocket ブリッジ (Isolated World 内で完結、ページへ秘密を露出しない)
    * ======================================================== */
   const processedReqIds = new Set();
+  let obsWsPort = DEFAULT_OBS_WS_PORT;
   let obsWsPass = '';
   let bridgeObsWs = null;
   let bridgeObsAuthenticated = false;
   let bridgeReconnectTimer = null;
+  let obsConnectEpoch = 0;
+  let lastObsConfigLogKey = '';
+  let lastObsWsLogKey = '';
 
-  async function fetchObsPasswordFromBackground() {
-    const res = await bgRequest('GET', '/api/config');
-    if (res.ok && res.data && typeof res.data.obs_password === 'string') {
-      obsWsPass = res.data.obs_password;
+  function setObsWsErrorHint(nextHint) {
+    if (obsWsErrorHint === nextHint) return;
+    obsWsErrorHint = nextHint;
+    tickLocalCountdown();
+  }
+
+  function logObsBridgeConfigWarn(key, message, meta) {
+    if (lastObsConfigLogKey === key) return;
+    lastObsConfigLogKey = key;
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn(message, meta || {});
     }
+  }
+
+  function logObsBridgeWsWarn(key, message, meta) {
+    if (lastObsWsLogKey === key) return;
+    lastObsWsLogKey = key;
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn(message, meta || {});
+    }
+  }
+
+  function logObsBridgeInfo(message, meta) {
+    if (typeof console !== 'undefined' && typeof console.info === 'function') {
+      console.info(message, meta || {});
+    }
+  }
+
+  function clearBridgeReconnectTimer() {
+    if (bridgeReconnectTimer) {
+      clearTimeout(bridgeReconnectTimer);
+      bridgeReconnectTimer = null;
+    }
+  }
+
+  function scheduleBridgeReconnect(delayMs = 5000) {
+    clearBridgeReconnectTimer();
+    bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, delayMs);
+  }
+
+  async function fetchObsConfigFromBackground() {
+    const res = await bgRequest('GET', '/api/config');
+    if (!res || !res.ok || !res.data || typeof res.data !== 'object') {
+      const errorType = res && typeof res.errorType === 'string' ? res.errorType : 'unknown';
+      const status = res && typeof res.status === 'number' ? res.status : 0;
+      logObsBridgeConfigWarn(
+        `config_fetch_failed:${errorType}:${status}`,
+        '[jimakuChan OBS WS] /api/config fetch failed; keeping cached settings',
+        { status, errorType }
+      );
+      return false;
+    }
+
+    const rawPass = res.data.obs_password;
+    const passConfigured = res.data.obs_password_configured;
+    const isRedactedConfig = rawPass === '' && passConfigured === true;
+    if (isRedactedConfig) {
+      logObsBridgeConfigWarn(
+        'config_password_redacted',
+        '[jimakuChan OBS WS] /api/config omitted obs_password (token missing or invalid); keeping cached settings',
+        { port: obsWsPort }
+      );
+      return false;
+    }
+
+    let portValid = true;
+    if (Object.prototype.hasOwnProperty.call(res.data, 'obs_ws_port') && res.data.obs_ws_port !== undefined) {
+      const rawPort = res.data.obs_ws_port;
+      if (typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535) {
+        obsWsPort = rawPort;
+      } else {
+        portValid = false;
+        logObsBridgeConfigWarn(
+          `invalid_port:${typeof rawPort}`,
+          '[jimakuChan OBS WS] Invalid obs_ws_port received; keeping current port',
+          { port: obsWsPort, receivedType: typeof rawPort }
+        );
+      }
+    }
+
+    if (typeof rawPass === 'string' && (rawPass.length > 0 || passConfigured === false)) {
+      obsWsPass = rawPass;
+    }
+
+    if (portValid) {
+      lastObsConfigLogKey = '';
+    }
+    return true;
   }
 
   function sendObsBroadcastCustomEvent(eventData) {
@@ -356,13 +452,9 @@
   }
 
   async function connectDedicatedObsBridge() {
-    if (!obsWsPass) {
-      await fetchObsPasswordFromBackground();
-    }
-    if (bridgeReconnectTimer) {
-      clearTimeout(bridgeReconnectTimer);
-      bridgeReconnectTimer = null;
-    }
+    const myEpoch = ++obsConnectEpoch;
+    clearBridgeReconnectTimer();
+
     if (bridgeObsWs) {
       const prevWs = bridgeObsWs;
       bridgeObsWs = null;
@@ -370,13 +462,22 @@
       try { prevWs.close(); } catch (e) {}
     }
 
+    await fetchObsConfigFromBackground();
+    if (myEpoch !== obsConnectEpoch) {
+      return;
+    }
+
+    const targetPort = obsWsPort;
+    const targetUrl = `ws://localhost:${targetPort}`;
+    const connectPassword = obsWsPass;
+
     try {
-      const ws = new WebSocket(OBS_WS_URL);
+      const ws = new WebSocket(targetUrl);
       bridgeObsWs = ws;
       bridgeObsAuthenticated = false;
 
       ws.addEventListener('message', async (ev) => {
-        if (bridgeObsWs !== ws) return;
+        if (bridgeObsWs !== ws || myEpoch !== obsConnectEpoch) return;
         try {
           const packet = JSON.parse(ev.data);
           if (!packet) return;
@@ -384,8 +485,23 @@
           if (packet.op === 0 && packet.d) {
             let authString = undefined;
             if (packet.d.authentication && packet.d.authentication.challenge && packet.d.authentication.salt) {
-              const secret = await sha256Base64(obsWsPass + packet.d.authentication.salt);
-              authString = await sha256Base64(secret + packet.d.authentication.challenge);
+              try {
+                const secret = await sha256Base64(connectPassword + packet.d.authentication.salt);
+                authString = await sha256Base64(secret + packet.d.authentication.challenge);
+              } catch (e) {
+                logObsBridgeWsWarn(
+                  `auth_hash_error:${targetPort}`,
+                  '[jimakuChan OBS WS] Failed to compute authentication digest; closing socket to retry',
+                  { port: targetPort }
+                );
+                if (bridgeObsWs === ws && myEpoch === obsConnectEpoch) {
+                  try { ws.close(); } catch (closeErr) {}
+                }
+                return;
+              }
+              if (bridgeObsWs !== ws || myEpoch !== obsConnectEpoch || ws.readyState !== WebSocket.OPEN) {
+                return;
+              }
             }
             const identifyPayload = {
               op: 1,
@@ -397,24 +513,59 @@
             ws.send(JSON.stringify(identifyPayload));
           } else if (packet.op === 2) {
             bridgeObsAuthenticated = true;
+            setObsWsErrorHint('');
+            if (lastObsWsLogKey) {
+              lastObsWsLogKey = '';
+              logObsBridgeInfo('[jimakuChan OBS WS] Connected and authenticated', { port: targetPort });
+            }
           } else if (packet.op === 5 && packet.d && packet.d.eventType === 'CustomEvent') {
             handleIncomingObsCustomEvent(packet.d.eventData);
           }
-        } catch (e) {}
+        } catch (e) {
+          logObsBridgeWsWarn(
+            `message_error:${targetPort}`,
+            '[jimakuChan OBS WS] Failed to handle WebSocket message',
+            { port: targetPort }
+          );
+        }
       });
 
-      ws.addEventListener('close', () => {
-        if (bridgeObsWs !== ws) return;
+      ws.addEventListener('close', (ev) => {
+        if (bridgeObsWs !== ws || myEpoch !== obsConnectEpoch) return;
         bridgeObsWs = null;
         bridgeObsAuthenticated = false;
-        bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, 5000);
+        const closeCode = ev && typeof ev.code === 'number' ? ev.code : 0;
+        if (closeCode === OBS_WS_AUTH_FAILED_CLOSE_CODE) {
+          obsWsPass = '';
+          setObsWsErrorHint('OBS認証失敗');
+          logObsBridgeWsWarn(
+            `close:${closeCode}:${targetPort}`,
+            '[jimakuChan OBS WS] Authentication failed (close code 4009); will refetch config and retry',
+            { port: targetPort, code: closeCode }
+          );
+        } else {
+          logObsBridgeWsWarn(
+            `close:${closeCode}:${targetPort}`,
+            '[jimakuChan OBS WS] Connection closed; will refetch config and retry',
+            { port: targetPort, code: closeCode }
+          );
+        }
+        scheduleBridgeReconnect(5000);
       });
 
       ws.addEventListener('error', () => {
+        if (bridgeObsWs !== ws || myEpoch !== obsConnectEpoch) return;
         try { ws.close(); } catch (e) {}
       });
     } catch (e) {
-      bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, 6000);
+      bridgeObsWs = null;
+      bridgeObsAuthenticated = false;
+      logObsBridgeWsWarn(
+        `connect_error:${targetPort}`,
+        '[jimakuChan OBS WS] Failed to open WebSocket connection; will retry',
+        { port: targetPort }
+      );
+      scheduleBridgeReconnect(6000);
     }
   }
 
@@ -422,6 +573,12 @@
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName === 'local' && (changes.serverPort || changes.apiToken)) {
         obsWsPass = '';
+        if (changes.serverPort) {
+          obsWsPort = DEFAULT_OBS_WS_PORT;
+        }
+        lastObsConfigLogKey = '';
+        lastObsWsLogKey = '';
+        setObsWsErrorHint('');
         syncServerSubtitleLang();
         connectDedicatedObsBridge();
       }
