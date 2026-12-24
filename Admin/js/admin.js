@@ -1050,7 +1050,11 @@
   async function refreshDashboardConfig() {
     if (state.serverUnavailable || !state.config || typeof state.config !== 'object') {
       state.dashboardRefreshEpoch += 1;
-      await loadInitialConfig();
+      await loadInitialConfig({
+        forceObsStatus: true,
+        applyHash: false,
+        preserveUnsavedDrafts: true,
+      });
       return false;
     }
     const myEpoch = ++state.dashboardRefreshEpoch;
@@ -1069,7 +1073,11 @@
       );
       if (wasCorrupt && !isCorrupt) {
         state.dashboardRefreshEpoch += 1;
-        await loadInitialConfig();
+        await loadInitialConfig({
+          forceObsStatus: true,
+          applyHash: false,
+          preserveUnsavedDrafts: true,
+        });
         return false;
       }
       state.config.configured_widgets = cfg.configured_widgets;
@@ -2638,7 +2646,10 @@
     });
 
     document.getElementById('btn-obs-status-refresh').addEventListener('click', async () => {
-      if (state.serverUnavailable) {
+      const isCorrupt = Boolean(
+        state.config && state.config.config_status && state.config.config_status.status === 'corrupt'
+      );
+      if (state.serverUnavailable || isCorrupt) {
         const btn = document.getElementById('btn-obs-status-refresh');
         state.obsStatusRefreshCount += 1;
         if (btn) btn.disabled = true;

@@ -2901,6 +2901,42 @@ await flush();
 assert.strictEqual(sbC.byId['config-error-banner'].hidden, true);
 assert.strictEqual(sbC.byId['btn-common-obs-names-save'].disabled, false);
 assert.ok(sbC.byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
+
+// Part D: ST-2 corrupt -> repair -> #btn-obs-status-refresh recovers without reload or token apply
+let cfgModeD = 'corrupt';
+const obsUrlsD = [];
+const sbD = makeSandbox(async (url) => {
+  if (url.startsWith('/api/obs/status')) {
+    obsUrlsD.push(url);
+    return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  }
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  if (cfgModeD === 'corrupt') {
+    return { ok: true, status: 200, json: async () => defaultCfg({ config_status: { status: 'corrupt', error: 'corrupt on load' } }) };
+  }
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(backCfg)) };
+}, { hash: '#integrations' });
+vm.runInNewContext(code, sbD, { filename: jsPath });
+await flush();
+assert.strictEqual(sbD.byId['config-error-banner'].hidden, false);
+assert.strictEqual(sbD.byId['config-error-detail'].textContent, 'corrupt on load');
+assert.ok(sbD.byId['obs-status-badge'].textContent.includes('設定破損'));
+assert.strictEqual(sbD.byId['btn-common-obs-names-save'].disabled, true);
+assert.strictEqual(obsUrlsD.length, 0, 'corrupt initial load must not probe OBS status');
+
+// Switch away from #integrations before repairing and clicking refresh
+const commonTabBtnD = sbD.document.querySelectorAll('.tab-btn').find((b) => b.dataset.tab === 'common');
+commonTabBtnD.click();
+cfgModeD = 'repaired';
+sbD.byId['btn-obs-status-refresh'].click();
+await flush();
+assert.strictEqual(sbD.byId['config-error-banner'].hidden, true, 'refresh after repair must hide corrupt banner');
+assert.strictEqual(sbD.byId['btn-common-obs-names-save'].disabled, false, 'refresh after repair must re-enable save button');
+assert.strictEqual(sbD.byId['btn-obs-status-refresh'].disabled, false);
+assert.ok(sbD.byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
+assert.strictEqual(obsUrlsD[obsUrlsD.length - 1], '/api/obs/status?force=1');
+assert.strictEqual(sbD.byId['common-obs-audio-desktop'].value, 'BackDesktop');
+assert.strictEqual(sbD.byId['tab-common'].hidden, false, 'corrupt refresh recovery must not force-switch to URL hash tab');
 """)
 
 
