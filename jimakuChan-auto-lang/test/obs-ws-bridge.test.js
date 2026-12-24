@@ -578,7 +578,7 @@ test('T1 / ST-3: epoch guard drops stale connectDedicatedObsBridge and stale op=
   assert.equal(MockWebSocket.instances.length, 1);
   assert.equal(MockWebSocket.instances[0].url, 'ws://localhost:4462');
 
-  // Now resolve older stale call -> must NOT close or replace newer socket
+  // Now resolve older stale call -> must NOT close or replace newer socket or overwrite cached port/password
   resolvers[0]({
     ok: true,
     status: 200,
@@ -589,10 +589,55 @@ test('T1 / ST-3: epoch guard drops stale connectDedicatedObsBridge and stale op=
   assert.equal(MockWebSocket.instances.length, 1);
   assert.equal(MockWebSocket.instances[0].closed, false);
 
+  // Reconnect with transient /api/config failure must still use cached 4462 / 'new-pw'
+  h.setConfigHandler(() => ({ ok: false, status: 500, errorType: 'http_error', data: null }));
+  MockWebSocket.instances[0].emit('close', { code: 1006 });
+  await h.runNextTimer(5000);
+  assert.equal(MockWebSocket.instances.length, 2);
+  const wsCached = MockWebSocket.instances[1];
+  assert.equal(wsCached.url, 'ws://localhost:4462', 'stale response must not overwrite cached obsWsPort');
+  wsCached.emit('message', {
+    data: JSON.stringify({ op: 0, d: { authentication: { salt: 'sc', challenge: 'cc' } } }),
+  });
+  await flushMicrotasks();
+  assert.equal(
+    wsCached.sent[0].d.authentication,
+    expectedObsAuth('new-pw', 'sc', 'cc'),
+    'stale response must not overwrite cached obsWsPass'
+  );
+
+  // Stale redacted /api/config response must NOT overwrite authErrorHint or log warnings
+  const raceResolvers = [];
+  h.setConfigHandler(() => new Promise((resolve) => {
+    raceResolvers.push(resolve);
+  }));
+  const warningsBeforeStaleRedacted = h.warnings.length;
+  await h.triggerStorageChange({ apiToken: { oldValue: 'new-tok', newValue: 'tok-3' } });
+  assert.equal(raceResolvers.length, 1);
+  await h.triggerStorageChange({ apiToken: { oldValue: 'tok-3', newValue: 'tok-4' } });
+  assert.equal(raceResolvers.length, 2);
+  raceResolvers[1]({
+    ok: true,
+    status: 200,
+    errorType: null,
+    data: { obs_ws_port: 4462, obs_password: 'new-pw', obs_password_configured: true },
+  });
+  await flushMicrotasks();
+  assert.equal(h.getBadge().text.includes('要トークン設定'), false);
+  raceResolvers[0]({
+    ok: true,
+    status: 200,
+    errorType: null,
+    data: { obs_ws_port: 5555, obs_password: '', obs_password_configured: true },
+  });
+  await flushMicrotasks();
+  assert.equal(h.getBadge().text.includes('要トークン設定'), false, 'stale redacted response must not overwrite authErrorHint');
+  assert.equal(h.warnings.length, warningsBeforeStaleRedacted, 'stale redacted response must not log warnings');
+
   // Also test stale op === 0 digest resolution race
   let resolveDigest;
   h.setDigestHandler(() => new Promise((resolve) => { resolveDigest = resolve; }));
-  const wsActive = MockWebSocket.instances[0];
+  const wsActive = MockWebSocket.instances[MockWebSocket.instances.length - 1];
   wsActive.emit('message', {
     data: JSON.stringify({ op: 0, d: { authentication: { salt: 's', challenge: 'c' } } }),
   });
@@ -614,7 +659,7 @@ test('T1 / ST-3: epoch guard drops stale connectDedicatedObsBridge and stale op=
   resolveDigest(fakeBuf);
   await flushMicrotasks();
   assert.equal(wsActive.sent.length, 0);
-  assert.equal(MockWebSocket.instances[1].url, 'ws://localhost:4463');
+  assert.equal(MockWebSocket.instances[MockWebSocket.instances.length - 1].url, 'ws://localhost:4463');
 });
 
 test('T4: WebSocket constructor error and sha256 failure fall back to reconnect timer without crashing', async () => {

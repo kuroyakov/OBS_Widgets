@@ -55,7 +55,8 @@
     }
   }
 
-  function bgRequest(method, path, bodyObj) {
+  function bgRequest(method, path, bodyObj, options) {
+    const shouldUpdateAuthHint = !(options && options.skipAuthHintUpdate);
     return new Promise((resolve) => {
       try {
         if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
@@ -76,7 +77,9 @@
             return;
           }
           const resolved = response || { ok: false, status: 0, errorType: 'empty_response', data: null };
-          updateAuthErrorHintForResponse(method, path, resolved);
+          if (shouldUpdateAuthHint) {
+            updateAuthErrorHintForResponse(method, path, resolved);
+          }
           resolve(resolved);
         });
       } catch (e) {
@@ -332,8 +335,12 @@
     bridgeReconnectTimer = setTimeout(connectDedicatedObsBridge, delayMs);
   }
 
-  async function fetchObsConfigFromBackground() {
-    const res = await bgRequest('GET', '/api/config');
+  async function fetchObsConfigFromBackground(expectedEpoch) {
+    const res = await bgRequest('GET', '/api/config', undefined, { skipAuthHintUpdate: true });
+    if (expectedEpoch !== undefined && expectedEpoch !== obsConnectEpoch) {
+      return false;
+    }
+    updateAuthErrorHintForResponse('GET', '/api/config', res);
     if (!res || !res.ok || !res.data || typeof res.data !== 'object') {
       const errorType = res && typeof res.errorType === 'string' ? res.errorType : 'unknown';
       const status = res && typeof res.status === 'number' ? res.status : 0;
@@ -462,7 +469,7 @@
       try { prevWs.close(); } catch (e) {}
     }
 
-    await fetchObsConfigFromBackground();
+    await fetchObsConfigFromBackground(myEpoch);
     if (myEpoch !== obsConnectEpoch) {
       return;
     }
