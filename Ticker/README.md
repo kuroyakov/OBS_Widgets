@@ -4,26 +4,25 @@ OBS の配信画面上部・下部にお知らせテキストをシームレス�
 
 ## 動作前提・構成イメージ
 
-- **必須環境**: OBS Studio
-- **Python サーバー**: 不要（単体で動作します）
-- **OBS WebSocket（任意）**: シーン連動の定型文切替や、外部操作ページからのリアルタイム更新を使う場合に有効化
+- **必須環境**: OBS Studio ＋ ローカル統合サーバー（統合パッケージの Lua ランチャーまたは `python3 server.py`）
+- **OBS WebSocket（任意）**: シーン連動の定型文切替や、外部操作ページからのリアルタイム更新を使う場合に有効化（サーバー側 OBS Hub 経由で連携）
 
 ```mermaid
 flowchart LR
-  OBS["OBS Studio<br/>(シーン切替 / CustomEvent)"] -.->|"OBS WebSocket (任意)"| Ticker["Ticker/info.html<br/>(OBS ブラウザソース)"]
-  Local["js/info.js 初期文面<br/>または localStorage"] --> Ticker
+  OBS["OBS Studio<br/>(シーン切替 / CustomEvent)"] -.->|"obs-websocket:4455 (任意)"| Hub["ローカル統合サーバー / OBS Hub<br/>(server.py :8080)"]
+  Admin["統合管理画面 (Admin)<br/>/api/config"] --> Hub
+  Hub -->|"http://localhost:8080/Ticker/info.html"| Ticker["Ticker/info.html<br/>(OBS ブラウザソース)"]
 ```
 
 ## セットアップ（配布パッケージ利用時）
 
-> 配布 ZIP の展開・OBS ブラウザソース追加・OBS WebSocket 設定の詳細は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
+> 配布 ZIP の展開・サーバー起動・OBS ブラウザソース追加・OBS WebSocket 設定の詳細は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照してください。
 
 1. **表示テキスト・定型文を確認・編集する**:
-   - 統合パッケージのローカルサーバー起動時は、統合管理画面（`http://localhost:8080/Admin/`）の「お知らせバー」タブから文面・プリセット・速度を編集できます。
-   - サーバーを使わずローカルファイル単体で利用する場合は、[js/info.js](js/info.js) 冒頭の `CONFIG.defaultText` / `CONFIG.defaultPresets` / `CONFIG.speedPxPerSec` を編集します。
+   - ローカル統合サーバーを起動し、統合管理画面（`http://localhost:8080/Admin/`）の「お知らせバー」タブから文面・プリセット・速度を編集できます（初期値の変更は [js/info.js](js/info.js) 冒頭の `CONFIG.defaultText` / `CONFIG.defaultPresets` / `CONFIG.speedPxPerSec` でも可能です）。
    - **注意**: `info.html` を一度開くと表示文面がブラウザの `localStorage` に保存され、それ以降は `js/info.js` の `defaultText` を書き換えても上書きされません（後から変更する場合は「トラブル切り分け」を参照）。
 2. **OBS ブラウザソースを追加する**:
-   - OBS で「ブラウザ」ソースを追加し、**「ローカルファイル」** にチェックを入れて `Ticker/info.html` を指定します。
+   - OBS で「ブラウザ」ソースを追加し、「ローカルファイル」のチェックを外したまま、URL 欄に `http://localhost:8080/Ticker/info.html` を指定します。
    - **幅 / 高さ**: `1920` × `60`（帯の高さは既定 `56px`、下端に張り付く設計のため `1920` × `1080` にして画面下端へ配置することも可能です）。
    - この時点で既定のお知らせテキストが右から左へスクロール表示されます。
 3. **OBS シーン連動を使う場合（任意）**:
@@ -71,5 +70,5 @@ Ticker/
 
 - **OBS Hub（`shared/obs-hub-client.js`）**: サーバー側 OBS Hub（WebSocket `GET /api/obs/hub/ws`、非対応環境では互換 SSE `GET /api/obs/hub/stream`）経由でシーン切替や `realm: 'obs-stream-ticker-v1'` の `UPDATE_TICKER` カスタムイベントを受信します（Phase 3 で旧直接接続・`?obs_hub=0`・`obs_hub_enabled` 切替仕様および `file://` 単独運用は廃止されました）。
 - **シーン連動**: `CurrentProgramSceneChanged` イベントを受けて対応するプリセット文面へ更新し、サーバー稼働時は `POST /api/twitch/save-config` へも保存します。
-- **サーバー永続化同期（任意・`GET /api/config`）**: 統合サーバー稼働時は `current_ticker`・`ticker_speed`・`ticker_presets`・`obs_scene_names`・`ticker_scene_map` を定期同期するため、管理画面でシーン連動設定を変更したあとも OBS ブラウザソースの再読込なしで追従します（サーバー未起動でも単体動作に影響しません）。
+- **サーバー永続化同期（`GET /api/config`）**: 統合サーバーから `current_ticker`・`ticker_speed`・`ticker_presets`・`obs_scene_names`・`ticker_scene_map` を定期同期するため、管理画面でシーン連動設定を変更したあとも OBS ブラウザソースの再読込なしで追従します。
 - **`BroadcastChannel` ＆ `storage` イベント**: 同一ブラウザ内のカスタムドック等からは `BroadcastChannel('stream_ticker_broadcast_v1')` と `storage` イベントでも即時同期されます。

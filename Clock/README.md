@@ -4,18 +4,18 @@ OBS の配信画面隅に配置する、視認性の高い日付・曜日（土�
 
 ## 動作前提・構成イメージ
 
-- **必須環境**: OBS Studio（Google Fonts 読み込みのためインターネット接続を推奨）
-- **Python サーバー / 設定ファイル**: 不要（ローカルファイル単体で動作します）
+- **必須環境**: OBS Studio ＋ ローカル統合サーバー（統合パッケージの Lua ランチャーまたは `python3 server.py`。Google Fonts 読み込みのためインターネット接続を推奨）
+- **設定ファイルの手編集**: 不要
 
 ```mermaid
 flowchart LR
-  Local["Clock/Date.html<br/>(ローカルファイル)"] --> OBS["OBS ブラウザソース<br/>(日付・曜日・hh:mm 表示)"]
+  Server["ローカル統合サーバー<br/>(http://localhost:8080/Clock/Date.html)"] --> OBS["OBS ブラウザソース<br/>(日付・曜日・hh:mm 表示)"]
 ```
 
 ## セットアップ（配布パッケージ利用時）
 
-1. 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip` または `obs-widgets-vX.Y.Z.zip`）を固定フォルダへ展開します（展開・Lua 自動起動の手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照）。
-2. OBS Studio のソースに **「ブラウザ」** を追加し、統合管理画面（`http://localhost:8080/Admin/`）から URL（`http://localhost:8080/Clock/Date.html`）をコピーして設定します（サーバーを使わない場合は「ローカルファイル」にチェックを入れて `Clock/Date.html` を直接指定することも可能です）。
+1. 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip` または `obs-widgets-vX.Y.Z.zip`）を固定フォルダへ展開し、ローカル統合サーバーを起動します（展開・起動手順は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md) を参照）。
+2. OBS Studio のソースに **「ブラウザ」** を追加し、「ローカルファイル」のチェックを外したまま、統合管理画面（`http://localhost:8080/Admin/`）から URL（`http://localhost:8080/Clock/Date.html`）をコピーして設定します。
 3. **幅 / 高さ**: `260` × `140` 程度を目安に設定します（カード枠は中央揃えで内容幅に自動フィットするため、余白が気になる場合は調整してください）。
 4. **動作確認**: 日付・曜日・現在時刻（`hh:mm`）が表示され、コロン（`:`）が 1 秒ごとに点滅すれば完了です。
 

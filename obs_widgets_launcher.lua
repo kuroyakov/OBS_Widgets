@@ -10,6 +10,8 @@
 --   - macOS: python3 を自動探索し、シェルエスケープ付きでバックグラウンド起動する。
 --     ログは data/logs/server.log へ追記（起動時 5MB 以上なら .1 へ退避）。
 --     HTTP 通信は curl、管理画面起動は open を使用する。
+--   - 対象 OS: Windows / macOS のみ（Linux は非対応。誤登録時は明示エラーで停止し
+--     `python3 server.py` の手動起動を案内する）。
 --   - script_unload ではサーバーを停止せず、タイマーとコールバックのみ確実に解除する。
 --   - OBS 終了イベント (OBS_FRONTEND_EVENT_EXIT) で認証付きシャットダウン
 --     (GET /api/auth/token -> POST /api/server/shutdown with X-Widget-Token) を送信する。
@@ -98,19 +100,45 @@ local function detect_platform()
             return "windows"
         elseif jit.os == "OSX" then
             return "macos"
+        elseif jit.os == "Linux" then
+            return "linux"
+        else
+            return "unsupported"
         end
     end
     if package and package.config and package.config:sub(1, 1) == "\\" then
         return "windows"
     end
-    return "macos"
+    return "unsupported"
 end
 
-local function is_windows()
+local function get_platform()
     if not state.platform then
         state.platform = detect_platform()
     end
-    return state.platform == "windows"
+    return state.platform
+end
+
+local function is_windows()
+    return get_platform() == "windows"
+end
+
+local function is_supported_platform()
+    local p = get_platform()
+    return p == "windows" or p == "macos"
+end
+
+local function log_unsupported_platform_error()
+    local p = get_platform()
+    if p == "linux" then
+        log_error("Linux 環境は Lua ランチャー (obs_widgets_launcher.lua) 非対応です（Windows / macOS のみ対象）。展開フォルダで `python3 server.py` を手動起動してください。")
+    else
+        local raw_os = (jit and jit.os) and tostring(jit.os) or "unknown"
+        log_error(string.format(
+            "この OS (%s) は Lua ランチャー (obs_widgets_launcher.lua) 非対応です（Windows / macOS のみ対象）。展開フォルダで `python3 server.py` を手動起動してください。",
+            raw_os
+        ))
+    end
 end
 
 local function trim(s)
@@ -1240,6 +1268,9 @@ local function shutdown_server(port)
 end
 
 local function launch_server_process(port)
+    if not is_supported_platform() then
+        return false, "この OS は Lua ランチャー非対応です（Windows / macOS のみ対象）。展開フォルダで `python3 server.py` を手動起動してください。"
+    end
     local base_dir = get_base_dir()
     local server_py = join_path(base_dir, "server.py")
     local exists = is_windows() and win_file_exists(server_py) or file_exists(server_py)
@@ -1261,6 +1292,10 @@ local function launch_server_process(port)
 end
 
 local function open_admin_url(port)
+    if not is_supported_platform() then
+        log_unsupported_platform_error()
+        return false
+    end
     local url = string.format("http://localhost:%d/Admin/", port)
     local ok, err
     if is_windows() then
@@ -1442,6 +1477,10 @@ local function on_open_admin_clicked(_props, _prop)
     if state.unloaded then
         return false
     end
+    if not is_supported_platform() then
+        log_unsupported_platform_error()
+        return false
+    end
     if state.busy then
         log_info("[ERR-14] サーバー操作が進行中のため、完了後に管理画面を開いてください。")
         return false
@@ -1477,6 +1516,10 @@ local function on_restart_clicked(_props, _prop)
     if state.unloaded then
         return false
     end
+    if not is_supported_platform() then
+        log_unsupported_platform_error()
+        return false
+    end
     if state.busy then
         log_info("[ERR-14] 別のサーバー操作が進行中のため再起動をスキップしました (" .. state.busy_reason .. ")。")
         return false
@@ -1493,6 +1536,10 @@ end
 
 local function on_apply_port_clicked(_props, _prop)
     if state.unloaded then
+        return false
+    end
+    if not is_supported_platform() then
+        log_unsupported_platform_error()
         return false
     end
     if state.busy then
@@ -1559,7 +1606,7 @@ end
 -------------------------------------------------------------------------------
 
 local function on_frontend_event(event)
-    if state.unloaded then
+    if state.unloaded or not is_supported_platform() then
         return
     end
     if event ~= obs.OBS_FRONTEND_EVENT_EXIT then
@@ -1600,7 +1647,8 @@ OBS 起動時に OBS_Widgets サーバーを自動で起動し、OBS 終了時�
 ・ポートを変更した場合、既存の OBS ブラウザソース URL は自動更新されないため、各ソースのポート番号も新しい値へ変更してください。
 ・既定ポート (8080) 以外では Twitch / TwitCasting の OAuth リダイレクト URI の再設定が必要です（YouTube OAuth 認可は 8080 固定）。
 ・Windows: 同梱 Python (<BASE_DIR>\python\pythonw.exe) を窓なしで起動します。
-・macOS: python3 を自動探索し（/usr/bin/python3 は CLT 確認付きで後方フォールバック）、ログを data/logs/server.log へ出力します。]]
+・macOS: python3 を自動探索し（/usr/bin/python3 は CLT 確認付きで後方フォールバック）、ログを data/logs/server.log へ出力します。
+・Linux: Lua ランチャー非対応です（展開フォルダで python3 server.py を手動起動してください）。]]
 end
 
 function script_defaults(settings)
@@ -1645,6 +1693,10 @@ function script_load(settings)
     clear_all_timers()
     state.platform = detect_platform()
     state.base_dir = nil
+    if not is_supported_platform() then
+        log_unsupported_platform_error()
+        return
+    end
     get_base_dir()
 
     local raw_port = (settings and obs and obs.obs_data_get_int) and obs.obs_data_get_int(settings, "port") or DEFAULT_PORT

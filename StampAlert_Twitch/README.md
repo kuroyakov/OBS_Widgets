@@ -4,8 +4,8 @@ Twitch チャット（`wss://irc-ws.chat.twitch.tv:443`）へ匿名接続で直�
 
 ## 動作前提・構成イメージ
 
-- **必須環境**: OBS Studio（インターネット接続が必要）
-- **Python サーバー / Twitch 認証**: 不要（匿名 IRC 接続でチャットを閲覧します）
+- **必須環境**: OBS Studio ＋ ローカル統合サーバー（統合パッケージの Lua ランチャーまたは `python3 server.py`）＋ インターネット接続
+- **Twitch 認証**: 不要（匿名 IRC 接続でチャットを閲覧します）
 
 ```mermaid
 flowchart LR
@@ -20,10 +20,9 @@ flowchart LR
 1. **統合パッケージを展開する**:
    - 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip` または `obs-widgets-vX.Y.Z.zip`）を展開し、`StampAlert_Twitch/` と `shared/` のフォルダ構成を保ったまま配置します。
 2. **対象の Twitch チャンネルを設定する**:
-   - **ローカル統合サーバー併用時（推奨）**: `data/twitch_config.json` の `channel_name` に自分の Twitch チャンネル名（英小文字・数字・`_`）を設定すると、`/api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要です）。
-   - **サーバーを使わず単体で利用する場合**: URL パラメータ `?channel=your_channel` を指定してください（OBS で「ローカルファイル」ではなく `http://localhost:8080/StampAlert_Twitch/stamp-alert.html` を開く場合は `data/twitch_config.json` の設定が自動反映されます）。
+   - 統合管理画面（`http://localhost:8080/Admin/`）の「共通設定」タブから `data/twitch_config.json` の `channel_name` に自分の Twitch チャンネル名（英小文字・数字・`_`）を設定すると、`/api/config` 経由で自動反映されます（旧 `shared/env-config.local.js` の手動編集は不要です。別チャンネルを一時指定したい場合は URL パラメータ `?channel=your_channel` での上書きも可能です）。
 3. **OBS ブラウザソースを追加する**:
-   - OBS で「ブラウザ」ソースを追加し、**「ローカルファイル」** にチェックを入れて `StampAlert_Twitch/stamp-alert.html` を指定します。
+   - OBS で「ブラウザ」ソースを追加し、「ローカルファイル」のチェックを外したまま、URL 欄に `http://localhost:8080/StampAlert_Twitch/stamp-alert.html` を指定します。
    - **幅 / 高さ**: `1920` × `1080`（配信キャンバスの解像度）を設定します。
 4. **動作確認とモニターパネルの非表示化**:
    - 初期表示では画面右上に動作確認用の **モニターパネル**（接続状態・ログ表示）が表示されます。

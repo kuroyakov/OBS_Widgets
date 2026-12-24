@@ -17,13 +17,14 @@
 
 配布パッケージは **統合パッケージ（`obs-widgets-vX.Y.Z`）** に一本化しています（わんコメ専用テンプレートの `EndRoll` のみ単独版 `endroll-vX.Y.Z.zip` も継続提供。過去の単体ウィジェット配布版が必要な場合は GitHub の既存 Releases を参照してください・新規保守対象外）。
 
-- **Windows (64-bit)**: `obs-widgets-vX.Y.Z-win64.zip`（`python/` に Embeddable Python を同梱、Python の別途インストール不要）
-- **macOS / Linux**: `obs-widgets-vX.Y.Z.zip`（Python 3 が必要）
+- **Windows (64-bit)**: `obs-widgets-vX.Y.Z-win64.zip`（`python/` に Embeddable Python を同梱、Python の別途インストール不要。Lua ランチャー対応）
+- **macOS**: `obs-widgets-vX.Y.Z.zip`（Python 3 が必要。Lua ランチャー対応）
+- **Linux**: `obs-widgets-vX.Y.Z.zip`（Python 3 が必要。**Lua ランチャー非対応**のため、[セクション 4](#4-ローカル統合サーバーpython3-serverpyの起動と-api-トークン確認) の手動 `python3 server.py` 起動を使用してください）
 
-### Lua 導入 3 ステップ（推奨）
+### Lua 導入 3 ステップ（Windows / macOS 推奨）
 
 1. **固定フォルダへ展開する（解凍場所固定）**: デスクトップやダウンロードフォルダでの一時展開は避け、`C:\OBS_Widgets\` や `~/OBS_Widgets/` などの**固定フォルダへそのまま展開**します。登録後はフォルダを移動・リネームしないでください。
-2. **OBS に Lua ランチャーを登録する**: OBS Studio の **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（OBS 起動時にローカルサーバーが自動起動し、OBS 終了時に自動停止します）。
+2. **OBS に Lua ランチャーを登録する（Windows / macOS のみ）**: OBS Studio の **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（OBS 起動時にローカルサーバーが自動起動し、OBS 終了時に自動停止します。Linux では非対応のため登録せず、`python3 server.py` を手動起動してください）。
 3. **管理画面を開く**: スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/Admin/`）を開き、ダッシュボードの「はじめてガイド」に沿って時計・お知らせバーの登録から始めます（OBS 接続設定や外部連携が必要な場合は「共通設定」「外部連携」タブから設定します）。
 
 ```text
@@ -32,7 +33,7 @@
 ├── <WidgetDir>/         # 各ウィジェット本体（CommentViewer/, Ticker/, EndRoll/ 等）
 ├── shared/              # 共通設定・通信スクリプト（相対パス ../shared/ で参照）
 ├── docs/                # 共通セットアップガイド等
-├── obs_widgets_launcher.lua  # OBS 自動起動 Lua ランチャー
+├── obs_widgets_launcher.lua  # OBS 自動起動 Lua ランチャー（Windows / macOS 専用）
 ├── python/              # 同梱 Embeddable Python（Windows 同梱版 -win64.zip のみ）
 ├── server.py            # ローカル統合サーバー
 ├── server/              # サーバーモジュール群
@@ -57,9 +58,8 @@
 
 1. OBS Studio の「ソース」パネルで **「＋」→「ブラウザ」** を選択し、任意の名前を付けて作成します。
 2. 対象ウィジェットの指定方法に合わせて入力します。
-   - **ローカルファイル指定のウィジェット**: 「ローカルファイル」にチェックを入れ、「参照」から該当の `.html` ファイルを選択します。
-     - **注意**: 「ローカルファイル」にチェックを入れた状態では、ファイルパス末尾に `?channel=...` などの URL パラメータは付けられません。URL パラメータを使いたい場合は、チェックを外して `http://localhost:8080/...` の URL 形式で指定してください（`EndRoll` 以外のウィジェットは統合サーバー経由が必須です。`file://` 単独運用は廃止されました）。
-   - **ローカルサーバー経由のウィジェット**: 「ローカルファイル」のチェックを外したまま、URL 欄に `http://localhost:8080/...` を入力します。
+   - **ローカルサーバー経由（標準・`EndRoll` 以外の全ウィジェット）**: 「ローカルファイル」のチェックを外したまま、URL 欄に `http://localhost:8080/...` を入力します（`EndRoll` 以外のウィジェットは統合サーバー経由が必須です。`file://` 単独運用は廃止されました）。
+   - **ローカルファイル指定（`EndRoll` 専用例外）**: わんコメ連携の `EndRoll` のみ、「ローカルファイル」にチェックを入れてわんコメ配下の `EndRoll/index.html` を選択します（ローカルファイル指定ではファイルパス末尾に `?channel=...` 等の URL パラメータは付けられません）。
 3. **幅 / 高さ**: 各ウィジェットの `README.md` に記載された推奨サイズ（多くは `1920` × `1080`）を設定します。
 4. **「表示されていないときにソースをシャットダウンする」**:
    - 各ウィジェットの `README.md` に特別な指定がある場合（例: 裏で集計・待機が必要な場合）は、指示に従ってチェックを外してください。
@@ -101,9 +101,9 @@ OBS 上のシーン名やソース名が既定値（`Starting` / `Live Main` / `
 
 ### 起動手順
 
-- **Windows 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip`）の場合（推奨）**:
-  - `python/` フォルダに Embeddable Python が同梱されているため、Python の別途インストールは不要です。OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録すると、OBS 起動時に自動で窓なし起動し、OBS 終了時に自動停止します。
-- **手動起動（macOS / Linux / Lua ランチャーを使わない場合）**:
+- **Windows / macOS で Lua ランチャーを使う場合（推奨）**:
+  - Windows 統合パッケージ（`obs-widgets-vX.Y.Z-win64.zip`）には `python/` フォルダに Embeddable Python が同梱されているため、Python の別途インストールは不要です。macOS は Python 3 が必要です。OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録すると、OBS 起動時に自動で起動（Windows は窓なし）し、OBS 終了時に自動停止します。
+- **手動起動（Linux の場合、または Windows / macOS で Lua ランチャーを使わない場合）**:
 1. ターミナル（Windows の場合はコマンドプロンプトまたは PowerShell）を開き、展開したパッケージのルートフォルダへ移動します。
 2. 以下を実行してサーバーを起動します（Python 3 標準ライブラリのみで動作し、`pip install` は不要です）。
    ```bash

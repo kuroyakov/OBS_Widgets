@@ -15,11 +15,11 @@
 
 ## 3. 取得情報の保存と第三者非共有
 
-- Google OAuth 2.0 で取得したリフレッシュトークン（`refresh_token`）、認可チャンネル情報（チャンネル ID・チャンネル名）、および選択されたストリームの非秘密識別情報（ストリーム ID・タイトル）と直近作成枠情報は、**所有者のローカルマシン上の `youtube_api_state.json`（POSIX `0o600` 保護・`.gitignore` 対象・HTTP 静的配信 `403` 遮断対象）にのみ保存**されます（ストリームキーや RTMPS URL は保存・表示しません）。
+- Google OAuth 2.0 で取得したリフレッシュトークン（`refresh_token`）、認可チャンネル情報（チャンネル ID・チャンネル名）、および選択されたストリームの非秘密識別情報（ストリーム ID・タイトル）と直近作成枠情報は、**所有者のローカルマシン上の `data/youtube_api_state.json`（POSIX `0o600` 保護・`.gitignore` 対象・HTTP 静的配信 `403` 遮断対象）にのみ保存**されます（ストリームキーや RTMPS URL は保存・表示しません）。
 - アクセストークン（`access_token`）はローカルサーバーのメモリ上にのみ一時キャッシュし、ファイルへの永続化は行いません。
 - これらの認証情報およびチャンネル情報は、Google / YouTube API との通信以外の目的で使用せず、**第三者へ送信・提供・共有することは一切ありません**。
 
 ## 4. 認可の取り消し（アクセス権の削除）
 
 - 利用者はいつでも、[Google アカウントのセキュリティ・権限管理ページ](https://myaccount.google.com/permissions) から本アプリに対するアクセス権限を取り消すことができます。
-- ローカル環境から認証情報を削除する場合は、リポジトリ直下の `youtube_api_state.json` および `youtube_api_client_secret.json` を削除してください。
+- ローカル環境から認証情報を削除する場合は、展開フォルダ（またはリポジトリ）内の `data/youtube_api_state.json` および `data/youtube_api_client_secret.json` を削除してください（旧バージョンからの自動移行により直下に `youtube_api_state.json.migrated*` / `youtube_api_client_secret.json.migrated*` の退避ファイルが残っている場合は、あわせて削除してください）。
