@@ -352,6 +352,54 @@ class TestObsWidgetsLauncherPlatformContracts(unittest.TestCase):
         self.assertIn("ffi.C.getpid", pid_body)
         self.assertIn("if not has_getpid then", pid_body)
 
+    def test_linux_and_unsupported_platform_explicit_rejection_guard(self):
+        # Issue #224 裁定1(案A): Linux / 未対応 OS を macOS へ暗黙フォールバックせず明示エラーで停止する
+        detect_body = _extract_lua_function_body(self.source, "detect_platform")
+        self.assertIn('jit.os == "Windows"', detect_body)
+        self.assertIn('jit.os == "OSX"', detect_body)
+        self.assertIn('jit.os == "Linux"', detect_body)
+        self.assertIn('return "linux"', detect_body)
+        self.assertIn('return "unsupported"', detect_body)
+        # 非 LuaJIT 非 Windows フォールバックが macOS へ暗黙フォールバックしないこと
+        self.assertNotRegex(detect_body, r'return\s+"macos"\s*\nend\s*$')
+
+        supported_body = _extract_lua_function_body(self.source, "is_supported_platform")
+        self.assertIn('p == "windows"', supported_body)
+        self.assertIn('p == "macos"', supported_body)
+
+        err_body = _extract_lua_function_body(self.source, "log_unsupported_platform_error")
+        self.assertIn("python3 server.py", err_body)
+        self.assertIn("log_error", err_body)
+
+        # script_load は未対応 OS 時にイベント登録・サーバー起動を行わず即時 return すること
+        load_body = _extract_lua_function_body(self.source, "script_load")
+        pos_guard = load_body.find("if not is_supported_platform() then")
+        pos_cb = load_body.find("obs_frontend_add_event_callback")
+        pos_start = load_body.find("ensure_server_started_on_load")
+        self.assertGreater(pos_guard, -1)
+        self.assertLess(pos_guard, pos_cb)
+        self.assertLess(pos_guard, pos_start)
+        self.assertIn("log_unsupported_platform_error()", load_body)
+
+        # 各 UI コールバックは state.busy 獲得前に未対応 OS を拒否すること (ST-1 保護)
+        for fn in ("on_open_admin_clicked", "on_restart_clicked", "on_apply_port_clicked"):
+            body = _extract_lua_function_body(self.source, fn)
+            pos_plat = body.find("if not is_supported_platform() then")
+            pos_busy = body.find("if state.busy then")
+            self.assertGreater(pos_plat, -1, f"{fn} must guard unsupported platforms")
+            self.assertLess(pos_plat, pos_busy, f"{fn} must reject unsupported platforms before busy check")
+
+        # 防御的ガード: launch_server_process / open_admin_url / on_frontend_event / script_description
+        launch_body = _extract_lua_function_body(self.source, "launch_server_process")
+        self.assertIn("if not is_supported_platform() then", launch_body)
+        open_body = _extract_lua_function_body(self.source, "open_admin_url")
+        self.assertIn("if not is_supported_platform() then", open_body)
+        event_body = _extract_lua_function_body(self.source, "on_frontend_event")
+        self.assertIn("not is_supported_platform()", event_body)
+        desc_body = _extract_lua_function_body(self.source, "script_description")
+        self.assertIn("Linux", desc_body)
+        self.assertIn("python3 server.py", desc_body)
+
 
 class TestObsWidgetsLauncherLifecycleAndGuards(unittest.TestCase):
     @classmethod

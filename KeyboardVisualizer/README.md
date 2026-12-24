@@ -8,7 +8,7 @@ Web MIDI API で MIDI キーボードの演奏をリアルタイムに検知し�
   - OBS Studio 28+（**obs-websocket 有効化が必須**）
   - Google Chrome 等の Web MIDI API 対応ブラウザ（OBS のブラウザソースは Web MIDI に直接アクセスできない場合があるため、入力は Chrome 側で受けます）
   - MIDI キーボード（PC に接続済み）
-- **Python サーバー**: 不要
+- **Python サーバー**: 必須（統合パッケージの Lua ランチャーまたは `python3 server.py` で起動。なお `keyboard.html` は 20Hz 音量メーター・BGM 自動ダッキングのため OBS WebSocket へ直接接続します）
 
 ```mermaid
 flowchart LR
@@ -24,13 +24,13 @@ flowchart LR
 
 1. **OBS WebSocket を有効にし、パスワードを設定する**:
    - OBS Studio の「ツール → WebSocket サーバー設定」で WebSocket サーバーを有効にします（既定ポート `4455`）。
-   - サーバー利用時は `data/twitch_config.json` の `obs_password` に OBS 側のパスワードを保存すると `/api/config` 経由で自動反映されます（OBS 側で認証を無効にしている場合は省略可）。
+   - 統合管理画面（`http://localhost:8080/Admin/`）の「共通設定」タブから `data/twitch_config.json` の `obs_password` に OBS 側のパスワードを保存すると `/api/config` 経由で自動反映されます（OBS 側で認証を無効にしている場合は省略可）。
 2. **OBS に表示用ブラウザソース（`viewer.html`）を追加する**:
    - OBS で「ブラウザ」ソースを追加し、ソース名を **`KeyboardVisualizer`**（任意ですが外部連携時の既定名）にします。
-   - **「ローカルファイル」** にチェックを入れ、`KeyboardVisualizer/viewer.html` を指定します。
+   - 「ローカルファイル」のチェックを外したまま、URL 欄に `http://localhost:8080/KeyboardVisualizer/viewer.html` を指定します。
    - **幅 / 高さ**: `1920` × `320` など、鍵盤画像を横長に収めたいサイズを設定します（配信画面下部に配置する想定）。
 3. **Google Chrome で入力用マスター画面（`keyboard.html`）を開く**:
-   - `KeyboardVisualizer/keyboard.html` を Google Chrome で開き、MIDI デバイスへのアクセス許可を求められたら「許可」します。
+   - Google Chrome で `http://localhost:8080/KeyboardVisualizer/keyboard.html` を開き、MIDI デバイスへのアクセス許可を求められたら「許可」します。
    - 画面上のステータスで **MIDI** が接続済み、**OBS** が接続済みになっていることを確認します。
 4. **動作確認**:
    - MIDI キーボードを弾き、Chrome 側の `keyboard.html` と OBS 側の `viewer.html` の両方で鍵盤が光れば完了です（初期状態ではコード名表示 `chordDisplay` がオフのため、単体利用時は鍵盤発光のみ表示されます。コード名表示は外部コントロール連携時に有効化できます）。

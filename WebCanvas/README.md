@@ -6,9 +6,9 @@ iPad の Safari やブラウザから OBS の映像ソースをキャプチャ�
 
 ## 動作前提・構成イメージ
 
-- **必須環境**: OBS Studio 28+（**obs-websocket 有効化が必須**）
-- **iPad など別端末から描く場合（推奨）**: Python 3（同梱の `python3 server.py`、標準ライブラリのみ）＋ HTTPS 証明書（`data/certs/tls-cert.pem` / `data/certs/tls-key.pem`）
-- **同一 PC 内のみで利用する場合**: Python サーバー不要（ローカルファイルで完結可）
+- **必須環境**: OBS Studio 28+（**obs-websocket 有効化が必須**）＋ ローカル統合サーバー（統合パッケージの Lua ランチャーまたは `python3 server.py`）
+- **iPad など別端末から描く場合（推奨）**: 上記に加え HTTPS 証明書（`data/certs/tls-cert.pem` / `data/certs/tls-key.pem`）
+- **同一 PC 内のみで利用する場合**: ローカル統合サーバーの HTTP（`http://localhost:8080`）のみで完結（HTTPS 証明書は不要）
 
 ```mermaid
 flowchart LR
@@ -32,17 +32,18 @@ flowchart LR
 #### パターン A: iPad など別端末から描画する場合（推奨）
 
 1. [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) に従い、`data/certs/tls-cert.pem` と `data/certs/tls-key.pem` を配置します（`mkcert` 推奨）。
-2. パッケージ直下で `python3 server.py`（macOS では `WebCanvas/start.command` でも可）を起動します。
+2. Lua ランチャー（Windows / macOS）またはパッケージ直下での `python3 server.py` によりローカル統合サーバーを起動します。
 3. OBS で **ブラウザソース** を追加し、以下を設定します（「ローカルファイル」は OFF）。
    - **URL**: `http://localhost:8080/WebCanvas/overlay.html`
    - **幅 / 高さ**: `1920` × `1080`
 4. iPad の Safari で `https://<PCのホスト名>.local:8443/ChatCanvas/pad.html?mode=annotate`（または `https://<PCのLAN IP>:8443/ChatCanvas/pad.html?mode=annotate`）を開きます（旧 URL の `/WebCanvas/pad.html` からも自動リダイレクトされます）。
 5. 初回アクセス時に API トークン入力モーダル（またはツールバーの **🔑 ボタン**）が表示されたら、配信 PC のブラウザで `http://localhost:8080/api/auth/token` を開いて確認した `api_token` を入力し、**「適用して再接続」** を押します。
 
-#### パターン B: 同一 PC 内のブラウザのみで描画する場合（サーバー不要）
+#### パターン B: 同一 PC 内のブラウザのみで描画する場合（HTTP `:8080`・証明書不要）
 
-1. OBS で **ブラウザソース** を追加し、**「ローカルファイル」** にチェックを入れて `WebCanvas/overlay.html`（幅 `1920` × 高さ `1080`）を指定します。
-2. PC のブラウザで `ChatCanvas/pad.html?mode=annotate`（または `WebCanvas/pad.html` からの自動リダイレクト）を開きます。
+1. Lua ランチャー（Windows / macOS）またはパッケージ直下での `python3 server.py` によりローカル統合サーバーを起動します。
+2. OBS で **ブラウザソース** を追加し、「ローカルファイル」のチェックを外したまま、URL に `http://localhost:8080/WebCanvas/overlay.html`（幅 `1920` × 高さ `1080`）を指定します。
+3. PC のブラウザで `http://localhost:8080/ChatCanvas/pad.html?mode=annotate`（または `http://localhost:8080/WebCanvas/pad.html` からの自動リダイレクト）を開きます。
 
 ### 3. 動作確認
 
@@ -76,7 +77,6 @@ WebCanvas/
 ├── README.md          # 本ドキュメント
 ├── pad.html           # 統合版 /ChatCanvas/pad.html?mode=annotate へのリダイレクトページ
 ├── overlay.html       # OBS ブラウザソース用透過キャンバス画面 (1920x1080)
-├── start.command      # macOS 向けサーバー起動ラッパー（server.py を起動）
 ├── css/
 │   └── overlay.css    # OBS 透過オーバーレイ用スタイル
 └── js/

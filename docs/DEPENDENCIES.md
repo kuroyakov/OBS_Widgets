@@ -59,7 +59,7 @@ python3 tools/sbom_audit.py --generate-sbom
 | `irc-ws.chat.twitch.tv` | Twitch IRC over WebSocket（匿名/認証チャット受信） | チャンネル名（任意でトークン） | `CommentViewer/js/twitch-client.js`, `StampAlert_Twitch/js/app.js` | 障害時はコメント/スタンプアラート受信が停止。 |
 | `static-cdn.jtvnw.net` | Twitch エモート・バッジ画像取得 | 画像 URL 参照のみ（認証なし） | `CommentViewer/js/feed-renderer.js`, `StampAlert_Twitch/js/app.js` | 障害時はエモート画像が表示されないのみ。 |
 | `www.youtube.com` | YouTube Live チャット取得（スクレイピング / InnerTube）・視聴 URL 参照 | 配信 URL / チャンネルハンドル（認証なし） | `server/youtube_chat.py`, `server/youtube_live_api.py`, `CommentViewer/js/settings.js` | YouTube 仕様変更時はチャット取得不可。Twitch 単独運用への切替を案内。 |
-| `accounts.google.com` | Google OAuth 2.0 認可エンドポイント（YouTube 枠作成用） | **Client ID / OAuth 認可コード** | `server/youtube_live_api.py` | 事案時は `youtube_api_state.json` を削除し Google アカウント側の連携解除と再認可を案内。 |
+| `accounts.google.com` | Google OAuth 2.0 認可エンドポイント（YouTube 枠作成用） | **Client ID / OAuth 認可コード** | `server/youtube_live_api.py` | 事案時は `data/youtube_api_state.json` を削除し Google アカウント側の連携解除と再認可を案内。 |
 | `oauth2.googleapis.com` | Google OAuth 2.0 トークン発行・更新 | **Client ID / Secret / OAuth トークン** | `server/youtube_live_api.py` | 同上。 |
 | `www.googleapis.com` | YouTube Data API v3（チャンネル確認・既存ストリーム一覧・枠作成/紐づけ・動画カテゴリ取得/更新） | **OAuth Bearer Token** | `server/youtube_live_api.py` | API 障害・クォータ超過時は YouTube Studio からの手動作成・手動カテゴリ変更へ暫定退避を案内。 |
 | `apiv2.twitcasting.tv` | ツイキャス公式 API v2（OAuth 2.0 認可・トークン交換・配信検出・コメント取得） | **Client ID / Secret / OAuth Bearer Token** | `server/twitcasting_chat.py`, `server/handler.py` | 事案時はトークン失効・ツイキャス側アプリ連携解除と再認可を案内。 |

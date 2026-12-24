@@ -44,6 +44,8 @@
 | エンドポイント | 概要 |
 | :--- | :--- |
 | `GET /api/config` | ローカル設定値（OBS 接続先・チャンネル名・表示設定）の軽量返却 |
+| `GET /api/auth/token` | ローカル接続（`Origin` なしまたは同一オリジン）向けの API トークン（`X-Widget-Token`）取得 |
+| `POST /api/server/shutdown` | 認証付きローカルサーバー安全終了（localhost + 同一オリジン + `X-Widget-Token` 必須） |
 | `GET /api/status` (`/api/twitch/status`) | Twitch 認証状態・現在のチャンネル情報・カテゴリプリセット・表示設定の一括取得（`?refresh=1` は `can_write` 時のみ検証キャッシュをバイパス） |
 | `GET /api/twitch/categories` | Twitch Helix `search/categories` によるカテゴリ候補検索（`id`/`name` のみ返却、`Origin` + `_can_write` 保護） |
 | `GET /api/twitch/auth` / `GET /api/twitch/callback` | Twitch OAuth 認可フロー（既定で `REQUIRED_SCOPES + OPTIONAL_PINNED_COMMENT_SCOPES` を一括要求。既存利用者の `missing_scopes` 判定は `REQUIRED_SCOPES` のみ維持し、トークンは `data/twitch_config.json` に保存） |
@@ -53,8 +55,12 @@
 | `GET /api/youtube/auth` / `GET /api/youtube/callback` | Google OAuth 2.0 認可フロー（localhost 専用。リダイレクト URI は仕様上 `http://localhost:8080/api/youtube/callback` のポート `8080` 固定のため、`OBS_WIDGETS_PORT` 変更時は非対応。状態は `data/youtube_api_state.json` に保存） |
 | `GET /api/youtube/live/status` | YouTube 枠作成 API の認可・選択中ストリーム・直近枠状態・標準カテゴリ一覧 (`categories`) 取得（`Origin` + `_can_write` 保護、秘密値非露出） |
 | `GET /api/youtube/live/streams` | 認可済みチャンネルの既存ストリーム一覧取得（`liveStreams.list?mine=true`、非秘密メタ情報のみ、`Origin` + `_can_write` 保護） |
+| `POST /api/youtube/live/client-secret` / `POST /api/youtube/live/connection-test` | YouTube 枠作成 API 用クライアント JSON の検証・原子保存（`data/youtube_api_client_secret.json`） / 疎通確認（`Origin` + `_can_write` 保護） |
 | `POST /api/youtube/live/stream` | 配信枠に紐づける既存ストリーム ID・タイトルの選択保存（`Origin` + `_can_write` 保護） |
 | `POST /api/youtube/live/broadcast` | YouTube 配信枠の作成 (`liveBroadcasts.insert`) ＆選択済み既存ストリームへの紐づけ (`liveBroadcasts.bind`)。任意 `categoryId` / `category_id` 指定時は `videos.list` → `videos.update` でカテゴリ設定し、カテゴリ設定失敗時は枠作成成功 (`200`) ＋トップレベル `warnings` を返却 |
+| `GET /api/twitcasting/poll?since=<seq>` | ツイキャス（TwitCasting）公式 API v2 コメントの差分取得 |
+| `GET /api/twitcasting/auth` / `GET /api/twitcasting/callback` | ツイキャス公式 API v2 OAuth 2.0 認可フロー（localhost 専用、トークンは `data/twitch_config.json` に保存） |
+| `POST /api/twitcasting/connection-test` / `POST /api/twitcasting/reconnect` / `POST /api/twitcasting/test` | ツイキャス連携の疎通確認 / 設定保存・再接続 / テストコメント注入（`Origin` + `_can_write` 保護） |
 | `GET /api/stream-prep/state` | 配信準備ボード（`#stream-prep`）向け 3 社連携状態集約（外部 API 未呼出）と `data/stream_prep.json` 設定取得（`Origin` + `_can_write` 保護） |
 | `POST /api/stream-prep/config` | `data/stream_prep.json` へのタイトル＋カテゴリストック（最大 20 件）・テンプレート・カテゴリ履歴・固定コメント別系統ストック（最大 20 件）・固定コメント設定の原子検証保存（`0o600`、`Origin` + `_can_write` 保護） |
 | `POST /api/stream-prep/apply` | 選択プラットフォームへの一括適用（Twitch タイトル/カテゴリ更新、YouTube 枠生成、ツイキャスは API 非対応のため展開文面返却・コピー支援専用）。部分失敗を許容しプラットフォーム別結果を返却（`Origin` + `_can_write` 保護） |
@@ -67,6 +73,7 @@
 | `GET /api/pngtuber/image/<slot>` | 設定で指定されたローカル画像の配信（許可スロットのみ） |
 | `POST /api/twitch/save-config` | `data/twitch_config.json` への設定マージ保存（OBS 共通設定を含むホワイトリスト検証付き） |
 | `POST /api/twitch/set-category` (`/api/twitch/set-title`) | Twitch Helix API による配信カテゴリ・タイトル更新（公開側コア API、`Origin` + `_can_write` 保護、成功時に `/api/status` キャッシュ無効化） |
+| `POST /api/twitch/connection-test` | Twitch 連携の疎通確認（`Origin` + `_can_write` 保護） |
 | `POST /api/twitch/eventsub/subscribe` | EventSub WebSocket セッションへのイベント購読登録 |
 | `POST /api/translate` | サーバーサイド翻訳（Google Translate GTX + MyMemory フォールバック） |
 | `POST /api/youtube/reconnect` / `POST /api/youtube/test` | YouTube 接続先の保存・再検出 / テスト注入 |
@@ -80,10 +87,13 @@
 | `GET /api/chatcanvas/image` | ChatCanvas のボカシ焼き込み済み共有画像の取得（`active=true` 時のみ `200`、未共有時は `404`） |
 | `POST /api/chatcanvas/share` | ChatCanvas の焼き込み済み静止画（`image/png` / `image/jpeg`、上限 10 MiB）のインメモリ共有登録（`Origin` + `_can_write` 保護、ディスク非保存） |
 | `POST /api/chatcanvas/unshare` | ChatCanvas の共有解除（メモリ上の画像破棄・`active=false` 通知、`Origin` + `_can_write` 保護） |
+| `GET /api/obs/status` / `POST /api/obs/test` | OBS WebSocket 接続状態プローブ（`?force=1` 対応） / 接続テスト（`Origin` + `_can_write` 保護） |
 | `GET /api/obs/hub/ws` | OBS Hub 状態配信の RFC 6455 WebSocket エンドポイント（HTTP `:8080` / TLS `:8443` 両対応。URL クエリへのトークン付与は `400` 拒否、`Origin: null` および多値 `Origin` を含む非同一オリジンは `403` 拒否。ローカル同一オリジンは即時購読、非ローカルは 3 秒以内の first-message auth 必須、未マスク `1002`・64 KiB 超 `1009` 拒否） |
 | `GET /api/obs/hub/state` | OBS Hub の最新スナップショットと観測可能性メトリクス（`ws`/`sse` 接続数、`obs` セッション状態、`server.http_slots`/`active_threads`/`config_requests`）の取得（`Origin` + `_can_write` 保護） |
 | `GET /api/obs/hub/stream` | OBS Hub 状態配信の互換 SSE エンドポイント（移行期間中維持・廃止時期未定、`Origin` + `_can_write` 保護） |
-| `POST /api/obs/hub/command` / `POST /api/obs/hub/reconnect` | OBS Hub ホワイトリスト 9 コマンド送信 / 再接続要求（既存 HTTP 経路を維持、`Origin` + `_can_write` 保護） |
+| `POST /api/obs/hub/command` / `POST /api/obs/hub/reconnect` | OBS Hub ホワイトリスト 23 コマンド（Phase 2a の 9 コマンド＋Phase 2c の 14 コマンド）送信 / 再接続要求（既存 HTTP 経路を維持、`Origin` + `_can_write` 保護） |
+| `POST /api/obs/hub/batch` | OBS Hub バッチコマンド送信（最大 32 件・全要素ホワイトリスト検証・`halt_on_failure` 対応、`Origin` + `_can_write` 保護） |
+| `POST /api/obs/screenshot` | OBS 単発スクリーンショット取得（Hub 汎用キュー非占有の独立接続・サイズ/品質上限クランプ・同時実行制限、`Origin` + `_can_write` 保護） |
 
 拡張モジュールが有効な場合、上記に加えてモジュール固有のエンドポイントが追加されます。
 
@@ -100,8 +110,8 @@
 - **任意モジュール**: 本体 `server/` パッケージに同名モジュールが無い場合に限り、
   `server_modules/<name>.py` が読み込まれます。拡張モジュールは本体モジュールを
   絶対 import（`from server.X import ...`）で参照できます。
-- 拡張側の設定ファイルは本体側の解決規則（`server.config` の `DATA_DIR` / `resolve_data_file`）に従い、
-  拡張ディレクトリには置きません。
+- 本体と共有する設定・状態は本体側の解決規則（`server.config` の `DATA_DIR` / `resolve_data_file`）に従います。
+  拡張固有の設定ファイルは拡張ディレクトリ配下へ配置できます（git 管理外とし、HTTP 静的配信では 403 遮断対象とすること）。
 
 ## 5. クライアント共通契約（shared/）
 

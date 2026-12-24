@@ -253,6 +253,8 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
         self.assertIn("obs-widgets-v1.2.3.zip", notes)
         self.assertIn("SHA256SUMS.txt", notes)
         self.assertIn("obs_widgets_launcher.lua", notes)
+        self.assertIn("Linux", notes)
+        self.assertIn("python3 server.py", notes)
         self.assertIn("既存 Releases", notes)
 
     def test_list_and_deprecated_package_rejection_without_side_effects(self):

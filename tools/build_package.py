@@ -126,7 +126,7 @@ PACKAGES = {
         ],
         "title": "OBS_Widgets（統合パッケージ）",
         "summary": "統合管理画面（Admin）・OBS 自動起動 Lua ランチャー（`obs_widgets_launcher.lua`）・ローカル統合サーバー・全ウィジェットおよび Chrome 拡張機能をひとまとめにした配布パッケージです。",
-        "runtime": "Windows (64-bit) は Python 同梱版（`-win64.zip`）で追加インストール不要。macOS / Linux は通常版（`.zip`）＋ Python 3 が必要です（OBS Studio 28+ 推奨）。",
+        "runtime": "Windows (64-bit) は Python 同梱版（`-win64.zip`）で追加インストール不要。macOS / Linux は通常版（`.zip`）＋ Python 3 が必要です（OBS Studio 28+ 推奨。Lua 自動起動ランチャーは Windows / macOS 対象、Linux は `python3 server.py` を手動起動）。",
         "readme": "README.md",
     },
     # EndRoll 単独配布パッケージ (Issue #159 オーナー裁定により単独残置):
@@ -180,8 +180,8 @@ def render_release_notes(pkg, version, repo=None, prev_tag=None, target="HEAD"):
         install_steps = [
             f"1. 下部のアセットから、Windows (64-bit) をお使いの方は `{win_zip_name}`（Python 同梱）、"
             f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、展開してください（展開場所は自由です。例: `C:\\OBS_Widgets\\`。登録後はフォルダを移動・リネームしないでください）。",
-            "2. OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）を開いて、ダッシュボードの「はじめてガイド」に沿って設定します（Lua 導入 3 ステップの詳細は "
-            f"{readme_ref} / {common_setup_ref} を参照）。",
+            "2. **Windows / macOS**: OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）を開いて、ダッシュボードの「はじめてガイド」に沿って設定します（Lua 導入 3 ステップの詳細は "
+            f"{readme_ref} / {common_setup_ref} を参照）。**Linux** は Lua ランチャー非対応のため、展開フォルダで `python3 server.py` を手動起動してから `http://localhost:8080/Admin/` を開いてください。",
             "3. アップデート時は OBS を終了してから旧フォルダの `data/` を新しい展開フォルダへコピーしてください。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
             f"4. 過去の単体ウィジェット配布版が必要な場合は {releases_ref} を参照してください（今後の保守は統合版 `obs-widgets` およびわんコメ用 `endroll` のみ）。",
         ]
