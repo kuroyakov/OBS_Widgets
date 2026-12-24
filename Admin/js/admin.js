@@ -292,6 +292,9 @@
     serverUnavailable: false,
     guideOpen: false,
     guideDismissedInSession: false,
+    initialConfigEpoch: 0,
+    tokenApplyCount: 0,
+    obsStatusRefreshCount: 0,
     obsStatusEpoch: 0,
     dashboardRefreshEpoch: 0,
     commonSnapshot: {
@@ -2465,13 +2468,20 @@
   }
 
   // --- Initial Load ---
-  async function loadInitialConfig() {
+  async function loadInitialConfig(options = {}) {
+    const forceObsStatus = Boolean(options && options.forceObsStatus);
+    const applyHash = !options || options.applyHash !== false;
+    const preserveUnsavedDrafts = Boolean(options && options.preserveUnsavedDrafts);
+    const myEpoch = ++state.initialConfigEpoch;
+    state.dashboardRefreshEpoch += 1;
     const statusBadge = document.getElementById('server-status-badge');
     try {
       const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
       const res = await doFetch('/api/config', { cache: 'no-store' });
+      if (myEpoch !== state.initialConfigEpoch) return false;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const cfg = await res.json();
+      if (myEpoch !== state.initialConfigEpoch) return false;
       state.config = cfg;
       state.serverUnavailable = false;
       state.configuredWidgets = Object.assign({}, (cfg && cfg.configured_widgets) || {});
@@ -2493,6 +2503,10 @@
       }
 
       applyConfigStatusBanner(cfg);
+      const btnCommonObsNamesSave = document.getElementById('btn-common-obs-names-save');
+      if (btnCommonObsNamesSave) {
+        btnCommonObsNamesSave.disabled = Boolean(state.configBlockedReason || state.serverUnavailable);
+      }
       state.widgetStyles = JSON.parse(JSON.stringify(cfg.widget_styles || {}));
 
       if (Array.isArray(cfg.ticker_presets) && cfg.ticker_presets.length > 0) {
@@ -2531,27 +2545,34 @@
 
       renderDashboard();
       syncOnboardingGuideVisibility();
-      renderIntegrationsFromConfig(cfg, { preserveInputs: false });
-      refreshYouTubeLiveStatus({ preserveInputs: false });
+      renderIntegrationsFromConfig(cfg, { preserveInputs: preserveUnsavedDrafts });
+      refreshYouTubeLiveStatus({ preserveInputs: preserveUnsavedDrafts });
       selectStyleWidget(state.activeStyleWidget);
       renderTickerPresets();
       renderTickerSceneConfig();
-      applyHashTab();
+      if (applyHash) {
+        applyHashTab();
+      }
 
       if (cfg && cfg.config_status && cfg.config_status.status === 'corrupt') {
+        state.obsStatusEpoch += 1;
         renderObsGlobalStatus('err', '設定破損のため確認停止', '設定ファイルが破損しているため OBS 接続確認を停止しています。');
       } else {
-        refreshObsStatus({ force: false });
+        refreshObsStatus({ force: forceObsStatus });
       }
+      return true;
     } catch (err) {
+      if (myEpoch !== state.initialConfigEpoch) return false;
       state.serverUnavailable = true;
       state.configBlockedReason = 'サーバー設定の読み込みに失敗したため、既存設定保護のため保存を停止しています。';
+      state.obsStatusEpoch += 1;
       if (statusBadge) {
         statusBadge.textContent = '未接続';
         statusBadge.className = 'pill pill-err';
       }
       renderObsGlobalStatus('err', 'サーバー未接続のため確認不可', '統合サーバーに接続できないため OBS 状態を確認できません。');
       showToast('サーバー設定の読み込みに失敗しました', true);
+      return false;
     }
   }
 
@@ -2616,7 +2637,23 @@
       }
     });
 
-    document.getElementById('btn-obs-status-refresh').addEventListener('click', () => {
+    document.getElementById('btn-obs-status-refresh').addEventListener('click', async () => {
+      if (state.serverUnavailable) {
+        const btn = document.getElementById('btn-obs-status-refresh');
+        state.obsStatusRefreshCount += 1;
+        if (btn) btn.disabled = true;
+        try {
+          await loadInitialConfig({
+            forceObsStatus: true,
+            applyHash: false,
+            preserveUnsavedDrafts: true,
+          });
+        } finally {
+          state.obsStatusRefreshCount = Math.max(0, state.obsStatusRefreshCount - 1);
+          if (btn) btn.disabled = state.obsStatusRefreshCount > 0;
+        }
+        return;
+      }
       refreshObsStatus({ force: true });
     });
 
@@ -2633,17 +2670,33 @@
       if (panel) panel.hidden = !panel.hidden;
     });
 
-    document.getElementById('btn-save-token').addEventListener('click', () => {
-      const val = (document.getElementById('api-token-input').value || '').trim();
-      if (typeof window.setWidgetApiToken === 'function') {
-        window.setWidgetApiToken(val);
-      }
-      document.getElementById('api-token-input').value = '';
-      document.getElementById('token-panel').hidden = true;
-      showToast('API トークンを適用しました');
-      refreshObsStatus({ force: true });
-      if (state.activeTab === 'stream-prep' || state.streamPrep.initialized || state.streamPrep.loadError) {
-        loadStreamPrepState({ preserveInputs: state.streamPrep.initialized });
+    document.getElementById('btn-save-token').addEventListener('click', async () => {
+      const btn = document.getElementById('btn-save-token');
+      const inputEl = document.getElementById('api-token-input');
+      const panelEl = document.getElementById('token-panel');
+      const val = ((inputEl && inputEl.value) || '').trim();
+      state.tokenApplyCount += 1;
+      if (btn) btn.disabled = true;
+      try {
+        if (typeof window.setWidgetApiToken === 'function') {
+          window.setWidgetApiToken(val);
+        }
+        if (inputEl) inputEl.value = '';
+        if (panelEl) panelEl.hidden = true;
+        const synced = await loadInitialConfig({
+          forceObsStatus: true,
+          applyHash: false,
+          preserveUnsavedDrafts: true,
+        });
+        if (synced) {
+          showToast('API トークンを適用しました');
+          if (state.activeTab === 'stream-prep' || state.streamPrep.initialized || state.streamPrep.loadError) {
+            loadStreamPrepState({ preserveInputs: state.streamPrep.initialized });
+          }
+        }
+      } finally {
+        state.tokenApplyCount = Math.max(0, state.tokenApplyCount - 1);
+        if (btn) btn.disabled = state.tokenApplyCount > 0;
       }
     });
 

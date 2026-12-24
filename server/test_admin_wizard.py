@@ -2462,6 +2462,448 @@ assert.strictEqual(sbRec.byId['common-obs-media-keyboard-bgm'].value, 'RecKeyboa
 """)
 
 
+    def test_lan_unauth_token_apply_resyncs_config_and_prevents_overwrite(self):
+        self._run_admin_script(r"""
+const extraIds = [
+  'ticker-scene-slot-starting', 'ticker-scene-slots-live',
+  'ticker-scene-slot-intermission', 'ticker-scene-slot-ending',
+  'btn-ticker-save-scene-map', 'btn-ticker-add-live',
+  'btn-ticker-fetch-scenes', 'ticker-scene-dup-warning',
+  'ticker-live-current-text', 'ticker-live-current-speed',
+];
+const fullCfg = defaultCfg({
+  obs_ws_port: 4455,
+  obs_password_configured: true,
+  twitcasting_client_id: 'tc_real_client_id',
+  twitcasting_has_client_credentials: true,
+  obs_audio_sources: { desktop: 'カスタムデスクトップ音声' },
+  obs_media_sources: { keyboardBgm: 'カスタム鍵盤BGM', bgm: 'PrivateBGM_Keep' },
+  obs_filter_names: { bgmFadeIn: 'FadeIn_Keep' },
+  keyboard_bgm_fade_out_ms: 800,
+  keyboard_bgm_fade_in_ms: 1500,
+  obs_scene_names: {
+    starting: '開幕待機',
+    liveMain: '本編ゲーム',
+    liveChat: '雑談枠',
+    live3: '作業枠',
+    live4: 'コラボ枠',
+    live5: '',
+    intermission: 'トイレ休憩',
+    ending: 'エンディング',
+  },
+  ticker_presets: [
+    { label: '開始', msg: '開始MSG' },
+    { label: '本編', msg: '本編MSG' },
+    { label: '雑談', msg: '雑談MSG' },
+    { label: '終了', msg: '終了MSG' },
+  ],
+  ticker_scene_map: {
+    starting: 0,
+    live: [1, 2, 1, 3],
+    intermission: 2,
+    ending: 3,
+  },
+});
+const unauthCfg = defaultCfg({
+  obs_ws_port: 4455,
+  obs_password_configured: true,
+  twitcasting_client_id: '',
+  twitcasting_has_client_credentials: true,
+  keyboard_bgm_fade_out_ms: 800,
+  keyboard_bgm_fade_in_ms: 1500,
+  ticker_presets: fullCfg.ticker_presets,
+});
+// Unauthenticated GET /api/config omits obs_* and ticker_scene_map keys completely
+delete unauthCfg.obs_scene_names;
+delete unauthCfg.obs_media_sources;
+delete unauthCfg.obs_filter_names;
+delete unauthCfg.obs_audio_sources;
+delete unauthCfg.ticker_scene_map;
+
+const saves = [];
+const obsUrls = [];
+let configFetches = 0;
+const sb = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    saves.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (url.startsWith('/api/obs/status')) {
+    obsUrls.push(url);
+    const authed = sb.windowObj._appliedToken === 'valid-lan-token';
+    if (!authed) return { ok: false, status: 403, json: async () => ({ error: 'Forbidden' }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  }
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  configFetches += 1;
+  const authed = sb.windowObj._appliedToken === 'valid-lan-token';
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(authed ? fullCfg : unauthCfg)) };
+}, { hash: '#integrations' });
+for (const id of extraIds) {
+  if (!sb.byId[id]) sb.byId[id] = new FakeEl('div', id);
+}
+vm.runInNewContext(code, sb, { filename: jsPath });
+await flush();
+
+// Initial unauthenticated load gets masked/omitted config and opens #integrations hash tab
+assert.strictEqual(sb.byId['tab-integrations'].hidden, false);
+assert.strictEqual(sb.byId['common-obs-audio-desktop'].value, '');
+assert.strictEqual(sb.byId['common-obs-media-keyboard-bgm'].value, '');
+assert.strictEqual(sb.byId['ext-tc-client-id'].value, '');
+assert.strictEqual(sb.byId['ticker-scene-slots-live'].children.length, 2);
+
+// Switch away from #integrations to ticker tab, and type unsaved drafts
+const tickerTabBtn = sb.document.querySelectorAll('.tab-btn').find((b) => b.dataset.tab === 'ticker');
+tickerTabBtn.click();
+assert.strictEqual(sb.byId['tab-ticker'].hidden, false);
+assert.strictEqual(sb.byId['tab-integrations'].hidden, true);
+
+sb.byId['ticker-text-input'].value = 'unsaved ticker draft';
+sb.byId['ticker-text-input'].dispatch('input');
+sb.byId['ticker-speed-range'].value = '120';
+sb.byId['ticker-speed-range'].dispatch('input');
+sb.byId['ext-twitch-client-id'].value = 'unsaved-tw-cid';
+sb.byId['ext-twitch-client-id'].dispatch('input');
+
+const fetchesBeforeToken = configFetches;
+const obsBeforeToken = obsUrls.length;
+sb.byId['api-token-input'].value = 'valid-lan-token';
+sb.byId['btn-save-token'].click();
+await flush();
+
+// Re-synced authenticated config, single force OBS status refresh, toast wording preserved, no forced tab switch
+assert.strictEqual(configFetches, fetchesBeforeToken + 1, 'token apply must re-fetch /api/config');
+assert.strictEqual(obsUrls.length, obsBeforeToken + 1, 'refreshObsStatus must fire exactly once (no double-fire)');
+assert.strictEqual(obsUrls[obsUrls.length - 1], '/api/obs/status?force=1');
+assert.strictEqual(sb.byId['toast-banner'].textContent, 'API トークンを適用しました');
+assert.strictEqual(sb.byId['btn-save-token'].disabled, false);
+assert.strictEqual(sb.byId['tab-ticker'].hidden, false, 'resync must not force-switch back to URL hash tab');
+assert.strictEqual(sb.byId['tab-integrations'].hidden, true);
+
+// Unsaved drafts preserved while unedited masked field (#ext-tc-client-id) is re-synced
+assert.strictEqual(sb.byId['ticker-text-input'].value, 'unsaved ticker draft');
+assert.strictEqual(sb.byId['ticker-speed-range'].value, '120');
+assert.strictEqual(sb.byId['ext-twitch-client-id'].value, 'unsaved-tw-cid');
+assert.strictEqual(sb.byId['ext-tc-client-id'].value, 'tc_real_client_id');
+
+// Authenticated OBS sources and ticker scene map restored into DOM & state
+assert.strictEqual(sb.byId['common-obs-audio-desktop'].value, 'カスタムデスクトップ音声');
+assert.strictEqual(sb.byId['common-obs-media-keyboard-bgm'].value, 'カスタム鍵盤BGM');
+assert.strictEqual(sb.byId['common-kb-bgm-fade-out-ms'].value, '800');
+assert.strictEqual(sb.byId['common-kb-bgm-fade-in-ms'].value, '1500');
+assert.strictEqual(sb.byId['ticker-scene-slots-live'].children.length, 4);
+
+// Save ticker presets & scene map WITHOUT reloading -> existing 8 scene names and map preserved
+sb.byId['btn-ticker-save-presets'].click();
+await flush();
+assert.strictEqual(saves.length, 1);
+assert.deepStrictEqual(saves[0].obs_scene_names, fullCfg.obs_scene_names);
+assert.deepStrictEqual(saves[0].ticker_scene_map, fullCfg.ticker_scene_map);
+
+sb.byId['btn-ticker-save-scene-map'].click();
+await flush();
+assert.strictEqual(saves.length, 2);
+assert.deepStrictEqual(saves[1].obs_scene_names, fullCfg.obs_scene_names);
+assert.deepStrictEqual(saves[1].ticker_scene_map, fullCfg.ticker_scene_map);
+
+// Change only BGM fade out in common tab and save WITHOUT reloading -> desktop & keyboardBgm preserved
+sb.byId['common-kb-bgm-fade-out-ms'].value = '500';
+sb.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(saves.length, 3);
+assert.deepStrictEqual(saves[2], {
+  obs_audio_sources: { desktop: 'カスタムデスクトップ音声' },
+  obs_media_sources: { keyboardBgm: 'カスタム鍵盤BGM' },
+  keyboard_bgm_fade_out_ms: 500,
+  keyboard_bgm_fade_in_ms: 1500,
+});
+""")
+
+    def test_token_apply_resync_epoch_guard_and_failure_blocks_save(self):
+        self._run_admin_script(r"""
+const extraIds = [
+  'ticker-scene-slot-starting', 'ticker-scene-slots-live',
+  'ticker-scene-slot-intermission', 'ticker-scene-slot-ending',
+  'btn-ticker-save-scene-map', 'btn-ticker-add-live',
+  'btn-ticker-fetch-scenes', 'ticker-scene-dup-warning',
+];
+const authedCfg = defaultCfg({
+  twitcasting_client_id: 'FreshTC',
+  obs_audio_sources: { desktop: 'FreshDesktop' },
+  obs_media_sources: { keyboardBgm: 'FreshKB' },
+  obs_scene_names: {
+    starting: 'AuthStart', liveMain: 'AuthLive1', liveChat: 'AuthLive2',
+    live3: 'AuthLive3', live4: '', live5: '', intermission: 'AuthBreak', ending: 'AuthEnd',
+  },
+  ticker_scene_map: { starting: 0, live: [1, 1, 2], intermission: 2, ending: 3 },
+});
+const maskedCfg = defaultCfg({ twitcasting_client_id: '' });
+delete maskedCfg.obs_scene_names;
+delete maskedCfg.obs_audio_sources;
+delete maskedCfg.obs_media_sources;
+delete maskedCfg.ticker_scene_map;
+
+// Part A: Stale unauthenticated response arriving AFTER authenticated resync must be discarded (ST-3)
+let resolveStaleUnauth;
+let callNum = 0;
+const savesA = [];
+const sbA = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    savesA.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  callNum += 1;
+  if (callNum === 1) {
+    return new Promise((resolve) => { resolveStaleUnauth = resolve; });
+  }
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(authedCfg)) };
+});
+for (const id of extraIds) {
+  if (!sbA.byId[id]) sbA.byId[id] = new FakeEl('div', id);
+}
+vm.runInNewContext(code, sbA, { filename: jsPath });
+await flush();
+sbA.byId['api-token-input'].value = 'tok-ok';
+sbA.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbA.byId['common-obs-audio-desktop'].value, 'FreshDesktop');
+assert.strictEqual(sbA.byId['ext-tc-client-id'].value, 'FreshTC');
+
+resolveStaleUnauth({ ok: true, status: 200, json: async () => maskedCfg });
+await flush();
+assert.strictEqual(sbA.byId['common-obs-audio-desktop'].value, 'FreshDesktop', 'stale unauth response must be ignored');
+assert.strictEqual(sbA.byId['common-obs-media-keyboard-bgm'].value, 'FreshKB');
+assert.strictEqual(sbA.byId['ext-tc-client-id'].value, 'FreshTC');
+sbA.byId['btn-ticker-save-presets'].click();
+await flush();
+assert.deepStrictEqual(savesA[0].obs_scene_names, authedCfg.obs_scene_names);
+assert.deepStrictEqual(savesA[0].ticker_scene_map, authedCfg.ticker_scene_map);
+
+// Part B: Stale failure arriving AFTER authenticated resync must be discarded (ST-3)
+let rejectStaleFail;
+let callNumB = 0;
+const savesB = [];
+const sbB = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    savesB.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  callNumB += 1;
+  if (callNumB === 1) {
+    return new Promise((_, reject) => { rejectStaleFail = reject; });
+  }
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(authedCfg)) };
+});
+vm.runInNewContext(code, sbB, { filename: jsPath });
+await flush();
+sbB.byId['api-token-input'].value = 'tok-ok';
+sbB.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbB.byId['server-status-badge'].textContent, '接続中');
+rejectStaleFail(new Error('late timeout'));
+await flush();
+assert.strictEqual(sbB.byId['server-status-badge'].textContent, '接続中', 'stale failure must not flip server to unavailable');
+assert.strictEqual(sbB.byId['common-obs-audio-desktop'].value, 'FreshDesktop');
+sbB.byId['common-kb-bgm-fade-out-ms'].value = '600';
+sbB.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(savesB.length, 1);
+
+// Part C: Token apply resync failure sets serverUnavailable/configBlockedReason, blocks saves, and does not stick button
+let failConfig = false;
+const savesC = [];
+const sbC = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    savesC.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  if (failConfig) return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(maskedCfg)) };
+});
+vm.runInNewContext(code, sbC, { filename: jsPath });
+await flush();
+failConfig = true;
+sbC.byId['api-token-input'].value = 'tok-ok';
+sbC.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbC.byId['server-status-badge'].textContent, '未接続');
+assert.strictEqual(sbC.byId['toast-banner'].textContent, 'サーバー設定の読み込みに失敗しました');
+assert.strictEqual(sbC.byId['btn-save-token'].disabled, false, 'failed resync must not leave apply button disabled');
+sbC.byId['btn-ticker-save-presets'].click();
+sbC.byId['common-obs-media-keyboard-bgm'].value = 'MustNotSave';
+sbC.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(savesC.length, 0, 'failed resync must block saves to protect existing config');
+
+// Part D: Wrong token reopens token panel, then valid token recovers without reload
+const sbD = makeSandbox(async (url) => {
+  const authed = sbD.windowObj._appliedToken === 'good-token';
+  if (url.startsWith('/api/obs/status')) {
+    if (!authed) return { ok: false, status: 403, json: async () => ({ error: 'Forbidden' }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  }
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(authed ? authedCfg : maskedCfg)) };
+});
+vm.runInNewContext(code, sbD, { filename: jsPath });
+await flush();
+sbD.byId['api-token-input'].value = 'bad-token';
+sbD.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbD.byId['token-panel'].hidden, false, 'wrong token must reopen token panel');
+assert.strictEqual(sbD.byId['btn-save-token'].disabled, false);
+assert.ok(sbD.byId['obs-status-badge'].textContent.includes('API トークンが必要'));
+
+sbD.byId['api-token-input'].value = 'good-token';
+sbD.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbD.byId['token-panel'].hidden, true);
+assert.ok(sbD.byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
+assert.strictEqual(sbD.byId['common-obs-audio-desktop'].value, 'FreshDesktop');
+""")
+
+    def test_server_unavailable_recovery_via_refresh_and_token_apply(self):
+        self._run_admin_script(r"""
+const backCfg = defaultCfg({
+  obs_audio_sources: { desktop: 'BackDesktop' },
+  obs_media_sources: { keyboardBgm: 'BackKB' },
+  keyboard_bgm_fade_out_ms: 900,
+  keyboard_bgm_fade_in_ms: 1400,
+});
+
+// Part A: ST-1 recovery via #btn-obs-status-refresh clears serverUnavailable, configBlockedReason, badge, and stuck save button
+let downA = true;
+const savesA = [];
+const sbA = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    savesA.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (downA) throw new Error('ECONNREFUSED');
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(backCfg)) };
+}, { hash: '#integrations' });
+vm.runInNewContext(code, sbA, { filename: jsPath });
+await flush();
+assert.strictEqual(sbA.byId['server-status-badge'].textContent, '未接続');
+assert.ok(sbA.byId['obs-status-badge'].textContent.includes('サーバー未接続のため確認不可'));
+
+// Clicking common obs names save while unavailable disables it in finally
+sbA.byId['common-obs-media-keyboard-bgm'].value = 'ShouldBlock';
+sbA.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(savesA.length, 0);
+assert.strictEqual(sbA.byId['btn-common-obs-names-save'].disabled, true);
+
+// Switch to common tab, restore server, click refresh button (no reload)
+const commonTabBtn = sbA.document.querySelectorAll('.tab-btn').find((b) => b.dataset.tab === 'common');
+commonTabBtn.click();
+downA = false;
+sbA.byId['btn-obs-status-refresh'].click();
+await flush();
+assert.strictEqual(sbA.byId['server-status-badge'].textContent, '接続中');
+assert.ok(sbA.byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
+assert.strictEqual(sbA.byId['btn-obs-status-refresh'].disabled, false);
+assert.strictEqual(sbA.byId['btn-common-obs-names-save'].disabled, false, 'recovery must clear stuck disabled state');
+assert.strictEqual(sbA.byId['common-obs-audio-desktop'].value, 'BackDesktop');
+assert.strictEqual(sbA.byId['common-obs-media-keyboard-bgm'].value, 'BackKB');
+assert.strictEqual(sbA.byId['tab-common'].hidden, false, 'refresh recovery must not force-switch back to URL hash tab');
+
+sbA.byId['common-kb-bgm-fade-in-ms'].value = '2000';
+sbA.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(savesA.length, 1);
+assert.deepStrictEqual(savesA[0], {
+  obs_audio_sources: { desktop: 'BackDesktop' },
+  obs_media_sources: { keyboardBgm: 'BackKB' },
+  keyboard_bgm_fade_out_ms: 900,
+  keyboard_bgm_fade_in_ms: 2000,
+});
+
+// Part B: ST-1 recovery via #btn-save-token clears serverUnavailable and stuck save button
+let downB = true;
+const savesB = [];
+const sbB = makeSandbox(async (url, opts) => {
+  if (url === '/api/twitch/save-config') {
+    savesB.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ status: 'saved' }) };
+  }
+  if (downB) throw new Error('ECONNREFUSED');
+  if (url.startsWith('/api/obs/status')) return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(backCfg)) };
+});
+vm.runInNewContext(code, sbB, { filename: jsPath });
+await flush();
+sbB.byId['common-obs-media-keyboard-bgm'].value = 'ShouldBlock';
+sbB.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(sbB.byId['btn-common-obs-names-save'].disabled, true);
+assert.strictEqual(savesB.length, 0);
+
+downB = false;
+sbB.byId['api-token-input'].value = 'valid-token';
+sbB.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbB.byId['server-status-badge'].textContent, '接続中');
+assert.ok(sbB.byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
+assert.strictEqual(sbB.byId['btn-save-token'].disabled, false);
+assert.strictEqual(sbB.byId['btn-common-obs-names-save'].disabled, false);
+assert.strictEqual(sbB.byId['common-obs-audio-desktop'].value, 'BackDesktop');
+sbB.byId['common-kb-bgm-fade-out-ms'].value = '700';
+sbB.byId['btn-common-obs-names-save'].click();
+await flush();
+assert.strictEqual(savesB.length, 1);
+assert.strictEqual(savesB[0].obs_audio_sources.desktop, 'BackDesktop');
+
+// Part C: ST-2 / ST-3 corrupt config returned on token apply blocks saves and discards stale OBS status; repair recovers
+let resolveSlowObs;
+let cfgMode = 'ok';
+const sbC = makeSandbox(async (url) => {
+  if (url.startsWith('/api/obs/status')) {
+    if (cfgMode === 'ok') {
+      return new Promise((resolve) => { resolveSlowObs = resolve; });
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) };
+  }
+  if (url.startsWith('/api/youtube/live/status')) return { ok: true, status: 200, json: async () => ({}) };
+  if (cfgMode === 'corrupt') {
+    return { ok: true, status: 200, json: async () => defaultCfg({ config_status: { status: 'corrupt', error: 'bad json detail' } }) };
+  }
+  return { ok: true, status: 200, json: async () => backCfg };
+});
+vm.runInNewContext(code, sbC, { filename: jsPath });
+await flush();
+cfgMode = 'corrupt';
+sbC.byId['api-token-input'].value = 'tok';
+sbC.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbC.byId['config-error-banner'].hidden, false);
+assert.strictEqual(sbC.byId['config-error-detail'].textContent, 'bad json detail');
+assert.ok(sbC.byId['obs-status-badge'].textContent.includes('設定破損'));
+assert.strictEqual(sbC.byId['btn-common-obs-names-save'].disabled, true);
+
+resolveSlowObs({ ok: true, status: 200, json: async () => ({ ok: true, reason: 'ok', port: 4455 }) });
+await flush();
+assert.ok(sbC.byId['obs-status-badge'].textContent.includes('設定破損'), 'stale OBS status must not overwrite corrupt state');
+
+cfgMode = 'repaired';
+sbC.byId['api-token-input'].value = 'tok';
+sbC.byId['btn-save-token'].click();
+await flush();
+assert.strictEqual(sbC.byId['config-error-banner'].hidden, true);
+assert.strictEqual(sbC.byId['btn-common-obs-names-save'].disabled, false);
+assert.ok(sbC.byId['obs-status-badge'].textContent.includes('OBS 接続済み'));
+""")
+
+
 class TestKeyboardBgmFadeConfig(_AdminServerTestBase):
     def test_keyboard_bgm_fade_ms_validation_atomicity_and_corrupt_fallback(self):
         # 初期状態: 既存キー（Private 固有キー含む）を保存しておく
