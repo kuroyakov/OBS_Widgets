@@ -39,13 +39,18 @@ CROSS_ORIGINS = (
 
 
 def _raw_http_request(port, method, path, body=b"", headers=None):
+    header_items = list((headers or {}).items())
+    return _raw_http_request_items(port, method, path, body=body, header_items=header_items)
+
+
+def _raw_http_request_items(port, method, path, body=b"", header_items=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        req_headers = dict(headers or {})
+        items = list(header_items or [])
         conn.putrequest(method, path)
-        for k, v in req_headers.items():
+        for k, v in items:
             conn.putheader(k, v)
-        if body is not None and "Content-Length" not in {k.title() for k in req_headers}:
+        if body is not None and "Content-Length" not in {k.title() for k, _ in items}:
             conn.putheader("Content-Length", str(len(body)))
         conn.endheaders(body or b"")
         resp = conn.getresponse()
@@ -68,6 +73,9 @@ class TestSecurityCorsOriginHardening(unittest.TestCase):
                     "client_id": "dummy-client-id",
                     "access_token": "dummy-access-token",
                     "broadcaster_id": "99999",
+                    "channel_name": "my_channel",
+                    "youtube_handle": "@my_yt",
+                    "twitcasting_user_id": "tc-user-1",
                     "obs_password": "secret-obs-password",
                     "api_token": "secret-api-token",
                     "current_ticker": "initial ticker",
@@ -142,6 +150,98 @@ class TestSecurityCorsOriginHardening(unittest.TestCase):
         self.assertNotIn("access-control-allow-origin", hdrs_no)
         self.assertEqual(json.loads(body_no.decode("utf-8"))["api_token"], "secret-api-token")
 
+    def test_auth_token_and_end_headers_reject_multi_value_origins(self):
+        same_origin = f"http://127.0.0.1:{self.port}"
+        evil_origin = "https://evil.example"
+
+        # 複数 Origin ヘッダ行・カンマ区切り多値の越境/null混在ケース
+        rejected_token_cases = [
+            [("Origin", same_origin), ("Origin", evil_origin)],
+            [("Origin", evil_origin), ("Origin", same_origin)],
+            [("Origin", same_origin), ("Origin", "null")],
+            [("Origin", f"{same_origin}, {evil_origin}")],
+            [("Origin", f"{evil_origin}, {same_origin}")],
+            [("Origin", f"{same_origin}, null")],
+        ]
+        for header_items in rejected_token_cases:
+            st, hdrs, body = _raw_http_request_items(
+                self.port, "GET", "/api/auth/token", header_items=header_items
+            )
+            self.assertEqual(st, 403, f"GET /api/auth/token with {header_items} should be 403")
+            self.assertNotIn("access-control-allow-origin", hdrs)
+            self.assertNotIn("secret-api-token", body.decode("utf-8"))
+
+            st_cfg, hdrs_cfg, _ = _raw_http_request_items(
+                self.port, "GET", "/api/config", header_items=header_items
+            )
+            self.assertEqual(st_cfg, 200)
+            self.assertNotIn("access-control-allow-origin", hdrs_cfg)
+
+        # 同一オリジンの重複 (複数行・カンマ区切り) でも end_headers() は ACAO を反射しない
+        duplicate_same_cases = [
+            [("Origin", same_origin), ("Origin", same_origin)],
+            [("Origin", f"{same_origin}, {same_origin}")],
+        ]
+        for header_items in duplicate_same_cases:
+            st_sub, hdrs_sub, _ = _raw_http_request_items(
+                self.port, "GET", "/api/subtitle/lang", header_items=header_items
+            )
+            self.assertEqual(st_sub, 200)
+            self.assertNotIn("access-control-allow-origin", hdrs_sub)
+
+        # 単一の同一オリジンは ACAO を反射する
+        st_single, hdrs_single, _ = _raw_http_request_items(
+            self.port, "GET", "/api/subtitle/lang", header_items=[("Origin", same_origin)]
+        )
+        self.assertEqual(st_single, 200)
+        self.assertEqual(hdrs_single.get("access-control-allow-origin"), same_origin)
+
+    def test_config_masks_client_id_and_broadcaster_id_when_unauthenticated(self):
+        same_origin = f"http://127.0.0.1:{self.port}"
+
+        # 1) 認証済み (localhost 同一オリジン) -> 実値返却
+        st_local, _, body_local = _raw_http_request(
+            self.port, "GET", "/api/config", headers={"Origin": same_origin}
+        )
+        self.assertEqual(st_local, 200)
+        data_local = json.loads(body_local.decode("utf-8"))
+        self.assertEqual(data_local["client_id"], "dummy-client-id")
+        self.assertEqual(data_local["broadcaster_id"], "99999")
+
+        # 2) Origin: null -> マスク (公開識別子は維持)
+        st_null, _, body_null = _raw_http_request(
+            self.port, "GET", "/api/config", headers={"Origin": "null"}
+        )
+        self.assertEqual(st_null, 200)
+        data_null = json.loads(body_null.decode("utf-8"))
+        self.assertEqual(data_null["client_id"], "")
+        self.assertEqual(data_null["broadcaster_id"], "")
+        self.assertEqual(data_null["twitcasting_user_id"], "tc-user-1")
+        self.assertEqual(data_null["channel_name"], "my_channel")
+        self.assertEqual(data_null["youtube_handle"], "@my_yt")
+
+        # 3) LAN 未認証 -> マスク、LAN トークン付き -> 実値返却
+        with mock.patch.object(
+            server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
+        ):
+            st_lan, _, body_lan = _raw_http_request(self.port, "GET", "/api/config")
+            self.assertEqual(st_lan, 200)
+            data_lan = json.loads(body_lan.decode("utf-8"))
+            self.assertEqual(data_lan["client_id"], "")
+            self.assertEqual(data_lan["broadcaster_id"], "")
+            self.assertEqual(data_lan["twitcasting_user_id"], "tc-user-1")
+
+            st_lan_tok, _, body_lan_tok = _raw_http_request(
+                self.port,
+                "GET",
+                "/api/config",
+                headers={"X-Widget-Token": "secret-api-token"},
+            )
+            self.assertEqual(st_lan_tok, 200)
+            data_lan_tok = json.loads(body_lan_tok.decode("utf-8"))
+            self.assertEqual(data_lan_tok["client_id"], "dummy-client-id")
+            self.assertEqual(data_lan_tok["broadcaster_id"], "99999")
+
     def test_config_and_status_hide_secrets_from_cross_origin_without_token(self):
         with mock.patch.object(
             server_handler,
@@ -161,6 +261,11 @@ class TestSecurityCorsOriginHardening(unittest.TestCase):
                 self.assertNotIn("access-control-allow-origin", hdrs_c)
                 data_c = json.loads(body_c.decode("utf-8"))
                 self.assertEqual(data_c["obs_password"], "")
+                self.assertEqual(data_c["client_id"], "")
+                self.assertEqual(data_c["broadcaster_id"], "")
+                self.assertEqual(data_c["twitcasting_user_id"], "tc-user-1")
+                self.assertEqual(data_c["channel_name"], "my_channel")
+                self.assertEqual(data_c["youtube_handle"], "@my_yt")
                 self.assertNotIn("obs_scene_names", data_c)
 
                 # /api/status
@@ -186,6 +291,8 @@ class TestSecurityCorsOriginHardening(unittest.TestCase):
             self.assertEqual(st_tok, 200)
             data_tok = json.loads(body_tok.decode("utf-8"))
             self.assertEqual(data_tok["obs_password"], "secret-obs-password")
+            self.assertEqual(data_tok["client_id"], "dummy-client-id")
+            self.assertEqual(data_tok["broadcaster_id"], "99999")
             self.assertEqual(data_tok["obs_scene_names"], ["MainScene"])
 
     def test_cross_origin_posts_blocked_without_side_effects_and_allowed_with_token(self):

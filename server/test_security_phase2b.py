@@ -166,6 +166,19 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
             f.write("window.ENV = { secret: true };\n")
         with open(os.path.join(self.ext_dir, "launcher_config.json.bak"), "w", encoding="utf-8") as f:
             f.write("{}\n")
+        for extra_name in (
+            "launcher_config.json.tmp.1",
+            "avatar_layouts.json.tmp.1",
+            "cubase_bridge_config.json.tmp.1",
+            "arbitrary_state.json.tmp.1234",
+            "arbitrary_state.json.tmp.1234.5678",
+            "arbitrary_state.json.corrupt",
+            "arbitrary_state.json.corrupt-20261224",
+            "arbitrary_state.json.tmp",
+            "arbitrary_state.json.bak",
+        ):
+            with open(os.path.join(self.ext_dir, extra_name), "w", encoding="utf-8") as f:
+                f.write('{"secret":"blocked"}\n')
 
         self.outside_secret = os.path.join(self.tmpdir.name, "outside_secret.txt")
         with open(self.outside_secret, "w", encoding="utf-8") as f:
@@ -179,6 +192,10 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
         os.symlink(os.path.join(self.ext_dir, "twitch_config.json"), os.path.join(self.ext_dir, "alias_cfg.txt"))
         os.symlink(os.path.join(self.ext_dir, "secret.py"), os.path.join(self.ext_dir, "alias_py.txt"))
         os.symlink(os.path.join(self.ext_dir, "env-config.local.js"), os.path.join(self.ext_dir, "alias_env.js"))
+        os.symlink(
+            os.path.join(self.ext_dir, "arbitrary_state.json.tmp.1234"),
+            os.path.join(self.ext_dir, "alias_tmp.txt"),
+        )
 
         self.patch_mounts = mock.patch.object(
             server_handler,
@@ -246,6 +263,19 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
             "/Controller/alias_py.txt",
             "/Controller/twitch_config.json",
             "/Controller/launcher_config.json.bak",
+            "/Controller/launcher_config.json.tmp.1",
+            "/Controller/avatar_layouts.json.tmp.1",
+            "/Controller/cubase_bridge_config.json.tmp.1",
+            "/Controller/arbitrary_state.json.tmp.1234",
+            "/Controller/arbitrary_state.json.tmp.1234.5678",
+            "/Controller/arbitrary_state.json.corrupt",
+            "/Controller/arbitrary_state.json.corrupt-20261224",
+            "/Controller/arbitrary_state.json.tmp",
+            "/Controller/arbitrary_state.json.bak",
+            "/Controller/alias_tmp.txt",
+            "/launcher_config.json.tmp.1",
+            "/avatar_layouts.json.tmp.1",
+            "/cubase_bridge_config.json.tmp.1",
             "/Controller/.hidden.txt",
         )
         for path in blocked:
@@ -263,6 +293,30 @@ class TestStaticWhitelistPhase2b(unittest.TestCase):
                 for method in ("GET", "HEAD"):
                     status, _, _ = _raw_http_request(self.port, method, path)
                     self.assertEqual(status, 403, f"{method} {path} should be 403, got {status}")
+
+    def test_blocked_static_constants_and_guards_are_symmetric(self):
+        expected_prefixes = set(f"{name}." for name in server_handler._BLOCKED_STATIC_FILENAMES)
+        expected_prefixes.add("env-config.local.js.")
+        self.assertEqual(set(server_handler._BLOCKED_STATIC_FILENAME_PREFIXES), expected_prefixes)
+
+        dummy_handler = server_handler.UnifiedWidgetHandler.__new__(
+            server_handler.UnifiedWidgetHandler
+        )
+        dummy_handler._client_is_local = lambda: True
+
+        for name in server_handler._BLOCKED_STATIC_FILENAMES:
+            self.assertTrue(dummy_handler._is_static_blocked(f"/Controller/{name}"))
+            self.assertFalse(dummy_handler._is_static_request_allowed(f"/Controller/{name}"))
+            self.assertTrue(dummy_handler._is_static_blocked(f"/Controller/{name}.tmp.1"))
+            self.assertFalse(dummy_handler._is_static_request_allowed(f"/Controller/{name}.tmp.1"))
+
+        for ext in server_handler._BLOCKED_STATIC_EXTENSIONS:
+            sample = f"/Controller/sample_file{ext}"
+            self.assertTrue(dummy_handler._is_static_blocked(sample), f"_is_static_blocked missed {sample}")
+            self.assertFalse(
+                dummy_handler._is_static_request_allowed(sample),
+                f"_is_static_request_allowed missed {sample}",
+            )
 
     def test_translate_path_defense_in_depth_blocks_disallowed_paths(self):
         dummy_handler = server_handler.UnifiedWidgetHandler.__new__(

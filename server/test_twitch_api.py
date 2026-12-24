@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -22,6 +23,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from server import config as server_config  # noqa: E402
 from server import handler as server_handler  # noqa: E402
 from server import twitch_api  # noqa: E402
 
@@ -1231,6 +1233,151 @@ class TestOptionalPinnedCommentScopesAndChatApis(unittest.TestCase):
         self.assertEqual(captured[-1][0], "GET")
         qs_get = urllib.parse.parse_qs(captured[-1][1].split("?", 1)[1])
         self.assertEqual(qs_get, {"broadcaster_id": ["123"], "moderator_id": ["123"]})
+
+
+class TestSaveConfigValidationBehavior(unittest.TestCase):
+    """Issue #225: POST /api/twitch/save-config の不要な validate_twitch_token 通信・2回目保存を抑止。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmpdir.name, "twitch_config.json")
+        self._write_cfg({
+            "client_id": "cid-1",
+            "client_secret": "csec-1",
+            "access_token": "tok-1",
+            "refresh_token": "rtok-1",
+            "broadcaster_id": "99999",
+            "channel_name": "streamer",
+            "current_ticker": "initial",
+            "api_token": "secret-api-token",
+        })
+        self.patchers = [
+            mock.patch.object(server_config, "CONFIG_FILE", self.cfg_path),
+            mock.patch.object(server_handler, "get_or_create_api_token", return_value="secret-api-token"),
+        ]
+        for p in self.patchers:
+            p.start()
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), server_handler.UnifiedWidgetHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+        for p in reversed(self.patchers):
+            p.stop()
+        server_config._CONFIG_CACHE["key"] = None
+        server_config._CONFIG_CACHE["value"] = None
+        self.tmpdir.cleanup()
+
+    def _write_cfg(self, data):
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def _post_save_config(self, payload, headers=None):
+        req_headers = {"Content-Type": "application/json"}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/twitch/save-config",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=req_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_local_config_save_skips_external_validation_even_without_broadcaster_id(self):
+        self._write_cfg({
+            "client_id": "cid-1",
+            "access_token": "expired-tok",
+            "broadcaster_id": "",
+            "channel_name": "streamer",
+            "current_ticker": "initial",
+            "api_token": "secret-api-token",
+        })
+        real_save = server_handler.save_twitch_config
+        with (
+            mock.patch.object(server_handler, "validate_twitch_token") as mock_validate,
+            mock.patch.object(server_handler, "get_broadcaster_id_by_login") as mock_get_bid,
+            mock.patch.object(server_handler, "save_twitch_config", wraps=real_save) as mock_save,
+        ):
+            st, body = self._post_save_config({"current_ticker": "updated ticker"})
+        self.assertEqual(st, 200)
+        self.assertEqual(body["status"], "saved")
+        self.assertEqual(body["token_info"], {"skipped": True})
+        mock_validate.assert_not_called()
+        mock_get_bid.assert_not_called()
+        self.assertEqual(mock_save.call_count, 1)
+
+    def test_twitch_key_save_validates_and_skips_second_write_when_broadcaster_id_unchanged(self):
+        real_save = server_handler.save_twitch_config
+        for key, value in (
+            ("access_token", "tok-2"),
+            ("refresh_token", "rtok-2"),
+            ("client_id", "cid-2"),
+            ("client_secret", "csec-2"),
+            ("broadcaster_id", "99999"),
+            ("channel_name", "streamer2"),
+        ):
+            with self.subTest(key=key):
+                with (
+                    mock.patch.object(
+                        server_handler,
+                        "validate_twitch_token",
+                        return_value={"valid": True, "user_id": "99999", "login": "streamer"},
+                    ) as mock_validate,
+                    mock.patch.object(server_handler, "save_twitch_config", wraps=real_save) as mock_save,
+                ):
+                    st, body = self._post_save_config({key: value})
+                self.assertEqual(st, 200)
+                self.assertEqual(body["broadcaster_id"], "99999")
+                self.assertTrue(body["token_info"]["valid"])
+                self.assertGreaterEqual(mock_validate.call_count, 1)
+                self.assertEqual(mock_save.call_count, 1, f"unexpected 2nd save for key={key}")
+
+    def test_twitch_key_save_writes_second_time_only_when_broadcaster_id_changes(self):
+        real_save = server_handler.save_twitch_config
+        with (
+            mock.patch.object(
+                server_handler,
+                "validate_twitch_token",
+                return_value={"valid": True, "user_id": "88888", "login": "new_streamer"},
+            ) as mock_validate,
+            mock.patch.object(server_handler, "save_twitch_config", wraps=real_save) as mock_save,
+        ):
+            st, body = self._post_save_config({"client_secret": "csec-new"})
+        self.assertEqual(st, 200)
+        self.assertEqual(body["broadcaster_id"], "88888")
+        mock_validate.assert_called_once()
+        self.assertEqual(mock_save.call_count, 2)
+        self.assertEqual(mock_save.call_args_list[1].args[0], {"broadcaster_id": "88888"})
+
+    def test_oauth_state_save_reuses_single_validate_call(self):
+        real_save = server_handler.save_twitch_config
+        state = server_handler._issue_oauth_state()
+        with (
+            mock.patch.object(
+                server_handler.UnifiedWidgetHandler, "_client_is_local", return_value=False
+            ),
+            mock.patch.object(
+                server_handler,
+                "validate_twitch_token",
+                return_value={"valid": True, "user_id": "99999", "login": "streamer"},
+            ) as mock_validate,
+            mock.patch.object(server_handler, "save_twitch_config", wraps=real_save) as mock_save,
+        ):
+            st, body = self._post_save_config({"oauth_state": state, "access_token": "tok-oauth"})
+        self.assertEqual(st, 200)
+        self.assertEqual(body["status"], "saved")
+        self.assertEqual(body["broadcaster_id"], "99999")
+        self.assertTrue(body["token_info"]["valid"])
+        mock_validate.assert_called_once()
+        self.assertEqual(mock_save.call_count, 1)
 
 
 if __name__ == "__main__":
