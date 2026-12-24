@@ -46,7 +46,9 @@ flowchart LR
 - **バッジにトークン未設定・認証エラー（`401` / `403`）が出る**:
   - 拡張機能のオプション画面で、`http://localhost:8080/api/auth/token` の最新の `api_token` を再入力して保存し、字幕ちゃんタブをリロードしてください（トークン未設定や通信失敗時でも字幕ちゃん本体の音声認識は停止しません）。
 - **OBS WebSocket に接続できない（翻訳ブリッジが動かない）**:
-  - OBS Studio の WebSocket サーバーが有効（ポート `4455`）で、`twitch_config.json` の `obs_password` または `shared/env-config.local.js` の `OBS_DEFAULT_PASSWORD` が一致しているか確認してください。
+  - 接続先ポートとパスワードは、接続・再接続のたびに `/api/config`（Admin「共通設定」／`data/twitch_config.json` の `obs_ws_port`〔既定 `4455`〕と `obs_password`）へ自動追従します。タブを開いたまま OBS と Admin の設定を合わせれば、リロードなしで自動再接続されます。
+  - 認証に失敗した場合（close code `4009`）は画面右下のバッジに `OBS認証失敗` が表示され、DevTools コンソールにパスワードを含まない診断ログ（ポート番号・close code 等）が出力されます。OBS 側と Admin 側の設定を一致させて自動再接続に成功すると、バッジ表示は自動で解除されます。
+  - 接続が拒否される場合は、OBS Studio の WebSocket サーバーが有効になっているか、および Admin の `obs_ws_port` が OBS 側ポートと一致しているか確認してください。
 - **拡張が字幕ちゃんページで動かない**:
   - 対象 URL は `https://sayonari.github.io/jimakuChan/*` および `https://www.sayonari.com/trans_asr/*` です。拡張を読み込み直した場合は字幕ちゃんタブをリロードしてください。
 
