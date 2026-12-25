@@ -1294,18 +1294,9 @@ _BLOCKED_STATIC_FILENAMES = frozenset({
     "youtube_api_client_secret.json",
     "youtube_api_state.json",
 })
-_BLOCKED_STATIC_FILENAME_PREFIXES = (
-    "twitch_config.json.",
-    "pngtuber_config.json.",
-    "voice_command_config.json.",
-    "subtitle_mute_link_state.json.",
-    "away_mic_mute_state.json.",
-    "comment_viewer_users.json.",
-    "stream_prep.json.",
-    "youtube_api_client_secret.json.",
-    "youtube_api_state.json.",
-    "env-config.local.js.",
-)
+_BLOCKED_STATIC_FILENAME_PREFIXES = tuple(
+    f"{name}." for name in sorted(_BLOCKED_STATIC_FILENAMES)
+) + ("env-config.local.js.",)
 _BLOCKED_STATIC_EXTENSIONS = (
     ".py",
     ".pyc",
@@ -1321,11 +1312,33 @@ _BLOCKED_STATIC_EXTENSIONS = (
     ".migrated",
 )
 
+# POST /api/twitch/save-config で Twitch 認証検証・ステータスキャッシュ無効化を起動するキー集合
+_TWITCH_CONFIG_VALIDATION_KEYS = frozenset({
+    "access_token",
+    "refresh_token",
+    "client_id",
+    "client_secret",
+    "broadcaster_id",
+    "channel_name",
+})
+
 
 def _is_migrated_segment(segment):
     """移行退避済みファイル・ディレクトリ (.migrated / .migrated-*) を判定する。"""
     lower = segment.lower()
     return lower.endswith(".migrated") or ".migrated-" in lower
+
+
+def _is_temp_or_corrupt_filename(filename):
+    """一時・破損退避・バックアップ退避ファイル (*.tmp.* / *.corrupt.* / *.corrupt-* / *.bak.* / *.bak-*) を判定する。"""
+    lower = filename.lower()
+    return (
+        ".tmp." in lower
+        or ".corrupt." in lower
+        or ".corrupt-" in lower
+        or ".bak." in lower
+        or ".bak-" in lower
+    )
 
 # OBS Hub WebSocket 配信設定 (Issue #197)
 _OBS_HUB_WS_AUTH_TIMEOUT_SEC = 3.0
@@ -1453,10 +1466,10 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         return self._is_same_request_origin(origin)
 
     def end_headers(self):
-        origin = (self.headers.get("Origin") or "").strip()
-        # 同一オリジンのみ Access-Control-Allow-Origin を反射する
-        if self._origin_is_allowed(origin):
-            self.send_header("Access-Control-Allow-Origin", origin)
+        origins = self._all_origins()
+        # 単一の同一オリジンのみ Access-Control-Allow-Origin を反射する
+        if len(origins) == 1 and self._origin_is_allowed(origins[0]):
+            self.send_header("Access-Control-Allow-Origin", origins[0])
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Widget-Token")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -1674,7 +1687,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             basename in _BLOCKED_STATIC_FILENAMES
             or basename.startswith(_BLOCKED_STATIC_FILENAME_PREFIXES)
             or (path_segments and path_segments[0] in ("server", "server_modules", "certs", "logs", "tools", "data"))
-            or lower_path.endswith((".py", ".pyc", ".command", ".sh", ".lua", ".pem", ".key", ".jsonl", ".migrated"))
+            or lower_path.endswith(_BLOCKED_STATIC_EXTENSIONS)
+            or _is_temp_or_corrupt_filename(basename)
             or any(_is_migrated_segment(seg) for seg in path_segments)
             or any(seg.startswith(".") and seg != ".well-known" for seg in path_segments)
         ):
@@ -1763,6 +1777,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 real_basename_lower in _BLOCKED_STATIC_FILENAMES
                 or real_basename_lower.startswith(_BLOCKED_STATIC_FILENAME_PREFIXES)
                 or real_basename_lower.endswith(_BLOCKED_STATIC_EXTENSIONS)
+                or _is_temp_or_corrupt_filename(real_basename_lower)
             ):
                 return False
             if real_basename_lower == "env-config.local.js" and not self._client_is_local():
@@ -1945,13 +1960,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             self.path = urllib.parse.quote(rewritten, safe="/:@-._~") + (f"?{parsed.query}" if parsed.query else "")
             parsed = urllib.parse.urlparse(self.path)
 
-        # 0-D0. API トークン発行（localhost 限定、Origin: null および越境 Origin は拒否）
+        # 0-D0. API トークン発行（localhost 限定、Origin: null および越境 Origin は多値含め全件検証で拒否）
         if parsed.path == "/api/auth/token":
-            origin = (self.headers.get("Origin") or "").strip()
+            origins = self._all_origins()
             if (
                 self._client_is_local()
                 and not self._is_null_origin()
-                and (not origin or self._is_same_request_origin(origin))
+                and all(self._is_same_request_origin(o) for o in origins)
             ):
                 self.send_json({"api_token": get_or_create_api_token()})
             else:
@@ -1999,8 +2014,8 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     "twitcasting_has_access_token": bool(config.get("twitcasting_access_token")),
                     "twitcasting_user_id": config.get("twitcasting_user_id", ""),
                     "twitcasting_token_expires_at": _safe_int_config(config.get("twitcasting_token_expires_at"), 0),
-                    "broadcaster_id": config.get("broadcaster_id", ""),
-                    "client_id": config.get("client_id", ""),
+                    "broadcaster_id": config.get("broadcaster_id", "") if can_write else "",
+                    "client_id": config.get("client_id", "") if can_write else "",
                     "twitch_has_client_secret": bool(config.get("client_secret")),
                     "twitch_has_access_token": bool(config.get("access_token")),
                     "redirect_uris": {
@@ -5209,6 +5224,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
             # /api/twitch/auth から誰でも取得できるため、それ以外のキーや検証できない
             # トークンを含む保存は拒否する。認証済み経路の fail-open とは別扱いで、
             # この経路は fail-closed とする。
+            oauth_token_check = None
             if oauth_state_ok and not self._can_write():
                 extra_keys = [k for k in req_data if k != "access_token"]
                 token_candidate = str(req_data.get("access_token") or "")
@@ -5223,13 +5239,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     })
                     self.send_json({"error": "Access token could not be validated"}, 403)
                     return
+                oauth_token_check = token_check
             # チャンネル一致チェック (Issue #99): access_token を含む保存では、
             # 設定済み broadcaster と異なるユーザーの有効なトークンを拒否する
             incoming_token = req_data.get("access_token")
             if incoming_token:
                 configured_bid = load_twitch_config().get("broadcaster_id")
-                verdict, token_user_id = _check_token_channel_match(
-                    str(incoming_token), configured_bid)
+                if oauth_token_check is not None:
+                    token_user_id = str(oauth_token_check.get("user_id") or "")
+                    if configured_bid and token_user_id and token_user_id != str(configured_bid):
+                        verdict = "mismatch"
+                    else:
+                        verdict = None
+                else:
+                    verdict, token_user_id = _check_token_channel_match(
+                        str(incoming_token), configured_bid)
                 if verdict == "mismatch":
                     log_event("twitch-token.channel-mismatch", {
                         "source": "save_config",
@@ -5333,7 +5357,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 global _viewer_settings_seq
                 with _comment_viewer_status_lock:
                     _viewer_settings_seq += 1
-            if any(k in req_data for k in ("access_token", "refresh_token", "client_id", "broadcaster_id", "channel_name")):
+            if any(k in req_data for k in _TWITCH_CONFIG_VALIDATION_KEYS):
                 _invalidate_twitch_status_cache()
             if "obs_ws_port" in req_data or "obs_password" in req_data:
                 _invalidate_obs_status_cache()
@@ -5346,14 +5370,24 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                             file=sys.stderr,
                         )
             b_id = config.get("broadcaster_id")
-            token_info = validate_twitch_token(config)
-            if token_info.get("valid") and token_info.get("user_id"):
-                b_id = token_info["user_id"]
-                save_twitch_config({"broadcaster_id": b_id})
-            elif not b_id and config.get("channel_name"):
-                b_id = get_broadcaster_id_by_login(config["channel_name"], config)
-                if b_id:
-                    save_twitch_config({"broadcaster_id": b_id})
+            if any(k in req_data for k in _TWITCH_CONFIG_VALIDATION_KEYS):
+                token_info = (
+                    oauth_token_check
+                    if oauth_token_check is not None
+                    else validate_twitch_token(config)
+                )
+                if token_info.get("valid") and token_info.get("user_id"):
+                    new_b_id = token_info["user_id"]
+                    if new_b_id != b_id:
+                        b_id = new_b_id
+                        save_twitch_config({"broadcaster_id": b_id})
+                elif not b_id and config.get("channel_name"):
+                    new_b_id = get_broadcaster_id_by_login(config["channel_name"], config)
+                    if new_b_id and new_b_id != b_id:
+                        b_id = new_b_id
+                        save_twitch_config({"broadcaster_id": b_id})
+            else:
+                token_info = {"skipped": True}
 
             self.send_json({
                 "status": "saved",
