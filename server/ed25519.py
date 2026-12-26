@@ -65,7 +65,7 @@ def _point_double(p1: _Point) -> _Point:
 
 
 def _scalar_mul(scalar: int, point: _Point) -> _Point:
-    """公開スカラー倍算（検証用途のみ: 秘密スカラーには使用しない）。"""
+    """スカラー倍算（定数時間ではない。検証と、ローカル/CI限定の署名ツールでのみ使用）。"""
     result = _IDENTITY
     addend = point
     k = scalar
