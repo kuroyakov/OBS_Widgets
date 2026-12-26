@@ -501,18 +501,19 @@ def start_server_process(job: dict[str, Any]) -> subprocess.Popen[Any]:
     kwargs: dict[str, Any] = {
         "cwd": install_dir,
         "env": env,
-        "stdin": subprocess.DEVNULL,
         "close_fds": True,
     }
     log_fh = None
     if os.name == "nt":
+        # Windows pythonw.exe では stdin/stdout/stderr を 1 つでも指定すると
+        # STARTF_USESTDHANDLES が立ち、server.py の _redirect_stdio_if_needed() が
+        # sys.stdout/sys.stderr is None 判定をスキップして server.log が無記録になるため省略する。
         detached_flag = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
         new_group_flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         no_window_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         kwargs["creationflags"] = detached_flag | new_group_flag | no_window_flag
-        kwargs["stdout"] = subprocess.DEVNULL
-        kwargs["stderr"] = subprocess.DEVNULL
     else:
+        kwargs["stdin"] = subprocess.DEVNULL
         kwargs["start_new_session"] = True
         if data_dir:
             logs_dir = os.path.join(data_dir, "logs")
@@ -633,10 +634,19 @@ def _prune_backups_standalone(
 
 
 def _validate_install_import_only(install_dir: str, python_exe: str) -> tuple[bool, str]:
-    """OBS 終了済み時（サーバー常駐させない場合）の最小 import 整合確認。"""
+    """OBS 終了済み時（サーバー常駐させない場合）の最小 import 整合確認。
+
+    Windows Embeddable Python (._pth 未編集) では `-c` 実行時に cwd が sys.path に入らないため、
+    引数経由で install_dir を先頭へ明示挿入してから import を確認する。
+    """
     try:
         proc = subprocess.run(
-            [python_exe, "-c", "import server.version, server.config"],
+            [
+                python_exe,
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); import server.version, server.config",
+                install_dir,
+            ],
             cwd=install_dir,
             capture_output=True,
             text=True,
@@ -1083,20 +1093,25 @@ def run_rollback_job(
             _cleanup_staging_and_temp("", temp_runtime_dir, job_file_path)
             return final_state
 
-        # 手動ロールバック失敗時に現行版へ戻せるよう管理対象ファイルのみ一時退避を作成
-        current_entries = KNOWN_MANAGED_TOP_ENTRIES - PROTECTED_NEVER_TOUCH_ENTRIES
+        # 手動ロールバック失敗時に現行版へ戻せるよう、本番 backups_dir とは別の一時退避領域へ退避する
+        safety_root = os.path.join(updater_dir, "rollback_safety")
+        current_managed_entries = sorted(
+            name
+            for name in os.listdir(install_dir)
+            if name in KNOWN_MANAGED_TOP_ENTRIES and name not in PROTECTED_NEVER_TOUCH_ENTRIES
+        )
         safety_dir, _ = create_backup(
             install_dir,
             data_dir,
-            backups_dir,
+            safety_root,
             from_version=from_version,
             to_version=target_version,
-            managed_entries=current_entries,
+            managed_entries=frozenset(current_managed_entries),
         )
 
         rb_proc = None
         try:
-            restore_fn(install_dir, backup_dir)
+            restore_fn(install_dir, backup_dir, staged_entries=current_managed_entries)
             if _should_restart_server(owner_pid, is_alive_fn):
                 rb_proc = start_server_fn(job)
                 ok_rb, reason_rb = health_check_fn(
@@ -1110,7 +1125,7 @@ def run_rollback_job(
         except Exception as exc:
             stop_server_fn(rb_proc)
             try:
-                restore_fn(install_dir, safety_dir)
+                restore_fn(install_dir, safety_dir, staged_entries=current_managed_entries)
                 if _should_restart_server(owner_pid, is_alive_fn):
                     orig_proc = start_server_fn(job)
                     ok_orig, _ = health_check_fn(port, from_version, proc=orig_proc, timeout_sec=health_timeout)
@@ -1135,6 +1150,10 @@ def run_rollback_job(
                 _cleanup_staging_and_temp("", temp_runtime_dir, job_file_path)
                 return final_state
 
+            try:
+                _remove_tree_safe(safety_dir)
+            except OSError:
+                pass
             final_state = {
                 **base_state,
                 "phase": "rolled_back",
@@ -1147,6 +1166,10 @@ def run_rollback_job(
             _cleanup_staging_and_temp("", temp_runtime_dir, job_file_path)
             return final_state
 
+        try:
+            _remove_tree_safe(safety_dir)
+        except OSError:
+            pass
         final_state = {
             **base_state,
             "phase": "rolled_back",

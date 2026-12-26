@@ -1878,7 +1878,7 @@ def prepare_update_staging(
         disk_usage_fn=disk_usage_fn,
     )
 
-    _emit("verifying", "SHA256SUMS.txt を取得・検証しています...")
+    _emit("checking", "最新リリース情報と SHA256SUMS.txt を確認しています...")
     checksums_bytes = _read_url_bytes(
         release["checksums_url"],
         allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
@@ -1948,7 +1948,7 @@ def prepare_update_staging(
         disk_usage_fn=disk_usage_fn,
     )
 
-    _emit("staging", "SHA-256 検証が完了しました。展開・整合確認を行っています...")
+    _emit("verifying", "SHA-256 検証が完了しました。展開・整合確認を行っています...")
     tx_id = f"{_timestamp_slug()}_{secrets.token_hex(4)}"
     tx_staging_dir = os.path.join(dirs["staging_dir"], f"v{to_version}_{tx_id}")
     try:

@@ -453,6 +453,117 @@ class TestUpdaterApplyHelper(unittest.TestCase):
             self.assertTrue(os.path.exists(current_dir))
             self.assertTrue(os.path.exists(other_dir))
 
+    def test_validate_install_import_only_handles_isolated_sys_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install_dir = _create_mini_app(os.path.join(tmp, "テスト 環境", "obs-widgets"), "1.4.0")
+            real_run = subprocess.run
+
+            def _isolated_run(cmd, **kwargs):
+                # Simulate Windows Embeddable Python (._pth unedited): cwd is NOT in sys.path via -I
+                isolated_cmd = [cmd[0], "-I", *cmd[1:]]
+                return real_run(isolated_cmd, **kwargs)
+
+            with mock.patch.object(updater_apply.subprocess, "run", side_effect=_isolated_run):
+                ok, reason = updater_apply._validate_install_import_only(install_dir, sys.executable)
+            self.assertTrue(ok, reason)
+            self.assertEqual(reason, "ok")
+
+    def test_start_server_process_omits_std_handles_on_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install_dir = _create_mini_app(os.path.join(tmp, "obs-widgets"), "1.4.0")
+            job = {
+                "install_dir": install_dir,
+                "data_dir": os.path.join(tmp, "data"),
+                "port": 18080,
+                "server_python_exe": "pythonw.exe",
+                "requires_bundled_python": False,
+            }
+            captured: dict = {}
+
+            def _fake_popen(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["kwargs"] = kwargs
+                return mock.Mock(pid=1234)
+
+            with (
+                mock.patch.object(updater_apply.os, "name", "nt"),
+                mock.patch.object(updater_apply.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                updater_apply.start_server_process(job)
+
+            self.assertNotIn("stdin", captured["kwargs"])
+            self.assertNotIn("stdout", captured["kwargs"])
+            self.assertNotIn("stderr", captured["kwargs"])
+            self.assertIn("creationflags", captured["kwargs"])
+
+    def test_manual_rollback_preserves_two_generations_and_removes_new_managed_dir(self):
+        starter = _TrackingServerStarter()
+        self.addCleanup(starter.cleanup)
+        with tempfile.TemporaryDirectory() as tmp:
+            install_dir = _create_mini_app(os.path.join(tmp, "obs-widgets"), "1.4.0")
+            # Extra top-level managed directory added only in v1.4.0
+            os.makedirs(os.path.join(install_dir, "WebCanvas"), exist_ok=True)
+            with open(os.path.join(install_dir, "WebCanvas", "new.html"), "w", encoding="utf-8") as fh:
+                fh.write("new in 1.4.0")
+            # Unknown user file must survive rollback
+            with open(os.path.join(install_dir, "keep_user.txt"), "w", encoding="utf-8") as fh:
+                fh.write("stay")
+
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            dirs = updater.resolve_updater_dirs(install_dir, data_dir)
+
+            # Pre-create 2 valid backups: v1.2.0 (older) and v1.3.0 (newer)
+            for idx, ver in enumerate(("1.2.0", "1.3.0")):
+                bdir = os.path.join(dirs["backups_dir"], f"v{ver}_20261226T00000{idx}Z")
+                _create_mini_app(os.path.join(bdir, "app"), ver)
+                with open(os.path.join(bdir, updater_apply.BACKUP_META_FILENAME), "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "from_version": ver,
+                            "to_version": "1.4.0",
+                            "created_epoch": 1000.0 + idx,
+                            "backed_up_entries": [
+                                "server.py",
+                                "obs_widgets_launcher.lua",
+                                "server",
+                                server_version.PACKAGE_MARKER_FILENAME,
+                            ],
+                        },
+                        fh,
+                    )
+
+            target_backup = os.path.join(dirs["backups_dir"], "v1.3.0_20261226T000001Z")
+            port = _find_free_port()
+            job = {
+                "mode": "rollback",
+                "tx_id": "rb_keep2",
+                "from_version": "1.4.0",
+                "to_version": "1.3.0",
+                "install_dir": install_dir,
+                "data_dir": data_dir,
+                "updater_dir": dirs["updater_dir"],
+                "backups_dir": dirs["backups_dir"],
+                "backup_dir": target_backup,
+                "server_python_exe": sys.executable,
+                "port": port,
+                "old_server_pid": None,
+                "owner_pid": os.getpid(),
+                "health_timeout_sec": 8.0,
+                "max_backup_generations": 2,
+            }
+            result = updater_apply.run_rollback_job(job, start_server_fn=starter)
+            self.assertEqual(result["phase"], "rolled_back")
+            self.assertEqual(server_version.resolve_app_version(install_dir), "1.3.0")
+            # Newly added managed dir removed; user file preserved
+            self.assertFalse(os.path.exists(os.path.join(install_dir, "WebCanvas")))
+            self.assertTrue(os.path.isfile(os.path.join(install_dir, "keep_user.txt")))
+            # Both v1.3.0 and v1.2.0 remain intact (safety_dir was NOT placed in backups_dir)
+            remaining = [b["from_version"] for b in updater.list_valid_backups(dirs["backups_dir"])]
+            self.assertEqual(remaining, ["1.3.0", "1.2.0"])
+            safety_root = os.path.join(dirs["updater_dir"], "rollback_safety")
+            self.assertEqual(os.listdir(safety_root) if os.path.isdir(safety_root) else [], [])
+
 
 class _StubHandlerServer(ThreadingHTTPServer):
     def __init__(self, addr, cls):
@@ -591,6 +702,24 @@ class TestUpdaterApiAuthorization(unittest.TestCase):
                 self.assertEqual(data["code"], "dev_git_worktree")
                 self.assertEqual(ch.lower(), "close")
             self.assertEqual(apply_mock.call_count, 0)
+
+    def test_tls_server_apply_passes_http_port_not_tls_port(self):
+        apply_mock = mock.Mock(return_value={"status": "accepted", "phase": "applying"})
+        same_tls_origin = f"https://127.0.0.1:{self.port}"
+        with (
+            mock.patch.object(server_handler, "prepare_and_launch_update", apply_mock),
+            mock.patch.object(server_handler, "SELF_UPDATE_SUPPORTED", True),
+            mock.patch.object(self.srv, "is_tls_server", True, create=True),
+        ):
+            st, _, _ = self._req(
+                "POST",
+                "/api/updater/apply",
+                headers={"Origin": same_tls_origin, "X-Widget-Token": self.token},
+                body={"target_version": "1.4.0"},
+            )
+            self.assertEqual(st, 202)
+            self.assertEqual(apply_mock.call_count, 1)
+            self.assertEqual(apply_mock.call_args.kwargs["port"], server_handler.PORT)
 
 
 if __name__ == "__main__":

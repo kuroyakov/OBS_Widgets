@@ -259,4 +259,8 @@ test('Admin HTML and admin.js wire updater-core, epochs, finally re-renders, and
   assert.match(src, /\/api\/updater\/status\?check=1&refresh=1/);
   assert.match(src, /loadUpdaterStatus\(\{ checkRemote: true, forceRefresh: true, silent: false \}\)/);
   assert.match(src, /stData\.last_state\.phase === 'applying'/);
+  // Round 1 medium regressions: epoch invalidation on reconnect/rollback and continue polling when !stData
+  assert.match(src, /const myEpoch = \+\+u\.reconnectEpoch;\s*u\.statusEpoch \+= 1;\s*u\.checkEpoch \+= 1;/);
+  assert.match(src, /const myEpoch = \+\+u\.rollbackEpoch;\s*u\.statusEpoch \+= 1;\s*u\.checkEpoch \+= 1;/);
+  assert.match(src, /!stData\s*\|\|\s*stData\.busy === true/);
 });

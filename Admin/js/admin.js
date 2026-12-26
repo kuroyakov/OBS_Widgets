@@ -4307,6 +4307,8 @@
   async function waitForServerRestartAndResync({ expectedVersion = '', timeoutMs = 45000 } = {}) {
     const u = state.updater;
     const myEpoch = ++u.reconnectEpoch;
+    u.statusEpoch += 1;
+    u.checkEpoch += 1;
     u.reconnectingCount += 1;
     u.reconnectTimedOut = false;
     renderUpdaterUi();
@@ -4327,10 +4329,9 @@
               const stData = await updaterApiFetch('/api/updater/status', { cache: 'no-store' }).catch(() => null);
               if (u.reconnectEpoch !== myEpoch) return false;
               const stillBusy = Boolean(
-                stData && (
-                  stData.busy === true
-                  || (stData.last_state && stData.last_state.phase === 'applying')
-                )
+                !stData
+                || stData.busy === true
+                || (stData.last_state && stData.last_state.phase === 'applying')
               );
               if (stillBusy) {
                 if (stData) {
@@ -4347,12 +4348,8 @@
                 skipDataMigrationAutoLoad: true,
                 skipUpdaterAutoCheck: true,
               });
-              if (stData) {
-                applyUpdaterStatusPayload(stData, { checkRemote: false });
-                renderUpdaterUi();
-              } else {
-                await loadUpdaterStatus({ checkRemote: false, silent: true });
-              }
+              applyUpdaterStatusPayload(stData, { checkRemote: false });
+              renderUpdaterUi();
               if (expectedVersion && cfg.app_version === expectedVersion) {
                 showToast(`v${expectedVersion} への更新が完了しました`);
               } else if (u.lastState && u.lastState.phase === 'rolled_back') {
@@ -4427,6 +4424,7 @@
     const expectedVersion = targetBackup ? String(targetBackup.from_version || '') : '';
     const myEpoch = ++u.rollbackEpoch;
     u.statusEpoch += 1;
+    u.checkEpoch += 1;
     u.rollingBackCount += 1;
     u.actionError = '';
     u.reconnectTimedOut = false;

@@ -646,6 +646,114 @@ class TestUpdaterCore(unittest.TestCase):
             self.assertEqual(st_ok3["release"]["latest_version"], "1.4.0")
             self.assertEqual(len(ok_opener.calls), 2)
 
+    def test_prepare_update_staging_progress_steps_are_monotonic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            zip_bytes = _build_release_zip_bytes("1.4.0")
+            zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+            checksums_bytes = f"{zip_sha}  obs-widgets-v1.4.0.zip\n".encode("utf-8")
+            rel = _sample_release_json("1.4.0", asset_size=len(zip_bytes))
+            opener = _FakeOpener(
+                {
+                    updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8"),
+                    rel["assets"][0]["browser_download_url"]: zip_bytes,
+                    rel["assets"][1]["browser_download_url"]: checksums_bytes,
+                }
+            )
+            emitted: list[str] = []
+            updater.prepare_update_staging(
+                base_dir=base,
+                data_dir=data_dir,
+                opener=opener,
+                disk_usage_fn=lambda p: SimpleNamespace(total=10**12, used=0, free=10**12),
+                progress_callback=lambda sub, msg: emitted.append(sub),
+            )
+            self.assertEqual(emitted, ["checking", "checking", "downloading", "verifying"])
+
+    def test_server_py_startup_recovery_wiring_imports_data_dir_and_resyncs_mode(self):
+        import importlib.util
+        from server import config as server_config
+        from server import handler as server_handler
+
+        server_py_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "server.py")
+        spec = importlib.util.spec_from_file_location("obs_widgets_server_entry_test", server_py_path)
+        srv_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(srv_mod)
+
+        # Round 1 blocking regression: DATA_DIR must be defined in server.py
+        self.assertTrue(hasattr(srv_mod, "DATA_DIR"))
+        self.assertEqual(srv_mod.DATA_DIR, server_config.DATA_DIR)
+
+        orig_ver = (server_version.APP_VERSION, server_config.APP_VERSION, server_handler.APP_VERSION)
+        orig_mode = (
+            server_config.INSTALL_MODE,
+            server_config.DATA_DIR_MODE,
+            server_config.SELF_UPDATE_SUPPORTED,
+            server_config.SELF_UPDATE_DISABLED_REASON,
+            server_handler.INSTALL_MODE,
+            server_handler.DATA_DIR_MODE,
+            server_handler.SELF_UPDATE_SUPPORTED,
+            server_handler.SELF_UPDATE_DISABLED_REASON,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Marker missing mid-crash in install_dir
+                base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.4.0", add_marker=False)
+                data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+                os.makedirs(data_dir, exist_ok=True)
+                dirs = updater.resolve_updater_dirs(base, data_dir)
+
+                bdir = os.path.join(dirs["backups_dir"], "v1.3.1_20261226T000000Z")
+                _make_package_dir(os.path.join(bdir, "app"), "1.3.1", add_marker=True)
+                with open(os.path.join(bdir, updater.BACKUP_META_FILENAME), "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "from_version": "1.3.1",
+                            "to_version": "1.4.0",
+                            "backed_up_entries": [
+                                "server.py",
+                                "obs_widgets_launcher.lua",
+                                "server",
+                                server_version.PACKAGE_MARKER_FILENAME,
+                            ],
+                        },
+                        fh,
+                    )
+                updater.write_updater_state(
+                    dirs["updater_dir"],
+                    {
+                        "phase": "applying",
+                        "subphase": "replacing",
+                        "from_version": "1.3.1",
+                        "to_version": "1.4.0",
+                        "backup_dir": bdir,
+                        "helper_pid": 99999999,
+                    },
+                )
+                rec = srv_mod._run_startup_updater_recovery(base_dir=base, data_dir=data_dir)
+                self.assertEqual(rec["action"], "restored_from_backup")
+                self.assertEqual(server_version.APP_VERSION, "1.3.1")
+                self.assertEqual(server_config.APP_VERSION, "1.3.1")
+                self.assertEqual(server_handler.APP_VERSION, "1.3.1")
+                self.assertEqual(server_config.INSTALL_MODE, "package")
+                self.assertTrue(server_config.SELF_UPDATE_SUPPORTED)
+                self.assertEqual(server_handler.INSTALL_MODE, "package")
+                self.assertTrue(server_handler.SELF_UPDATE_SUPPORTED)
+        finally:
+            server_version.APP_VERSION, server_config.APP_VERSION, server_handler.APP_VERSION = orig_ver
+            (
+                server_config.INSTALL_MODE,
+                server_config.DATA_DIR_MODE,
+                server_config.SELF_UPDATE_SUPPORTED,
+                server_config.SELF_UPDATE_DISABLED_REASON,
+                server_handler.INSTALL_MODE,
+                server_handler.DATA_DIR_MODE,
+                server_handler.SELF_UPDATE_SUPPORTED,
+                server_handler.SELF_UPDATE_DISABLED_REASON,
+            ) = orig_mode
+
 
 if __name__ == "__main__":
     unittest.main()

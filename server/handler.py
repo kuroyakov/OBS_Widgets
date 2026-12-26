@@ -4900,7 +4900,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "target_version must not be empty", "code": "invalid_version"}, 400)
                     return
                 target_version = cleaned_target
-            server_port = getattr(self.server, "server_port", None) or PORT
+            server_port = (
+                PORT
+                if getattr(self.server, "is_tls_server", False)
+                else (getattr(self.server, "server_port", None) or PORT)
+            )
             try:
                 accepted = prepare_and_launch_update(
                     port=server_port,
@@ -4983,7 +4987,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "backup_id must not be empty", "code": "invalid_backup_id"}, 400)
                     return
                 backup_id = cleaned_id
-            server_port = getattr(self.server, "server_port", None) or PORT
+            server_port = (
+                PORT
+                if getattr(self.server, "is_tls_server", False)
+                else (getattr(self.server, "server_port", None) or PORT)
+            )
             try:
                 accepted = prepare_and_launch_rollback(
                     port=server_port,
