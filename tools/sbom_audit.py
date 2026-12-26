@@ -39,6 +39,7 @@ LOCAL_PY_MODULES = {
     "privacy_scan",
     "sbom_audit",
     "sbom_cve_issue",
+    "sign_release",
     "windows_smoke",
 }
 
