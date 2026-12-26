@@ -121,6 +121,7 @@ class TestPackageScopedReleaseNotes(unittest.TestCase):
         self.assertIn("obs-widgets-v0.1.1-win64.zip", notes)
         self.assertIn("obs-widgets-v0.1.1.zip", notes)
         self.assertIn("SHA256SUMS.txt", notes)
+        self.assertIn("SHA256SUMS.txt.sig", notes)
         self.assertIn("obs_widgets_launcher.lua", notes)
         self.assertIn("既存 Releases", notes)
         self.assertIn(
@@ -252,6 +253,7 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
         self.assertIn("obs-widgets-v1.2.3-win64.zip", notes)
         self.assertIn("obs-widgets-v1.2.3.zip", notes)
         self.assertIn("SHA256SUMS.txt", notes)
+        self.assertIn("SHA256SUMS.txt.sig", notes)
         self.assertIn("obs_widgets_launcher.lua", notes)
         self.assertIn("Linux", notes)
         self.assertIn("python3 server.py", notes)
@@ -853,12 +855,29 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
 
     def test_obs_widgets_includes_phase2_updater_modules_and_excludes_tests(self):
         items = dict(build_package.collect("obs-widgets"))
+        self.assertIn("server/ed25519.py", items)
         self.assertIn("server/updater.py", items)
         self.assertIn("server/updater_apply.py", items)
         self.assertIn("Admin/js/updater-core.js", items)
         self.assertNotIn("Admin/test/updater.test.js", items)
+        self.assertNotIn("server/test_ed25519.py", items)
         self.assertNotIn("server/test_updater.py", items)
         self.assertNotIn("server/test_updater_apply.py", items)
+        self.assertNotIn("tools/sign_release.py", items)
+
+    def test_obs_widgets_zip_contains_ed25519_verifier_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "dist"
+            with redirect_stdout(io.StringIO()):
+                rc = build_package.main(["obs-widgets", "1.4.0", "--out", str(out_dir)])
+            self.assertEqual(rc, 0)
+            zp = out_dir / "obs-widgets-v1.4.0.zip"
+            self.assertTrue(zp.is_file())
+            with zipfile.ZipFile(zp, "r") as zf:
+                names = set(zf.namelist())
+            self.assertIn("obs-widgets/server/ed25519.py", names)
+            self.assertNotIn("obs-widgets/server/test_ed25519.py", names)
+            self.assertNotIn("obs-widgets/tools/sign_release.py", names)
 
 
 if __name__ == "__main__":

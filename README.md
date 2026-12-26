@@ -89,7 +89,7 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 
 配布パッケージ版（`.obs-widgets-package.json` 同梱・`.git` 不在）では、PC 本体の管理画面（`http://localhost:8080/Admin/`）上部の更新バナー、または **「共通設定」→「バージョン情報・本体アップデート・旧データ引き継ぎ」** からボタン 1 つで本体を更新できます（ZIP の手動展開・`data/` コピー・OBS スクリプト再登録は不要です）。
 
-- **安全検証**: 固定リポジトリ（`kuroyakov/OBS_Widgets`）・固定ホスト Allowlist の HTTPS（リダイレクト全段検証）からのみ取得し、`SHA256SUMS.txt` による全バイト検証・ディスク容量事前検査・ZipSlip / シンボリックリンク防御を行います。任意 URL 指定およびダウングレードは拒否されます（署名検証フック実装済み。Ed25519 署名鍵運用は Phase 3 / Issue #232 で予定）。
+- **安全検証**: 固定リポジトリ（`kuroyakov/OBS_Widgets`）・固定ホスト Allowlist の HTTPS（リダイレクト全段検証）からのみ取得し、コード内ピン留め公開鍵（`PINNED_RELEASE_PUBLIC_KEYS`）と `server/ed25519.py` による `SHA256SUMS.txt.sig` の Ed25519 署名検証（`SHA256SUMS.txt` 解析・ZIP 取得前段で fail-closed 実行）および `SHA256SUMS.txt` による全バイト SHA-256 検証・ディスク容量事前検査・ZipSlip / シンボリックリンク防御を行います。任意 URL 指定およびダウングレードは拒否されます（鍵運用・復旧手順は [docs/RELEASE_KEY_RUNBOOK.md](docs/RELEASE_KEY_RUNBOOK.md) を参照）。
 - **外部ヘルパー置換と自動ロールバック**: 外部デタッチプロセスが旧サーバー終了・現行版バックアップ（`%APPDATA%\OBS_Widgets\backups\` または `~/Library/Application Support/OBS_Widgets/backups\`、上限 2 世代自動掃除）・差し替え・再起動・ヘルスチェックを行います。途中失敗や再起動後ヘルスチェック失敗時は自動で旧版へロールバックし、ロールバック自体が失敗した場合もバックアップと復旧情報を保持します。また、電源断等で中断された未完トランザクションは次回起動時に検知・復旧します。
 - **手動ロールバック**: 「共通設定」タブから上限 2 世代のローカルバックアップを選択して戻せます。
 - **更新後の注記**:

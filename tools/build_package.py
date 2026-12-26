@@ -104,6 +104,7 @@ PACKAGES = {
             "server/comment_viewer_users.py",
             "server/config.py",
             "server/data_migration.py",
+            "server/ed25519.py",
             "server/event_log.py",
             "server/extensions.py",
             "server/feed_log.py",
@@ -188,14 +189,14 @@ def render_release_notes(pkg, version, repo=None, prev_tag=None, target="HEAD"):
             f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、固定の場所に展開してください（ZIP 内のルートフォルダ名は `obs-widgets` 固定です。例: `C:\\OBS_Widgets\\obs-widgets\\`。OBS 登録後はフォルダを移動・リネームしないでください）。",
             "2. **Windows / macOS**: OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）を開いて、ダッシュボードの「はじめてガイド」に沿って設定します（Lua 導入 3 ステップの詳細は "
             f"{readme_ref} / {common_setup_ref} を参照）。**Linux** は Lua ランチャー非対応のため、展開フォルダで `python3 server.py` を手動起動してから `http://localhost:8080/Admin/` を開いてください。",
-            "3. 設定・認証情報・ログ・証明書・PNGTuber 画像は展開フォルダ外の OS 標準データ領域（Windows: `%APPDATA%\\OBS_Widgets\\data`、macOS: `~/Library/Application Support/OBS_Widgets/data`）へ自動保存されます。旧版（`v1.3.1` 以前）の `data/` を引き継ぐ場合は手動コピー不要で、管理画面のデータ移行パネルから内容を確認して承認取り込みできます。以降の更新は管理画面の更新バナー（または共通設定タブ）からボタン 1 つで実行でき、SHA-256 検証・自動バックアップ（上限 2 世代）・失敗時自動ロールバックに対応しています。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます（統合版同梱の `EndRoll/` をわんコメ配下で利用している場合は、更新後に `EndRoll/` を再コピーしてください）。",
+            "3. 設定・認証情報・ログ・証明書・PNGTuber 画像は展開フォルダ外の OS 標準データ領域（Windows: `%APPDATA%\\OBS_Widgets\\data`、macOS: `~/Library/Application Support/OBS_Widgets/data`）へ自動保存されます。旧版（`v1.3.1` 以前）の `data/` を引き継ぐ場合は手動コピー不要で、管理画面のデータ移行パネルから内容を確認して承認取り込みできます。以降の更新は管理画面の更新バナー（または共通設定タブ）からボタン 1 つで実行でき、Ed25519 署名検証・SHA-256 検証・自動バックアップ（上限 2 世代）・失敗時自動ロールバックに対応しています。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` および `SHA256SUMS.txt.sig` を利用できます（統合版同梱の `EndRoll/` をわんコメ配下で利用している場合は、更新後に `EndRoll/` を再コピーしてください）。",
             f"4. 過去の単体ウィジェット配布版が必要な場合は {releases_ref} を参照してください（今後の保守は統合版 `obs-widgets` およびわんコメ用 `endroll` のみ）。",
         ]
     else:
         install_steps = [
             f"1. 下部のアセットから `{zip_name}` をダウンロードして展開してください。",
             f"2. 詳細なセットアップ手順は同梱の {readme_ref} を参照してください。",
-            "3. ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
+            "3. ダウンロードファイルの整合性確認には `SHA256SUMS.txt` および `SHA256SUMS.txt.sig` を利用できます。",
         ]
 
     lines = [
