@@ -41,6 +41,9 @@ local DEFAULT_PORT = 8080
 local MIN_PORT = 1024
 local MAX_PORT = 65535
 local LOG_ROTATE_MAX_BYTES = 5 * 1024 * 1024 -- 5MB
+local ENV_DATA_DIR = "OBS_WIDGETS_DATA_DIR"
+local APP_DATA_DIR_NAME = "OBS_Widgets"
+local PACKAGE_MARKER_FILENAME = ".obs-widgets-package.json"
 
 local STARTUP_POLL_INTERVAL_MS = 500
 local STARTUP_POLL_MAX_ATTEMPTS = 30 -- 最大 15 秒
@@ -339,6 +342,7 @@ local WIN_SW_HIDE = 0
 local WIN_SW_SHOWNORMAL = 1
 local WIN_FILE_ATTR_INVALID = 0xFFFFFFFF
 local WIN_FILE_ATTR_DIRECTORY = 0x00000010
+local WIN_FILE_ATTR_REPARSE_POINT = 0x00000400
 
 local WINHTTP_ACCESS_TYPE_NO_PROXY = 1
 local WINHTTP_QUERY_STATUS_CODE = 19
@@ -566,6 +570,197 @@ local function win_file_exists(path)
         end
     end
     return file_exists(path)
+end
+
+local function win_regular_non_symlink_file_exists(path)
+    if not path or path == "" then
+        return false
+    end
+    if init_windows_ffi() then
+        local wpath = utf8_to_utf16(path)
+        if wpath then
+            local attrs = tonumber(state.win_kernel32.GetFileAttributesW(wpath))
+            if attrs and attrs ~= WIN_FILE_ATTR_INVALID then
+                local is_dir = (math.floor(attrs / WIN_FILE_ATTR_DIRECTORY) % 2) == 1
+                local is_reparse = (math.floor(attrs / WIN_FILE_ATTR_REPARSE_POINT) % 2) == 1
+                return (not is_dir) and (not is_reparse)
+            end
+            return false
+        end
+    end
+    return file_exists(path)
+end
+
+local function win_path_lexists(path)
+    if not path or path == "" then
+        return false
+    end
+    if init_windows_ffi() then
+        local wpath = utf8_to_utf16(path)
+        if wpath then
+            local attrs = tonumber(state.win_kernel32.GetFileAttributesW(wpath))
+            return attrs ~= nil and attrs ~= WIN_FILE_ATTR_INVALID
+        end
+    end
+    return file_exists(path)
+end
+
+local function win_get_env_var(name)
+    if not name or name == "" then
+        return nil
+    end
+    if init_windows_ffi() then
+        local k32 = state.win_kernel32
+        local raw_env = k32.GetEnvironmentStringsW()
+        if raw_env ~= nil then
+            local target_upper = name:upper()
+            local found_val = nil
+            pcall(function()
+                local idx = 0
+                while raw_env[idx] ~= 0 do
+                    local start_idx = idx
+                    while raw_env[idx] ~= 0 do
+                        idx = idx + 1
+                    end
+                    local entry_len = idx - start_idx
+                    if entry_len > 0 then
+                        local entry = utf16_ptr_to_utf8(raw_env + start_idx, entry_len)
+                        local eq_pos = entry:find("=", 2, true)
+                        if eq_pos then
+                            local key = entry:sub(1, eq_pos - 1)
+                            if key:upper() == target_upper then
+                                found_val = entry:sub(eq_pos + 1)
+                                return
+                            end
+                        end
+                    end
+                    idx = idx + 1
+                end
+            end)
+            k32.FreeEnvironmentStringsW(raw_env)
+            return found_val
+        end
+    end
+    return os.getenv(name)
+end
+
+local function get_env_var(name)
+    if is_windows() then
+        return win_get_env_var(name)
+    end
+    return os.getenv(name)
+end
+
+local function is_abs_path(p)
+    if type(p) ~= "string" or p == "" then
+        return false
+    end
+    if is_windows() then
+        return p:match("^[A-Za-z]:[/\\]") ~= nil or p:sub(1, 1) == "\\" or p:sub(1, 1) == "/"
+    end
+    return p:sub(1, 1) == "/"
+end
+
+local function expand_tilde_path(p)
+    if type(p) ~= "string" or p == "" then
+        return ""
+    end
+    if p == "~" or p:sub(1, 2) == "~/" or (is_windows() and p:sub(1, 2) == "~\\") then
+        local home_key = is_windows() and "USERPROFILE" or "HOME"
+        local home = trim(get_env_var(home_key) or "")
+        if home ~= "" and is_abs_path(home) then
+            if p == "~" then
+                return home
+            end
+            return join_path(home, p:sub(3))
+        end
+    end
+    return p
+end
+
+local function has_git_marker(base_dir)
+    if not base_dir or base_dir == "" then
+        return false
+    end
+    local git_path = join_path(base_dir, ".git")
+    if is_windows() then
+        return win_path_lexists(git_path)
+    end
+    local q = shell_quote(git_path)
+    return execute_ok(os.execute("test -e " .. q .. " || test -L " .. q))
+end
+
+local function has_package_marker(base_dir)
+    if not base_dir or base_dir == "" then
+        return false
+    end
+    local marker_path = join_path(base_dir, PACKAGE_MARKER_FILENAME)
+    if is_windows() then
+        return win_regular_non_symlink_file_exists(marker_path)
+    end
+    local q = shell_quote(marker_path)
+    return execute_ok(os.execute("test -f " .. q .. " && test ! -L " .. q))
+end
+
+local function resolve_data_dir(base_dir)
+    -- server/config.py の resolve_data_dir および server.py の _resolve_server_log_dir と同一の 4 段階規則 (Issue #231)
+    local raw_override = trim(get_env_var(ENV_DATA_DIR) or "")
+    if raw_override ~= "" then
+        local expanded = expand_tilde_path(raw_override)
+        if is_abs_path(expanded) then
+            return expanded
+        end
+        return join_path(base_dir, expanded)
+    end
+
+    if has_git_marker(base_dir) then
+        return join_path(base_dir, "data")
+    end
+
+    if has_package_marker(base_dir) then
+        if is_windows() then
+            local appdata = trim(get_env_var("APPDATA") or "")
+            if appdata ~= "" and is_abs_path(appdata) then
+                return join_path(join_path(appdata, APP_DATA_DIR_NAME), "data")
+            end
+            local profile = trim(get_env_var("USERPROFILE") or "")
+            if profile ~= "" and is_abs_path(profile) then
+                return join_path(
+                    join_path(join_path(join_path(profile, "AppData"), "Roaming"), APP_DATA_DIR_NAME),
+                    "data"
+                )
+            end
+        elseif get_platform() == "macos" then
+            local home = trim(get_env_var("HOME") or "")
+            if home ~= "" and is_abs_path(home) then
+                return join_path(
+                    join_path(join_path(join_path(home, "Library"), "Application Support"), APP_DATA_DIR_NAME),
+                    "data"
+                )
+            end
+        else
+            local xdg = trim(get_env_var("XDG_DATA_HOME") or "")
+            if xdg ~= "" and is_abs_path(xdg) then
+                return join_path(join_path(xdg, APP_DATA_DIR_NAME), "data")
+            end
+            local home = trim(get_env_var("HOME") or "")
+            if home ~= "" and is_abs_path(home) then
+                return join_path(
+                    join_path(join_path(join_path(home, ".local"), "share"), APP_DATA_DIR_NAME),
+                    "data"
+                )
+            end
+        end
+    end
+
+    return join_path(base_dir, "data")
+end
+
+local function resolve_server_log_path(base_dir)
+    if not base_dir or base_dir == "" then
+        return "data/logs/server.log"
+    end
+    return join_path(join_path(resolve_data_dir(base_dir), "logs"), "server.log")
 end
 
 local function build_win_env_block(overrides)
@@ -988,9 +1183,10 @@ local function get_owner_pid_macos()
 end
 
 local function prepare_macos_log_path(base_dir)
-    -- 未決2確定: data/logs/server.log 追記（5MB 以上なら server.log.1 へ退避）
+    -- Issue #157 / #231: resolve_data_dir(base_dir)/logs/server.log 追記（5MB 以上なら server.log.1 へ退避）
     -- ディレクトリ作成や退避に失敗しても起動自体は止めず /dev/null へフォールバック (Best Effort)
-    local logs_dir = join_path(join_path(base_dir, "data"), "logs")
+    local data_dir = resolve_data_dir(base_dir)
+    local logs_dir = join_path(data_dir, "logs")
     local log_path = join_path(logs_dir, "server.log")
 
     local mkdir_ok = execute_ok(os.execute("mkdir -p " .. shell_quote(logs_dir)))
@@ -1367,9 +1563,11 @@ local function start_server_and_wait(port, gen, on_complete)
         if attempts >= STARTUP_POLL_MAX_ATTEMPTS then
             remove_managed_timer(poll_cb)
             release_busy(gen)
+            local expected_log = resolve_server_log_path(get_base_dir())
             log_error(string.format(
-                "[ERR-9] サーバー起動がタイムアウトしました (port=%d)。ポート競合またはエラーの可能性があります。data/logs/server.log を確認してください。",
-                port
+                "[ERR-9] サーバー起動がタイムアウトしました (port=%d)。ポート競合またはエラーの可能性があります。%s を確認してください。",
+                port,
+                expected_log
             ))
             if on_complete then
                 on_complete(false)

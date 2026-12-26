@@ -182,6 +182,7 @@ def build_clean_server_env(
     port: int | None,
     *,
     owner_pid: int | None = None,
+    data_dir: Path | str | None = None,
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """ホスト側 Python 環境変数を隔離しつつサーバー起動用環境変数辞書を構築する。"""
@@ -195,6 +196,8 @@ def build_clean_server_env(
         env["OBS_WIDGETS_PORT"] = str(port)
     if owner_pid is not None:
         env["OBS_WIDGETS_OWNER_PID"] = str(owner_pid)
+    if data_dir is not None:
+        env["OBS_WIDGETS_DATA_DIR"] = str(data_dir)
     return env
 
 
@@ -354,8 +357,8 @@ def _remove_tree_with_retry(path: Path, timeout: float = 3.0) -> None:
             time.sleep(0.2)
 
 
-def _dump_server_log_tail(pkg_root: Path, max_lines: int = 80) -> None:
-    log_path = pkg_root / "data" / "logs" / "server.log"
+def _dump_server_log_tail(data_dir: Path, max_lines: int = 80) -> None:
+    log_path = data_dir / "logs" / "server.log"
     if not log_path.is_file():
         return
     try:
@@ -393,9 +396,11 @@ def run_windows_smoke(
     owner_proc: subprocess.Popen | None = None
     tracked_pids: list[int] = []
     pkg_root: Path | None = None
+    smoke_data_dir: Path | None = None
 
     with tempfile.TemporaryDirectory(prefix="obs_win_smoke_") as tmp:
         extract_base = Path(tmp) / JAPANESE_SPACE_SUBPATH
+        smoke_data_dir = Path(tmp) / "日本語 データ 保存先" / "data"
         try:
             # 1. 日本語空白パスへ ZipSlip 防御付き展開
             extracted_count = build_package.safe_extract_zip(zip_file, extract_base)
@@ -428,9 +433,9 @@ def run_windows_smoke(
 
             print(f"[smoke] extracted {extracted_count} files to: {pkg_root}")
 
-            # 2. pythonw 起動 + /Admin/ 疎通 + 認証付きシャットダウン
+            # 2. pythonw 起動 + /Admin/ 疎通 + 認証付きシャットダウン (OBS_WIDGETS_DATA_DIR 外部一時領域明示)
             port1 = find_free_port()
-            env1 = build_clean_server_env(port1)
+            env1 = build_clean_server_env(port1, data_dir=smoke_data_dir)
             proc1 = spawn_server_process(
                 pythonw_exe,
                 server_py,
@@ -445,7 +450,7 @@ def run_windows_smoke(
             verify_admin_and_endpoints(port1, admin_body)
             print("[smoke] /Admin/, /Admin/js/admin.js, /api/config, / redirect OK")
 
-            server_log_path = pkg_root / "data" / "logs" / "server.log"
+            server_log_path = smoke_data_dir / "logs" / "server.log"
             if use_bundled_python:
                 if not server_log_path.is_file() or server_log_path.stat().st_size == 0:
                     raise RuntimeError(
@@ -484,7 +489,7 @@ def run_windows_smoke(
                 )
 
             port2 = find_free_port()
-            env2 = build_clean_server_env(port2, owner_pid=owner_proc.pid)
+            env2 = build_clean_server_env(port2, owner_pid=owner_proc.pid, data_dir=smoke_data_dir)
             proc2 = spawn_server_process(
                 pythonw_exe,
                 server_py,
@@ -509,7 +514,11 @@ def run_windows_smoke(
                 raise RuntimeError(f"port {port2} was not released after watchdog shutdown")
             print(f"[smoke] watchdog shutdown OK (exit={rc2}, port {port2} released)")
 
-            # 4. 非残留検証 (全 PID 消滅 + ポート解放 + 日本語空白ディレクトリのロックなし完全削除)
+            # 4. 非残留検証 (全 PID 消滅 + ポート解放 + pkg_root 内 data/ 非生成 + 日本語空白ディレクトリの完全削除)
+            if (pkg_root / "data").exists():
+                raise RuntimeError(
+                    f"unexpected data/ created inside package directory despite external OBS_WIDGETS_DATA_DIR: {pkg_root / 'data'}"
+                )
             lingering = [pid for pid in tracked_pids if is_process_alive(pid)]
             if lingering:
                 raise RuntimeError(f"lingering processes detected: {lingering}")
@@ -530,8 +539,8 @@ def run_windows_smoke(
                 "bundled_python": use_bundled_python,
             }
         except Exception:
-            if pkg_root is not None:
-                _dump_server_log_tail(pkg_root)
+            if smoke_data_dir is not None:
+                _dump_server_log_tail(smoke_data_dir)
             raise
         finally:
             _terminate_quietly(proc1)

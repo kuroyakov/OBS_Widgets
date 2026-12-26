@@ -49,6 +49,8 @@ EMBED_PYTHON_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 EMBED_PYTHON_MAX_EXTRACTED_BYTES = 256 * 1024 * 1024
 EMBED_PYTHON_MAX_EXTRACTED_FILES = 5000
 EMBED_PYTHON_REQUIRED_FILES = ("python.exe", "pythonw.exe")
+OBS_WIDGETS_ARCHIVE_ROOT = "obs-widgets"
+PACKAGE_MARKER_FILENAME = ".obs-widgets-package.json"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _SAFE_TARGET_DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -101,6 +103,7 @@ PACKAGES = {
             "server/chatcanvas.py",
             "server/comment_viewer_users.py",
             "server/config.py",
+            "server/data_migration.py",
             "server/event_log.py",
             "server/extensions.py",
             "server/feed_log.py",
@@ -115,6 +118,7 @@ PACKAGES = {
             "server/tts_state.py",
             "server/twitcasting_chat.py",
             "server/twitch_api.py",
+            "server/version.py",
             "server/voice_command.py",
             "server/voicevox.py",
             "server/ws_server.py",
@@ -179,10 +183,10 @@ def render_release_notes(pkg, version, repo=None, prev_tag=None, target="HEAD"):
         win_zip_name = f"{tag}-win64.zip"
         install_steps = [
             f"1. 下部のアセットから、Windows (64-bit) をお使いの方は `{win_zip_name}`（Python 同梱）、"
-            f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、展開してください（展開場所は自由です。例: `C:\\OBS_Widgets\\`。登録後はフォルダを移動・リネームしないでください）。",
+            f"macOS / Linux をお使いの方は `{zip_name}` をダウンロードし、固定の場所に展開してください（ZIP 内のルートフォルダ名は `obs-widgets` 固定です。例: `C:\\OBS_Widgets\\obs-widgets\\`。OBS 登録後はフォルダを移動・リネームしないでください）。",
             "2. **Windows / macOS**: OBS Studio の **「ツール」→「スクリプト」** から `obs_widgets_launcher.lua` を登録し、**「管理画面を開く」**（`http://localhost:8080/Admin/`）を開いて、ダッシュボードの「はじめてガイド」に沿って設定します（Lua 導入 3 ステップの詳細は "
             f"{readme_ref} / {common_setup_ref} を参照）。**Linux** は Lua ランチャー非対応のため、展開フォルダで `python3 server.py` を手動起動してから `http://localhost:8080/Admin/` を開いてください。",
-            "3. アップデート時は OBS を終了してから旧フォルダの `data/` を新しい展開フォルダへコピーしてください。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
+            "3. 設定・認証情報・ログ・証明書・PNGTuber 画像は展開フォルダ外の OS 標準データ領域（Windows: `%APPDATA%\\OBS_Widgets\\data`、macOS: `~/Library/Application Support/OBS_Widgets/data`）へ自動保存されます。旧版（`v1.3.1` 以前）の `data/` を引き継ぐ場合は手動コピー不要で、管理画面のデータ移行パネルから内容を確認して承認取り込みできます。ダウンロードファイルの整合性確認には `SHA256SUMS.txt` を利用できます。",
             f"4. 過去の単体ウィジェット配布版が必要な場合は {releases_ref} を参照してください（今後の保守は統合版 `obs-widgets` およびわんコメ用 `endroll` のみ）。",
         ]
     else:
@@ -610,7 +614,7 @@ def main(argv=None):
     if pkg not in PACKAGES:
         print(f"unknown package: {pkg} (see --list)", file=sys.stderr)
         return 2
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         print(f"version must be X.Y.Z: {version}", file=sys.stderr)
         return 2
     if args.embed_python_zip is not None and not args.embed_python:
@@ -636,9 +640,14 @@ def main(argv=None):
         except ValueError as e:
             print(f"build failed: {e}", file=sys.stderr)
             return 2
-        root_name = f"{pkg}-v{version}-{manifest['platform']}"
+        zip_stem = f"{pkg}-v{version}-{manifest['platform']}"
     else:
-        root_name = f"{pkg}-v{version}"
+        zip_stem = f"{pkg}-v{version}"
+
+    # Issue #231 Phase 1: 統合パッケージ obs-widgets の ZIP 内ルートフォルダ名は
+    # バージョン非依存の `obs-widgets` に固定する（ZIP ファイル名は従来どおり維持）。
+    # standalone endroll は対象外。
+    root_name = OBS_WIDGETS_ARCHIVE_ROOT if pkg == "obs-widgets" else zip_stem
 
     try:
         items = collect(pkg)
@@ -673,6 +682,12 @@ def main(argv=None):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes((REPO / rel).read_bytes())
 
+        if pkg == "obs-widgets":
+            marker_bytes = (
+                json.dumps({"package": pkg, "version": version}, indent=2) + "\n"
+            ).encode("utf-8")
+            (stage / PACKAGE_MARKER_FILENAME).write_bytes(marker_bytes)
+
         # リポジトリ由来ファイルへの個人情報スキャン (例外なし)。
         # Embeddable Python 展開前に分離して実施し、ヒットしたら ZIP 化しない。
         hits = scan_stage_privacy(stage)
@@ -700,7 +715,7 @@ def main(argv=None):
                 print(f"embed-python failed; package not built: {e}", file=sys.stderr)
                 return 1
 
-        zip_path = out_dir / f"{root_name}.zip"
+        zip_path = out_dir / f"{zip_stem}.zip"
         file_count, digest = write_deterministic_zip(stage, Path(tmp), zip_path)
 
     print(f"built: {zip_path} ({zip_path.stat().st_size} bytes, {file_count} files)")

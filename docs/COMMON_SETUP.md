@@ -23,34 +23,40 @@
 
 ### Lua 導入 3 ステップ（Windows / macOS 推奨）
 
-1. **固定フォルダへ展開する（解凍場所固定）**: デスクトップやダウンロードフォルダでの一時展開は避け、`C:\OBS_Widgets\` や `~/OBS_Widgets/` などの**固定フォルダへそのまま展開**します。登録後はフォルダを移動・リネームしないでください。
-2. **OBS に Lua ランチャーを登録する（Windows / macOS のみ）**: OBS Studio の **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（OBS 起動時にローカルサーバーが自動起動し、OBS 終了時に自動停止します。Linux では非対応のため登録せず、`python3 server.py` を手動起動してください）。
+1. **固定フォルダへ展開する（解凍場所固定）**: デスクトップやダウンロードフォルダでの一時展開は避け、`C:\OBS_Widgets\` や `~/OBS_Widgets/` などの**固定の場所へ展開**します（ZIP 内のルートフォルダ名は `obs-widgets` 固定です）。OBS 登録後はフォルダを移動・リネームせず同じ場所を使い続けてください（現行バージョンは管理画面ヘッダーで確認できます）。
+2. **OBS に Lua ランチャーを登録する（Windows / macOS のみ）**: OBS Studio の **「ツール」→「スクリプト」** から **「＋」** を押し、展開した `obs-widgets` フォルダ直下の `obs_widgets_launcher.lua` を登録します（OBS 起動時にローカルサーバーが自動起動し、OBS 終了時に自動停止します。Linux では非対応のため登録せず、`python3 server.py` を手動起動してください）。
 3. **管理画面を開く**: スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/Admin/`）を開き、ダッシュボードの「はじめてガイド」に沿って時計・お知らせバーの登録から始めます（OBS 接続設定や外部連携が必要な場合は「共通設定」「外部連携」タブから設定します）。
 
 ```text
-<固定の展開先フォルダ>/
-├── Admin/               # 統合管理画面
-├── <WidgetDir>/         # 各ウィジェット本体（CommentViewer/, Ticker/, EndRoll/ 等）
-├── shared/              # 共通設定・通信スクリプト（相対パス ../shared/ で参照）
-├── docs/                # 共通セットアップガイド等
+<固定の展開先>/obs-widgets/
+├── Admin/                    # 統合管理画面（ヘッダーにバージョン表示・データ移行パネル）
+├── <WidgetDir>/              # 各ウィジェット本体（CommentViewer/, Ticker/, EndRoll/ 等）
+├── shared/                   # 共通設定・通信スクリプト（相対パス ../shared/ で参照）
+├── docs/                     # 共通セットアップガイド等
 ├── obs_widgets_launcher.lua  # OBS 自動起動 Lua ランチャー（Windows / macOS 専用）
-├── python/              # 同梱 Embeddable Python（Windows 同梱版 -win64.zip のみ）
-├── server.py            # ローカル統合サーバー
-├── server/              # サーバーモジュール群
-├── data/                # ユーザー設定・認証情報・ログ・証明書・画像の保存先（起動後に生成）
+├── python/                   # 同梱 Embeddable Python（Windows 同梱版 -win64.zip のみ）
+├── server.py                 # ローカル統合サーバー
+├── server/                   # サーバーモジュール群
+├── .obs-widgets-package.json # 配布パッケージ判定・バージョンマーカー（ビルド時生成）
 └── LICENSE
 ```
+
+※ 配布パッケージ版では、設定・認証情報・ログ・証明書・PNGTuber 画像の保存先（`data/`）は展開フォルダ内ではなく **OS 標準のユーザーデータ領域**（Windows: `%APPDATA%\OBS_Widgets\data`、macOS: `~/Library/Application Support/OBS_Widgets/data`、Linux: `$XDG_DATA_HOME/OBS_Widgets/data` または `~/.local/share/OBS_Widgets/data`）に分離されます。`git clone` 等の開発環境（`.git` 存在時）では従来どおり `<BASE_DIR>/data` が使われ、環境変数 `OBS_WIDGETS_DATA_DIR` で任意上書きできます。
 
 > **重要（フォルダ構成の維持と EndRoll の例外）**:
 > - `<WidgetDir>/` だけを取り出して別フォルダへ移動すると、HTML が相対参照している `../shared/` が読み込めず動作しません。展開されたフォルダ構成を保ったまま配置してください。
 > - **EndRoll のみ配置ルールが異なります**: `EndRoll/index.html` はわんコメの `../../preset/__origin/js/onesdk.js` を相対参照するため、`http://localhost:8080/EndRoll/index.html` では動作しません（OneSDK 未検出）。`EndRoll/` フォルダごとわんコメの `templates` フォルダの **2 階層下（例: `templates/custom/EndRoll/`）** へコピーし、OBS ブラウザソースで **「ローカルファイル」** を指定してください（詳細: [EndRoll/README.md](../EndRoll/README.md)）。
 
-### アップデート時の `data/` 引き継ぎ手順
+### 旧版（`v1.3.1` 以前）からの `data/` 引き継ぎ手順（承認制）
 
-1. **OBS Studio を終了**し、ローカルサーバーが完全に停止していることを確認します。
-2. 新しいバージョンの ZIP を新しい固定フォルダへ展開します（旧フォルダへの上書き展開は非推奨）。
-3. 旧フォルダ内の `data/` フォルダを、新しい展開フォルダ直下へ丸ごとコピーします。
-4. OBS Studio の「ツール → スクリプト」で旧 `obs_widgets_launcher.lua` を削除し、新しい展開フォルダの `obs_widgets_launcher.lua` を登録し直します。
+`data/` が外部化されたため、バージョンごとの別フォルダ展開や手動での `data/` フォルダコピーは不要です。旧版（展開フォルダ内に `data/` がある版）から初回移行する際は、以下の承認手順で引き継ぎます。
+
+1. 新版を起動した状態で、配信 PC 本体のブラウザから管理画面（`http://localhost:8080/Admin/`）を開きます。
+2. 未設定状態で旧 `data/` 候補（同一フォルダ内または親フォルダ直下の `obs-widgets*` / `OBS_Widgets*`）が見つかると、**「旧バージョンからのデータ引き継ぎ（承認制）」** パネルが表示されます（ヘッダーの「データ移行」または「共通設定」タブからも開けます。別ドライブにある場合はフルパスを手動入力して「内容を確認」を押してください）。
+3. フルパス・最終更新日時・含まれるデータ種別を確認し、候補を明示選択して **「選択した旧 data/ を承認して取り込む」** を押します（認証情報を含むため自動取り込みは行われません）。
+4. 取り込み後も元の旧 `data/` フォルダは削除されず保持され、`.migrated_to_external` マーカーが記録されます（既に設定が存在する環境では上書き事故防止のため `409` で拒否されます）。
+
+> **注記（段階実装について）**: 管理画面から新版をダウンロード・適用する自己アップデーター本体は Issue #231 Phase 2（次段階 PR）で実装予定であり、外部化構成での一般向け配布リリースは Phase 1・Phase 2 両方のマージ後に実施されます（統合版同梱の `EndRoll/` をわんコメ配下へ配置している場合は、本体更新後にわんコメ配下への再コピーが必要です）。
 
 ---
 
@@ -82,9 +88,9 @@ OBS と連携するウィジェット（シーン連動・BGM 自動ダッキン
 
 ### 設定の保存先と移行
 
-- 設定・状態・ログ・証明書・PNGTuber 画像の正本は、展開フォルダ内の `data/` フォルダに集約されます（環境変数 `OBS_WIDGETS_DATA_DIR` で保存先を上書き可能）。
-- パッケージを更新する際は `data/` フォルダを新しい展開フォルダへ持ち運ぶことで設定を引き継げます。
-- 既存のルート直下の設定ファイルや旧 `shared/env-config.local.js` が存在する場合は、初回起動時に `data/twitch_config.json` へ自動移行され、旧ファイルは `.migrated` として退避されます（以後は `data/` のみを参照します）。
+- 設定・状態・ログ・証明書・PNGTuber 画像の正本は `DATA_DIR`（配布パッケージ版では Windows `%APPDATA%\OBS_Widgets\data`・macOS `~/Library/Application Support/OBS_Widgets/data`・Linux `$XDG_DATA_HOME/OBS_Widgets/data` または `~/.local/share/OBS_Widgets/data`、`.git` 開発環境では `<BASE_DIR>/data`、環境変数 `OBS_WIDGETS_DATA_DIR` で任意上書き可能）に集約されます。
+- 旧版（展開フォルダ内 `data/`）からの初回移行は、管理画面（`http://localhost:8080/Admin/`）のデータ移行パネルから承認取り込みで行えます（手動コピー不要・移行元フォルダは保持されます）。
+- 既存のルート直下の設定ファイルや旧 `shared/env-config.local.js` が存在する場合は、初回起動時に `DATA_DIR/twitch_config.json` へ自動移行され、旧ファイルは `.migrated` として退避されます（以後は `DATA_DIR` のみを参照します）。
 - OBS 側でパスワード認証を無効にしている場合（同一 PC 限定）は、パスワード欄を空文字 `""` のままにできます。
 
 ### シーン名・ソース名・フィルタ名の上書きと OBS Hub 共有接続
@@ -155,7 +161,7 @@ iPad の Safari など同一 LAN 上の別端末からウィジェット（配�
 
 ### 手順
 
-1. 展開したパッケージ内の `data/certs/` フォルダに `data/certs/tls-cert.pem` と `data/certs/tls-key.pem` を配置します（両ファイルが存在する場合のみ、サーバーがポート `8443` の HTTPS リスナーを自動起動します。旧 `certs/` が存在する場合は初回起動時に `data/certs/` へ自動移行されます）。
+1. データ保存先（`DATA_DIR`：配布パッケージ版は `%APPDATA%\OBS_Widgets\data` または `~/Library/Application Support/OBS_Widgets/data`、`.git` 開発環境は `<BASE_DIR>/data`）配下の `certs/` フォルダに `tls-cert.pem` と `tls-key.pem` を配置します（両ファイルが存在する場合のみ、サーバーがポート `8443` の HTTPS リスナーを自動起動します。旧 `<BASE_DIR>/certs/` が存在する場合は初回起動時に `DATA_DIR/certs/` へ自動移行されます）。
    - **`mkcert` を使う場合（推奨）**:
      ```bash
      mkdir -p data/certs

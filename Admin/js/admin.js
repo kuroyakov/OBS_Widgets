@@ -375,6 +375,27 @@
       pinAuthLoadingCount: 0,
       diagLoadingCount: 0,
     },
+    dataMigration: {
+      initialized: false,
+      loaded: false,
+      loadError: '',
+      panelOpen: false,
+      dismissedInSession: false,
+      localOnly: false,
+      targetDataDir: '',
+      targetHasExistingData: false,
+      candidates: [],
+      manualCandidate: null,
+      manualError: '',
+      selectedPath: '',
+      lastResult: null,
+      loadEpoch: 0,
+      previewEpoch: 0,
+      importEpoch: 0,
+      loadingCount: 0,
+      previewingCount: 0,
+      importingCount: 0,
+    },
   };
 
   function parseObsPortInput(rawValue) {
@@ -2480,6 +2501,7 @@
     const forceObsStatus = Boolean(options && options.forceObsStatus);
     const applyHash = !options || options.applyHash !== false;
     const preserveUnsavedDrafts = Boolean(options && options.preserveUnsavedDrafts);
+    const skipDataMigrationAutoLoad = Boolean(options && options.skipDataMigrationAutoLoad);
     const myEpoch = ++state.initialConfigEpoch;
     state.dashboardRefreshEpoch += 1;
     const statusBadge = document.getElementById('server-status-badge');
@@ -2509,6 +2531,7 @@
       if (tokenToggle) {
         tokenToggle.hidden = isLocal;
       }
+      renderAppVersionAndUpdateMode(cfg, isLocal);
 
       applyConfigStatusBanner(cfg);
       const btnCommonObsNamesSave = document.getElementById('btn-common-obs-names-save');
@@ -2567,6 +2590,9 @@
         renderObsGlobalStatus('err', '設定破損のため確認停止', '設定ファイルが破損しているため OBS 接続確認を停止しています。');
       } else {
         refreshObsStatus({ force: forceObsStatus });
+      }
+      if (!skipDataMigrationAutoLoad && isLocal && !state.dataMigration.initialized) {
+        loadDataMigrationCandidates({ openPanel: false, preserveSelection: false });
       }
       return true;
     } catch (err) {
@@ -3382,6 +3408,513 @@
     });
 
     bindStreamPrepEvents();
+    bindDataMigrationEvents();
+  }
+
+  // --- App Version Badge & Legacy data/ Approval Migration UI (Issue #231 Phase 1) ---
+  const FALLBACK_DM_CORE = {
+    formatVersionBadge(v) {
+      return typeof v === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(v.trim()) ? `v${v.trim()}` : '';
+    },
+    computeSelfUpdateModeBadge(cfg) {
+      if (cfg && cfg.self_update_supported === false) {
+        const isDev = cfg.install_mode === 'dev' || cfg.self_update_disabled_reason === 'dev_git_worktree';
+        return {
+          visible: true,
+          text: isDev ? '開発環境: 自己更新無効' : 'ソース実行: 自己更新無効',
+          title: isDev ? '開発環境のため自己更新は無効です' : '配布パッケージ以外のため自己更新は無効です',
+          detail: isDev ? '開発環境のため自己更新は無効です（.git 作業ツリー保護）。' : '配布パッケージ以外の実行環境のため自己更新は無効です。',
+          pillClass: 'pill-muted',
+        };
+      }
+      return { visible: false, text: '', title: '', detail: '', pillClass: 'pill-muted' };
+    },
+    validateManualSourcePathInput(raw) {
+      if (typeof raw !== 'string' || /[\x00-\x1f\x7f]/.test(raw)) {
+        return { ok: false, path: '', error: 'フォルダパスが不正です。' };
+      }
+      const t = raw.trim();
+      if (!t) return { ok: false, path: '', error: 'フォルダパスを入力してください。' };
+      return { ok: true, path: t, error: '' };
+    },
+    formatUpdatedAtDisplay(iso) { return String(iso || '日時不明'); },
+    formatCandidateSummaryItems() { return []; },
+    mergeCandidatesWithManualPreview(a, m) { return m ? [m, ...(a || [])] : (a || []); },
+    computeDataMigrationUiState(dm) {
+      return {
+        isLoading: (dm.loadingCount || 0) > 0,
+        isPreviewing: (dm.previewingCount || 0) > 0,
+        isImporting: (dm.importingCount || 0) > 0,
+        localOnly: Boolean(dm.localOnly),
+        targetHasExistingData: Boolean(dm.targetHasExistingData),
+        allCandidates: dm.candidates || [],
+        selectedCandidate: null,
+        canRefresh: true,
+        canPreview: true,
+        canSelectCandidates: !dm.targetHasExistingData,
+        canImport: false,
+        importHint: '',
+      };
+    },
+  };
+
+  function getDmCore() {
+    return window.DataMigrationCore || FALLBACK_DM_CORE;
+  }
+
+  function renderAppVersionAndUpdateMode(cfg, isLocal) {
+    const core = getDmCore();
+    const verLabel = core.formatVersionBadge(cfg && cfg.app_version);
+    const verBadge = document.getElementById('app-version-badge');
+    if (verBadge) {
+      verBadge.textContent = verLabel;
+      verBadge.hidden = !verLabel;
+    }
+    const commonVerText = document.getElementById('common-app-version-text');
+    if (commonVerText) {
+      commonVerText.textContent = verLabel || '-';
+    }
+
+    const modeBadgeInfo = core.computeSelfUpdateModeBadge(cfg);
+    const modeBadgeEl = document.getElementById('self-update-mode-badge');
+    if (modeBadgeEl) {
+      modeBadgeEl.textContent = modeBadgeInfo.text;
+      modeBadgeEl.title = modeBadgeInfo.title || '';
+      modeBadgeEl.className = `pill ${modeBadgeInfo.pillClass || 'pill-muted'}`;
+      modeBadgeEl.hidden = !modeBadgeInfo.visible;
+    }
+    const commonModeNote = document.getElementById('common-self-update-note');
+    if (commonModeNote) {
+      commonModeNote.textContent = modeBadgeInfo.detail || '';
+    }
+
+    const btnOpenTop = document.getElementById('btn-open-data-migration');
+    if (btnOpenTop) {
+      btnOpenTop.hidden = !isLocal;
+    }
+    const btnOpenCommon = document.getElementById('btn-common-open-migration');
+    if (btnOpenCommon) {
+      btnOpenCommon.hidden = !isLocal;
+    }
+  }
+
+  async function dmApiFetch(url, options) {
+    const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    const res = await doFetch(url, options);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `リクエストに失敗しました (${res.status})`);
+      err.status = res.status;
+      err.code = data.code || '';
+      throw err;
+    }
+    return data;
+  }
+
+  function syncDataMigrationControls() {
+    const panel = document.getElementById('data-migration-panel');
+    if (!panel) return;
+    const dm = state.dataMigration;
+    const ui = getDmCore().computeDataMigrationUiState(dm);
+
+    const btnRefresh = document.getElementById('btn-dm-refresh');
+    if (btnRefresh) btnRefresh.disabled = !ui.canRefresh;
+
+    const btnPreview = document.getElementById('btn-dm-preview-manual');
+    if (btnPreview) btnPreview.disabled = !ui.canPreview;
+
+    const manualInput = document.getElementById('dm-manual-path-input');
+    if (manualInput) manualInput.disabled = ui.localOnly || ui.isImporting;
+
+    const btnImport = document.getElementById('btn-dm-import');
+    if (btnImport) btnImport.disabled = !ui.canImport;
+
+    const importHint = document.getElementById('dm-import-hint');
+    if (importHint) importHint.textContent = ui.importHint;
+  }
+
+  function renderDataMigrationPanel() {
+    const panel = document.getElementById('data-migration-panel');
+    if (!panel) return;
+    const dm = state.dataMigration;
+    const core = getDmCore();
+    const ui = core.computeDataMigrationUiState(dm);
+
+    panel.hidden = !dm.panelOpen;
+
+    const targetBox = document.getElementById('dm-target-box');
+    const targetPathEl = document.getElementById('dm-target-path');
+    if (targetBox && targetPathEl) {
+      targetPathEl.textContent = dm.targetDataDir || '';
+      targetBox.hidden = !dm.targetDataDir;
+    }
+
+    const localOnlyBanner = document.getElementById('dm-local-only-banner');
+    if (localOnlyBanner) localOnlyBanner.hidden = !ui.localOnly;
+
+    const existingBanner = document.getElementById('dm-existing-data-banner');
+    if (existingBanner) existingBanner.hidden = ui.localOnly || !ui.targetHasExistingData;
+
+    const credWarning = document.getElementById('dm-cred-warning');
+    if (credWarning) credWarning.hidden = ui.localOnly || ui.targetHasExistingData;
+
+    const loadErrBox = document.getElementById('dm-load-error');
+    const loadErrDetail = document.getElementById('dm-load-error-detail');
+    if (loadErrBox) loadErrBox.hidden = !dm.loadError;
+    if (loadErrDetail) loadErrDetail.textContent = dm.loadError || '';
+
+    const manualErrEl = document.getElementById('dm-manual-error');
+    if (manualErrEl) {
+      manualErrEl.textContent = dm.manualError || '';
+      manualErrEl.hidden = !dm.manualError;
+    }
+
+    const resultBox = document.getElementById('dm-result-box');
+    if (resultBox) {
+      if (!dm.lastResult) {
+        resultBox.hidden = true;
+        resultBox.innerHTML = '';
+      } else {
+        resultBox.hidden = false;
+        resultBox.className = `obs-result ${dm.lastResult.ok ? 'ok' : 'err'}`;
+        resultBox.innerHTML = '';
+        const strong = document.createElement('strong');
+        strong.textContent = dm.lastResult.ok
+          ? `✅ データの取り込みが完了しました（${dm.lastResult.copied_file_count || 0} 件コピー、元のフォルダはそのまま保持されています）`
+          : `⚠️ ${dm.lastResult.message || 'データの取り込みに失敗しました。'}`;
+        resultBox.appendChild(strong);
+        if (dm.lastResult.ok && dm.lastResult.tls_certs_imported) {
+          const p = document.createElement('p');
+          p.className = 'hint';
+          p.style.marginTop = '4px';
+          p.textContent = 'TLS 証明書を取り込みました。HTTPS (ポート 8443) を有効にするには OBS からサーバーを一度再起動してください。';
+          resultBox.appendChild(p);
+        }
+      }
+    }
+
+    const listEl = document.getElementById('dm-candidates-list');
+    const emptyEl = document.getElementById('dm-candidates-empty');
+    if (listEl) {
+      listEl.innerHTML = '';
+      for (const cand of ui.allCandidates) {
+        const isSelected = dm.selectedPath === cand.path;
+        const radioDisabled = !ui.canSelectCandidates || Boolean(cand.config_corrupt);
+
+        const card = document.createElement('label');
+        card.className = 'dm-candidate-card'
+          + (isSelected ? ' is-selected' : '')
+          + (radioDisabled ? ' is-disabled' : '');
+
+        const head = document.createElement('div');
+        head.className = 'dm-candidate-head';
+
+        const radioWrap = document.createElement('div');
+        radioWrap.className = 'dm-candidate-radio-label';
+
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'dm-candidate-radio';
+        radio.value = cand.path;
+        radio.checked = isSelected;
+        radio.disabled = radioDisabled;
+        radio.addEventListener('change', () => {
+          if (radio.checked) {
+            dm.selectedPath = cand.path;
+            renderDataMigrationPanel();
+          }
+        });
+
+        const pathCode = document.createElement('code');
+        pathCode.className = 'dm-code-path';
+        pathCode.textContent = cand.path;
+
+        radioWrap.appendChild(radio);
+        radioWrap.appendChild(pathCode);
+
+        const badges = document.createElement('div');
+        badges.className = 'dm-candidate-badges';
+        if (cand.is_manual) {
+          const bManual = document.createElement('span');
+          bManual.className = 'pill pill-accent';
+          bManual.textContent = '手動指定';
+          badges.appendChild(bManual);
+        }
+        if (cand.already_migrated) {
+          const bMig = document.createElement('span');
+          bMig.className = 'badge badge-ext';
+          bMig.textContent = '移行済み';
+          badges.appendChild(bMig);
+        }
+        if (cand.has_credentials) {
+          const bCred = document.createElement('span');
+          bCred.className = 'pill pill-warn';
+          bCred.textContent = '認証情報あり';
+          badges.appendChild(bCred);
+        }
+        if (cand.config_corrupt) {
+          const bErr = document.createElement('span');
+          bErr.className = 'pill pill-err';
+          bErr.textContent = '設定ファイル破損';
+          badges.appendChild(bErr);
+        }
+
+        head.appendChild(radioWrap);
+        head.appendChild(badges);
+        card.appendChild(head);
+
+        const meta = document.createElement('div');
+        meta.className = 'dm-candidate-meta';
+        const updatedSpan = document.createElement('span');
+        updatedSpan.textContent = `最終更新日時: ${core.formatUpdatedAtDisplay(cand.updated_at)}`;
+        meta.appendChild(updatedSpan);
+        if (cand.already_migrated && cand.migrated_at) {
+          const migSpan = document.createElement('span');
+          migSpan.textContent = `前回移行日時: ${core.formatUpdatedAtDisplay(cand.migrated_at)}`;
+          meta.appendChild(migSpan);
+        }
+        card.appendChild(meta);
+
+        const chipsWrap = document.createElement('div');
+        chipsWrap.className = 'dm-summary-chips';
+        for (const labelText of core.formatCandidateSummaryItems(cand.summary)) {
+          const chip = document.createElement('span');
+          chip.className = 'dm-summary-chip';
+          chip.textContent = labelText;
+          chipsWrap.appendChild(chip);
+        }
+        card.appendChild(chipsWrap);
+
+        if (cand.config_corrupt && cand.config_warning) {
+          const warnP = document.createElement('p');
+          warnP.className = 'dm-inline-err';
+          warnP.textContent = `⚠️ ${cand.config_warning}（ファイルを修正してから「候補を再確認」を押すと取り込み可能になります）`;
+          card.appendChild(warnP);
+        }
+
+        listEl.appendChild(card);
+      }
+    }
+
+    if (emptyEl) {
+      emptyEl.hidden = ui.localOnly || ui.isLoading || Boolean(dm.loadError) || ui.allCandidates.length > 0;
+    }
+
+    syncDataMigrationControls();
+  }
+
+  async function loadDataMigrationCandidates({ openPanel = false, preserveSelection = false } = {}) {
+    if (!document.getElementById('data-migration-panel')) return false;
+    const dm = state.dataMigration;
+    const myEpoch = ++dm.loadEpoch;
+    dm.loadingCount += 1;
+    dm.loadError = '';
+    if (openPanel) {
+      dm.panelOpen = true;
+    }
+    renderDataMigrationPanel();
+    try {
+      const data = await dmApiFetch('/api/data-migration/candidates', { cache: 'no-store' });
+      if (dm.loadEpoch !== myEpoch) return false;
+      dm.initialized = true;
+      dm.loaded = true;
+      dm.loadError = '';
+      dm.localOnly = Boolean(data.local_only);
+      dm.targetDataDir = String(data.target_data_dir || '');
+      dm.targetHasExistingData = Boolean(data.target_has_existing_data);
+      dm.candidates = Array.isArray(data.candidates) ? data.candidates : [];
+
+      if (preserveSelection && dm.selectedPath) {
+        const merged = getDmCore().mergeCandidatesWithManualPreview(dm.candidates, dm.manualCandidate);
+        const stillValid = merged.some((c) => c.path === dm.selectedPath && !c.config_corrupt);
+        if (!stillValid) dm.selectedPath = '';
+      } else {
+        dm.selectedPath = '';
+      }
+
+      if (openPanel || (!dm.dismissedInSession && Boolean(data.auto_prompt))) {
+        dm.panelOpen = true;
+      }
+      renderDataMigrationPanel();
+      return true;
+    } catch (err) {
+      if (dm.loadEpoch !== myEpoch) return false;
+      dm.initialized = true;
+      dm.loadError = err.message || '移行候補の確認に失敗しました。';
+      if (openPanel) dm.panelOpen = true;
+      renderDataMigrationPanel();
+      return false;
+    } finally {
+      dm.loadingCount = Math.max(0, dm.loadingCount - 1);
+      syncDataMigrationControls();
+    }
+  }
+
+  async function previewManualDataMigrationPath() {
+    const dm = state.dataMigration;
+    const core = getDmCore();
+    const rawInput = document.getElementById('dm-manual-path-input')?.value ?? '';
+    const val = core.validateManualSourcePathInput(rawInput);
+    if (!val.ok) {
+      dm.manualError = val.error;
+      renderDataMigrationPanel();
+      showToast(val.error, true);
+      return false;
+    }
+
+    const myEpoch = ++dm.previewEpoch;
+    dm.previewingCount += 1;
+    dm.manualError = '';
+    syncDataMigrationControls();
+    try {
+      const data = await dmApiFetch('/api/data-migration/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: val.path }),
+      });
+      if (dm.previewEpoch !== myEpoch) return false;
+      dm.targetHasExistingData = Boolean(data.target_has_existing_data);
+      dm.manualCandidate = data.candidate || null;
+      dm.selectedPath = '';
+      renderDataMigrationPanel();
+      showToast('指定フォルダの内容を確認しました。候補を選択して承認ボタンを押すと取り込めます');
+      return true;
+    } catch (err) {
+      if (dm.previewEpoch !== myEpoch) return false;
+      dm.manualError = err.message || '指定フォルダの確認に失敗しました。';
+      renderDataMigrationPanel();
+      showToast(dm.manualError, true);
+      return false;
+    } finally {
+      dm.previewingCount = Math.max(0, dm.previewingCount - 1);
+      syncDataMigrationControls();
+    }
+  }
+
+  async function executeApprovedDataMigrationImport() {
+    const dm = state.dataMigration;
+    const ui = getDmCore().computeDataMigrationUiState(dm);
+    if (!ui.canImport || !ui.selectedCandidate) {
+      return false;
+    }
+
+    const sourcePath = ui.selectedCandidate.path;
+    const myEpoch = ++dm.importEpoch;
+    dm.loadEpoch += 1;
+    dm.previewEpoch += 1;
+    dm.importingCount += 1;
+    dm.lastResult = null;
+    syncDataMigrationControls();
+    try {
+      const data = await dmApiFetch('/api/data-migration/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_path: sourcePath }),
+      });
+      if (dm.importEpoch !== myEpoch) return false;
+
+      dm.targetHasExistingData = true;
+      dm.selectedPath = '';
+      dm.lastResult = { ok: true, ...data };
+      const migratedAt = String(data.migrated_at || '');
+      dm.candidates = dm.candidates.map((c) => (
+        c.path === sourcePath ? { ...c, already_migrated: true, migrated_at: migratedAt } : c
+      ));
+      if (dm.manualCandidate && dm.manualCandidate.path === sourcePath) {
+        dm.manualCandidate = { ...dm.manualCandidate, already_migrated: true, migrated_at: migratedAt };
+      }
+
+      // 取り込んだ twitch_config.json の api_token へクライアントキャッシュを同期してから全画面を再読込する
+      if (typeof window.refreshWidgetApiToken === 'function') {
+        await window.refreshWidgetApiToken();
+      } else if (typeof window.setWidgetApiToken === 'function') {
+        window.setWidgetApiToken('');
+      }
+
+      await loadInitialConfig({
+        forceObsStatus: true,
+        applyHash: false,
+        preserveUnsavedDrafts: false,
+        skipDataMigrationAutoLoad: true,
+      });
+      if (state.streamPrep.initialized) {
+        loadStreamPrepState({ preserveInputs: false });
+      }
+      renderDataMigrationPanel();
+      showToast('旧バージョンからのデータ引き継ぎが完了しました');
+      return true;
+    } catch (err) {
+      if (dm.importEpoch !== myEpoch) return false;
+      if (err && (err.status === 409 || err.code === 'target_already_configured')) {
+        dm.targetHasExistingData = true;
+        dm.selectedPath = '';
+      }
+      dm.lastResult = {
+        ok: false,
+        message: (err && err.message) || 'データの取り込みに失敗しました。',
+      };
+      renderDataMigrationPanel();
+      showToast(dm.lastResult.message, true);
+      return false;
+    } finally {
+      dm.importingCount = Math.max(0, dm.importingCount - 1);
+      syncDataMigrationControls();
+    }
+  }
+
+  function openDataMigrationPanel() {
+    if (!document.getElementById('data-migration-panel')) return;
+    const dm = state.dataMigration;
+    dm.panelOpen = true;
+    renderDataMigrationPanel();
+    loadDataMigrationCandidates({ openPanel: true, preserveSelection: false });
+    const panel = document.getElementById('data-migration-panel');
+    if (panel && typeof panel.scrollIntoView === 'function') {
+      panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  function bindDataMigrationEvents() {
+    document.getElementById('btn-open-data-migration')?.addEventListener('click', () => {
+      const dm = state.dataMigration;
+      if (dm.panelOpen) {
+        dm.panelOpen = false;
+        dm.dismissedInSession = true;
+        renderDataMigrationPanel();
+      } else {
+        openDataMigrationPanel();
+      }
+    });
+
+    document.getElementById('btn-common-open-migration')?.addEventListener('click', () => {
+      openDataMigrationPanel();
+    });
+
+    document.getElementById('btn-dm-close')?.addEventListener('click', () => {
+      const dm = state.dataMigration;
+      dm.panelOpen = false;
+      dm.dismissedInSession = true;
+      renderDataMigrationPanel();
+    });
+
+    document.getElementById('btn-dm-refresh')?.addEventListener('click', () => {
+      loadDataMigrationCandidates({ openPanel: true, preserveSelection: false });
+    });
+
+    document.getElementById('btn-dm-preview-manual')?.addEventListener('click', () => {
+      previewManualDataMigrationPath();
+    });
+
+    document.getElementById('dm-manual-path-input')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        previewManualDataMigrationPath();
+      }
+    });
+
+    document.getElementById('btn-dm-import')?.addEventListener('click', () => {
+      executeApprovedDataMigrationImport();
+    });
   }
 
   // --- Stream Prep Board (Issue #191 Phase 1) ---

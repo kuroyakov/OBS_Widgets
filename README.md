@@ -12,7 +12,7 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 
 | 名前 | 内容 |
 | :--- | :--- |
-| **統合管理画面** | ダッシュボード（初回は「はじめてガイド」で時計・お知らせバーの登録から案内）・**配信準備ボード**（`#stream-prep`、Twitch / YouTube Live / ツイキャスライブの連携出し分け・タイトル＋カテゴリストック・テンプレート展開プレビュー・一括適用・固定コメント別系統ストック／コピー支援／Twitch 無期限ピン留め＆OBS 配信開始連動自動送信）・OBS 接続状態表示・外部連携ガイド（Twitch / ツイキャス / YouTube）・ウィジェット見た目設定・お知らせバー編集 |
+| **統合管理画面** | ダッシュボード（ヘッダーでのバージョン表示、初回「はじめてガイド」、旧版 `data/` からの承認制データ引き継ぎパネル）・**配信準備ボード**（`#stream-prep`、Twitch / YouTube Live / ツイキャスライブの連携出し分け・タイトル＋カテゴリストック・テンプレート展開プレビュー・一括適用・固定コメント別系統ストック／コピー支援／Twitch 無期限ピン留め＆OBS 配信開始連動自動送信）・OBS 接続状態表示・外部連携ガイド（Twitch / ツイキャス / YouTube）・ウィジェット見た目設定・お知らせバー編集 |
 | **コメント＆リスナー管理** | Twitch ＆ YouTube Live ＆ ツイキャス統合コメント＆アラートビュワー（自動翻訳・VOICEVOX 読み上げ・字幕連動） |
 | **PNGアバター** | OBS の音声レベルに連動する口パク・瞬き付き PNGTuber オーバーレイ |
 | **お知らせバー** | 配信画面上部・下部のスクロールティッカー |
@@ -56,25 +56,36 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 
 ### 統合パッケージの導入（Lua 導入 3 ステップ・推奨）
 
-1. **ZIP を展開する（場所は自由です）**
+1. **ZIP を固定の場所へ展開する**
    - **Windows (64-bit)**: Releases から `obs-widgets-vX.Y.Z-win64.zip` をダウンロードして展開します。`python/` フォルダに Windows Embeddable Python が同梱されているため、**別途 Python をインストールする必要はありません**。
    - **macOS（または Python 導入済みの Windows 環境）**: `obs-widgets-vX.Y.Z.zip` をダウンロードして展開します（Python 3 が必要です）。
    - **Linux**: `obs-widgets-vX.Y.Z.zip` をダウンロードして展開します（Python 3 が必要です。Lua ランチャーは Windows / macOS のみ対象のため、Linux では展開フォルダで `python3 server.py` を手動起動してください）。
-   - 展開場所はどこでも構いません（例: `C:\OBS_Widgets\` や `~/OBS_Widgets/`）。ただし次の手順でLuaランチャーをOBSへ登録すると、そのパスが参照されます。**登録した後は、フォルダごと移動・リネームしないでください**（移動した場合はOBSのスクリプト登録をやり直してください）。
+   - ZIP 内のルートフォルダ名はバージョン番号を含まない `obs-widgets` 固定です（例: `C:\OBS_Widgets\obs-widgets\` や `~/OBS_Widgets/obs-widgets/`）。次の手順で Lua ランチャーを OBS へ登録するとそのパスが参照されるため、**登録した後はフォルダを移動・リネームせず同じ場所を使い続けてください**（現行バージョンは管理画面のヘッダーで確認できます）。
 2. **OBS Studio に Lua ランチャーを登録する（Windows / macOS）**
-   - OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（例: Windowsで `C:\OBS_Widgets\` へ展開した場合は `C:\OBS_Widgets\obs_widgets_launcher.lua`、macOSで `~/OBS_Widgets/` へ展開した場合は `~/OBS_Widgets/obs_widgets_launcher.lua`）。
+   - OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（例: Windows で `C:\OBS_Widgets\obs-widgets\` へ展開した場合は `C:\OBS_Widgets\obs-widgets\obs_widgets_launcher.lua`、macOS で `~/OBS_Widgets/obs-widgets/` へ展開した場合は `~/OBS_Widgets/obs-widgets/obs_widgets_launcher.lua`）。
    - 登録すると OBS 起動時にローカルサーバーが自動起動（Windows は窓なし）し、OBS 終了時に自動停止します（macOS でも展開フォルダで `python3 server.py` を手動起動できます。**Linux は Lua ランチャー非対応のため、`obs_widgets_launcher.lua` は登録せず、展開フォルダで `python3 server.py` を手動起動してください**）。
 3. **管理画面を開いて初期確認を行う**
    - スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/admin/`）を開き、ダッシュボードの「はじめてガイド」に沿って時計・お知らせバーの OBS ブラウザソース登録から始められます（OBS 連携・外部連携が必要な機能は「共通設定」「外部連携」タブから設定します）。
 
-### アップデート時の設定引き継ぎ（`data/` フォルダ）
+### 設定データの保存先（外部化 `data/`）と旧版からの引き継ぎ
 
-設定・認証情報・ログ・証明書・PNGTuber 画像の正本は展開フォルダ内の `data/` フォルダに集約されています。新バージョンへ更新する際は以下の手順で引き継いでください（既存フォルダへの上書き展開ではなく、新フォルダ展開＋`data/` コピーを推奨します）。
+配布パッケージ版（パッケージマーカー `.obs-widgets-package.json` 同梱・`.git` 不在）では、設定・認証情報・ログ・TLS 証明書・PNGTuber 画像は展開フォルダ外の **OS 標準ユーザーデータ領域** に保存されます（展開フォルダと分離されているため、更新のたびに別フォルダへ展開して `data/` を手動コピーする必要はありません）。
 
-1. **OBS Studio を終了**し、ローカルサーバーが完全に停止していることを確認します。
-2. 新しいバージョンの ZIP を別の固定フォルダ（例: `C:\OBS_Widgets_v1.1.0\`）へ展開します。
-3. 旧フォルダ内の `data/` フォルダを、新しい展開フォルダ直下へ丸ごとコピーします。
-4. OBS Studio を起動し、「ツール → スクリプト」から旧フォルダの `obs_widgets_launcher.lua` を削除して、新フォルダの `obs_widgets_launcher.lua` を登録し直します。
+- **Windows**: `%APPDATA%\OBS_Widgets\data`
+- **macOS**: `~/Library/Application Support/OBS_Widgets/data`
+- **Linux**: `$XDG_DATA_HOME/OBS_Widgets/data`（未設定時は `~/.local/share/OBS_Widgets/data`）
+- **開発環境（`git clone` / `.git` 存在時）**: 従来どおりリポジトリ直下の `<BASE_DIR>/data` が既定となり、管理画面には「開発環境: 自己更新無効」と表示されます。
+- **保存先の明示上書き**: 環境変数 `OBS_WIDGETS_DATA_DIR` を指定した場合は、すべての実行形態でそのパスが最優先されます。
+
+#### 旧版（`v1.3.1` 以前）からの初回データ引き継ぎ（承認制）
+
+展開フォルダ内に `data/` を保持していた旧版から移行する場合は、PC 本体のブラウザで管理画面（`http://localhost:8080/Admin/`）を開き、**「旧バージョンからのデータ引き継ぎ（承認制）」** パネル（またはヘッダーの「データ移行」ボタン）から取り込みを行います。
+
+1. 同一フォルダ内や隣接する旧 `obs-widgets*` / `OBS_Widgets*` フォルダの `data/` が候補として自動検出されます（別ドライブ等にある場合はフルパスを手動指定して内容確認できます）。
+2. 認証情報を含むため自動取り込みは行われません。フルパス・最終更新日時・含まれるデータ種別を確認し、取り込む候補を明示選択して承認ボタンを押してください。
+3. 取り込み完了後も元の `data/` フォルダは削除されずそのまま残り、移行済みマーカー（`.migrated_to_external`）が記録されます（移行先に既に設定がある場合は上書き防止のため `409` で保護されます）。
+
+> **注記（段階実装について）**: 管理画面からボタン 1 つで本体を更新する自己アップデーター機能は Issue #231 Phase 2（次段階 PR）で実装予定です。本 `data/` 外部化・移行基盤を含む一般向け配布リリースは Phase 2 完了後にまとめて提供されます（なお、統合版同梱の `EndRoll/` を利用している場合は本体更新後にわんコメのテンプレート配下へ再コピーしてください）。
 
 ### 過去の単体ウィジェット配布版について
 

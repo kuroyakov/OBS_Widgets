@@ -275,7 +275,7 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
                 self.assertIn("unknown package", err_buf.getvalue())
             self.assertFalse(out_dir.exists(), "rejected builds must not create output dir or ZIP files")
 
-            for bad_ver in ("1.0", "v1.0.0", "1.0.0-rc1", "../1.0.0"):
+            for bad_ver in ("1.0", "v1.0.0", "1.0.0-rc1", "../1.0.0", "１.０.０"):
                 err_buf = io.StringIO()
                 with redirect_stderr(err_buf):
                     rc = build_package.main(["obs-widgets", bad_ver, "--out", str(out_dir)])
@@ -513,12 +513,69 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
                 infos = zf.infolist()
                 names = [i.filename for i in infos]
                 self.assertEqual(names, sorted(names))
-                self.assertIn("obs-widgets-v1.0.0-win64/python/pythonw.exe", names)
-                self.assertIn("obs-widgets-v1.0.0-win64/python/LICENSE.txt", names)
-                self.assertIn("obs-widgets-v1.0.0-win64/server.py", names)
+                self.assertIn("obs-widgets/python/pythonw.exe", names)
+                self.assertIn("obs-widgets/python/LICENSE.txt", names)
+                self.assertIn("obs-widgets/server.py", names)
+                self.assertIn("obs-widgets/.obs-widgets-package.json", names)
+                marker_data = json.loads(
+                    zf.read("obs-widgets/.obs-widgets-package.json").decode("utf-8")
+                )
+                self.assertEqual(
+                    marker_data,
+                    {"package": "obs-widgets", "version": "1.0.0"},
+                )
                 for info in infos:
+                    self.assertTrue(
+                        info.filename.startswith("obs-widgets/"),
+                        f"expected fixed root 'obs-widgets/', got {info.filename!r}",
+                    )
                     self.assertEqual(info.date_time, build_package.FIXED_DATE)
                     self.assertEqual(info.create_system, 3)
+
+            # 通常版 obs-widgets ZIP と standalone endroll ZIP のルート名・マーカー非混入を検証
+            out_std = root / "out_std"
+            repo_er = root / "repo_er"
+            repo_er.mkdir()
+            self._make_mini_repo(
+                repo_er,
+                extra_files={"EndRoll/index.html": "<html>EndRoll</html>\n"},
+            )
+            fake_both = dict(
+                fake_packages,
+                endroll={"dirs": ["EndRoll"], "shared": [], "extra": []},
+            )
+            with (
+                mock.patch.object(build_package, "REPO", repo_er),
+                mock.patch.dict(build_package.PACKAGES, fake_both, clear=True),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(
+                    build_package.main(["obs-widgets", "2.3.4", "--out", str(out_std)]),
+                    0,
+                )
+                self.assertEqual(
+                    build_package.main(["endroll", "0.1.2", "--out", str(out_std)]),
+                    0,
+                )
+            std_zip = out_std / "obs-widgets-v2.3.4.zip"
+            er_zip = out_std / "endroll-v0.1.2.zip"
+            self.assertTrue(std_zip.is_file())
+            self.assertTrue(er_zip.is_file())
+            with zipfile.ZipFile(std_zip, "r") as zf_std:
+                std_names = zf_std.namelist()
+                self.assertTrue(all(n.startswith("obs-widgets/") for n in std_names))
+                self.assertIn("obs-widgets/.obs-widgets-package.json", std_names)
+                self.assertEqual(
+                    json.loads(zf_std.read("obs-widgets/.obs-widgets-package.json").decode("utf-8")),
+                    {"package": "obs-widgets", "version": "2.3.4"},
+                )
+            with zipfile.ZipFile(er_zip, "r") as zf_er:
+                er_names = zf_er.namelist()
+                self.assertTrue(all(n.startswith("endroll-v0.1.2/") for n in er_names))
+                self.assertFalse(
+                    any(n.endswith(".obs-widgets-package.json") for n in er_names),
+                    "standalone endroll must not include obs-widgets package marker",
+                )
 
             # SHA256 不一致時は失敗し、出力 ZIP を作成しないこと
             out_bad = root / "out_bad_sha"

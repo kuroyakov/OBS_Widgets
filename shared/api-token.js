@@ -20,21 +20,28 @@
     try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (e) { return ''; }
   }
 
+  async function fetchFreshLocalToken() {
+    if (!isLocalHostName()) return '';
+    try {
+      const res = await fetch('/api/auth/token', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.api_token) {
+          cached = data.api_token;
+          try { localStorage.setItem(STORAGE_KEY, cached); } catch (e) {}
+          return cached;
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
+
   async function resolveToken() {
     const stored = readStored();
     if (stored) { cached = stored; return cached; }
     if (isLocalHostName()) {
-      try {
-        const res = await fetch('/api/auth/token', { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.api_token) {
-            cached = data.api_token;
-            try { localStorage.setItem(STORAGE_KEY, cached); } catch (e) {}
-            return cached;
-          }
-        }
-      } catch (e) {}
+      const fresh = await fetchFreshLocalToken();
+      if (fresh) return fresh;
     }
     cached = '';
     return cached;
@@ -60,6 +67,18 @@
     } catch (e) {}
   };
 
+  window.refreshWidgetApiToken = async function () {
+    if (!isLocalHostName()) {
+      return window.getCachedWidgetApiToken();
+    }
+    cached = null;
+    inflight = null;
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+    const fresh = await fetchFreshLocalToken();
+    cached = fresh || '';
+    return cached;
+  };
+
   function isAllowedTokenOrigin(url) {
     let parsed;
     try {
@@ -75,12 +94,23 @@
 
   window.authFetch = async function (url, options) {
     const opts = Object.assign({}, options || {});
-    if (isAllowedTokenOrigin(url)) {
-      const token = await window.getWidgetApiToken();
-      if (token) {
-        opts.headers = Object.assign({}, opts.headers || {}, { 'X-Widget-Token': token });
+    const allowedOrigin = isAllowedTokenOrigin(url);
+    let sentToken = '';
+    if (allowedOrigin) {
+      sentToken = await window.getWidgetApiToken();
+      if (sentToken) {
+        opts.headers = Object.assign({}, opts.headers || {}, { 'X-Widget-Token': sentToken });
       }
     }
-    return fetch(url, opts);
+    const res = await fetch(url, opts);
+    if (res && res.status === 401 && allowedOrigin && isLocalHostName()) {
+      const refreshed = await window.refreshWidgetApiToken();
+      if (refreshed && refreshed !== sentToken) {
+        const retryOpts = Object.assign({}, options || {});
+        retryOpts.headers = Object.assign({}, retryOpts.headers || {}, { 'X-Widget-Token': refreshed });
+        return fetch(url, retryOpts);
+      }
+    }
+    return res;
   };
 })();

@@ -45,6 +45,11 @@ from .config import (
     PORT,
     TLS_PORT,
     BASE_DIR,
+    DATA_DIR,
+    INSTALL_MODE,
+    DATA_DIR_MODE,
+    SELF_UPDATE_SUPPORTED,
+    SELF_UPDATE_DISABLED_REASON,
     SSL_CONTEXT,
     REQUIRED_SCOPES,
     OPTIONAL_PINNED_COMMENT_SCOPES,
@@ -70,6 +75,41 @@ from .config import (
     DEFAULT_WIDGET_STYLES,
     DEFAULT_KEYBOARD_BGM_FADE_MS,
 )
+try:
+    from .version import APP_VERSION
+except ImportError:
+    APP_VERSION = "1.3.1"
+
+try:
+    from .data_migration import (
+        DataMigrationConflictError,
+        DataMigrationCorruptSourceError,
+        DataMigrationError,
+        DataMigrationNotFoundError,
+        discover_migration_candidates,
+        import_legacy_data_dir,
+        inspect_data_dir_candidate,
+        target_has_existing_user_data,
+        validate_and_resolve_manual_source_path,
+    )
+    _DATA_MIGRATION_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "data_migration.py")):
+        print(
+            f"[handler] 警告: server/data_migration.py は存在しますが import に失敗しました"
+            f" (データ移行 API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    DataMigrationError = ValueError
+    DataMigrationConflictError = ValueError
+    DataMigrationCorruptSourceError = ValueError
+    DataMigrationNotFoundError = ValueError
+    discover_migration_candidates = None
+    import_legacy_data_dir = None
+    inspect_data_dir_candidate = None
+    target_has_existing_user_data = None
+    validate_and_resolve_manual_source_path = None
+    _DATA_MIGRATION_ENABLED = False
 
 try:
     from .obs_ws import (
@@ -1632,6 +1672,71 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         """/api/youtube/live/* 向けの厳格ガード: _can_write() + 越境 Origin 遮断。"""
         return self._require_strict_write_access()
 
+    def _require_local_privileged_post(self):
+        """高権限 POST 用の 3 重認可ガード (shutdown / data-migration / updater 共通):
+
+        1. Origin ヘッダ存在時は多値含め全件同一オリジン必須 (403 + close_connection)
+        2. localhost 接続必須 (LAN 端末からは有効トークン所持でも 403 + close_connection)
+        3. 有効な X-Widget-Token 必須 (401 + close_connection)
+        """
+        origins = self._all_origins()
+        if self._is_null_origin() or any(
+            not self._is_same_request_origin(o) for o in origins
+        ):
+            self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
+            return False
+        if not self._client_is_local():
+            self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
+            return False
+        if not self._has_valid_api_token():
+            self.close_connection = True
+            self.send_json({"error": "unauthorized: API token required"}, 401)
+            return False
+        return True
+
+    def _require_migration_read_access(self):
+        """旧 data/ 候補一覧等の読み取り系ガード: 多値含め越境/null Origin および LAN 未認証を 403 拒否。"""
+        origins = self._all_origins()
+        if self._is_null_origin() or any(
+            not self._is_same_request_origin(o) for o in origins
+        ):
+            self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
+            return False
+        if not self._can_write():
+            self.close_connection = True
+            self.send_json({"error": "Forbidden"}, 403)
+            return False
+        return True
+
+    def _invalidate_caches_after_data_migration(self):
+        """旧 data/ 取り込み完了後にインメモリキャッシュと OBS Hub 接続を再同期する。"""
+        try:
+            from . import config as _cfg_mod
+            with _cfg_mod._CONFIG_LOCK:
+                _cfg_mod._CONFIG_CACHE["key"] = None
+            _cfg_mod._apply_category_preset_overrides()
+        except Exception:
+            pass
+        for mod_name in ("server.pngtuber_audio", "server.voice_command"):
+            mod = sys.modules.get(mod_name)
+            cache = getattr(mod, "_CONFIG_CACHE", None) if mod is not None else None
+            if isinstance(cache, dict):
+                cache["key"] = None
+        _invalidate_obs_status_cache()
+        with _STATUS_VALIDATION_CACHE_LOCK:
+            _STATUS_VALIDATION_CACHE["key"] = None
+            _STATUS_VALIDATION_CACHE["expires_at"] = 0.0
+            _PINNED_AUTH_CACHE["key"] = None
+            _PINNED_AUTH_CACHE["expires_at"] = 0.0
+        if _OBS_HUB_ENABLED and _request_obs_hub_reconnect is not None:
+            try:
+                _request_obs_hub_reconnect(reason="data_migration")
+            except Exception:
+                pass
+
     def _send_youtube_live_api_error(self, exc):
         if _YouTubeLiveApiError is not None and isinstance(exc, _YouTubeLiveApiError):
             status = exc.status_code if 400 <= exc.status_code <= 599 else 502
@@ -2002,6 +2107,11 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 can_write = self._can_write()
                 payload = {
                     "status": "ok",
+                    "app_version": APP_VERSION,
+                    "install_mode": INSTALL_MODE,
+                    "data_dir_mode": DATA_DIR_MODE,
+                    "self_update_supported": bool(SELF_UPDATE_SUPPORTED),
+                    "self_update_disabled_reason": SELF_UPDATE_DISABLED_REASON,
                     "config_status": self._visible_config_status(),
                     "configured": bool(config.get("client_id") and config.get("access_token")),
                     "channel_name": config.get("channel_name", ""),
@@ -2076,6 +2186,44 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     (time.monotonic() - cfg_t0) * 1000.0,
                     is_error=not cfg_sent_ok,
                 )
+            return
+
+        # 0-D2. 旧 data/ 移行候補一覧取得 API (Issue #231 Phase 1):
+        #   読み取り専用・無言自動移行なし・秘密値非露出。
+        #   多値 Origin 越境/null・LAN 未認証は 403 + close_connection で遮断。
+        if parsed.path == "/api/data-migration/candidates":
+            if not self._require_migration_read_access():
+                return
+            if not _DATA_MIGRATION_ENABLED or discover_migration_candidates is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            has_existing = target_has_existing_user_data(DATA_DIR)
+            if not self._client_is_local():
+                self.send_json({
+                    "status": "ok",
+                    "local_only": True,
+                    "can_import": False,
+                    "target_has_existing_data": has_existing,
+                    "migration_needed": False,
+                    "auto_prompt": False,
+                    "candidates": [],
+                })
+                return
+            candidates = discover_migration_candidates(
+                base_dir=BASE_DIR,
+                target_data_dir=DATA_DIR,
+            )
+            has_unmigrated = any(not c.get("already_migrated") for c in candidates)
+            self.send_json({
+                "status": "ok",
+                "local_only": False,
+                "can_import": not has_existing,
+                "target_data_dir": DATA_DIR,
+                "target_has_existing_data": has_existing,
+                "migration_needed": (not has_existing) and len(candidates) > 0,
+                "auto_prompt": (not has_existing) and has_unmigrated,
+                "candidates": candidates,
+            })
             return
 
         # 1. サーバーおよびTwitchステータス確認
@@ -4552,20 +4700,7 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
         #   Origin ヘッダが付与されている場合は、トークン有無に関わらず
         #   同一オリジン以外（null・越境・多値ヘッダ混入を含む）を 403 で拒否する。
         if parsed.path == "/api/server/shutdown":
-            origins = self._all_origins()
-            if self._is_null_origin() or any(
-                not self._is_same_request_origin(o) for o in origins
-            ):
-                self.close_connection = True
-                self.send_json({"error": "Forbidden"}, 403)
-                return
-            if not self._client_is_local():
-                self.close_connection = True
-                self.send_json({"error": "Forbidden"}, 403)
-                return
-            if not self._has_valid_api_token():
-                self.close_connection = True
-                self.send_json({"error": "unauthorized: API token required"}, 401)
+            if not self._require_local_privileged_post():
                 return
             shutdown_cb = getattr(self.server, "request_shutdown", None)
             if not callable(shutdown_cb):
@@ -4590,6 +4725,69 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 shutdown_thread.start()
             except Exception:
                 pass
+            return
+
+        # 0-DATA-MIGRATION. 旧 data/ 手動パス検証プレビュー & 承認制取り込み API (Issue #231 Phase 1):
+        #   shutdown と同一の 3 重認可ガード (localhost 限定 + 多値 Origin 全件同一 + 有効 X-Widget-Token)。
+        if parsed.path == "/api/data-migration/preview":
+            if not self._require_local_privileged_post():
+                return
+            if not _DATA_MIGRATION_ENABLED or validate_and_resolve_manual_source_path is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not json_valid or not isinstance(req_data, dict):
+                self.send_json({"error": "Invalid JSON body"}, 400)
+                return
+            raw_path = req_data.get("path")
+            try:
+                resolved_src = validate_and_resolve_manual_source_path(
+                    raw_path,
+                    target_data_dir=DATA_DIR,
+                )
+                candidate = inspect_data_dir_candidate(resolved_src)
+            except DataMigrationError as exc:
+                self.send_json({"error": str(exc), "code": exc.code}, exc.status_code)
+                return
+            has_existing = target_has_existing_user_data(DATA_DIR)
+            self.send_json({
+                "status": "ok",
+                "can_import": (not has_existing) and (not candidate.get("config_corrupt")),
+                "target_has_existing_data": has_existing,
+                "candidate": candidate,
+            })
+            return
+
+        if parsed.path == "/api/data-migration/import":
+            if not self._require_local_privileged_post():
+                return
+            if not _DATA_MIGRATION_ENABLED or import_legacy_data_dir is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not json_valid or not isinstance(req_data, dict):
+                self.send_json({"error": "Invalid JSON body"}, 400)
+                return
+            raw_source = req_data.get("source_path")
+            try:
+                result = import_legacy_data_dir(
+                    raw_source,
+                    base_dir=BASE_DIR,
+                    target_data_dir=DATA_DIR,
+                )
+            except DataMigrationError as exc:
+                self.send_json({"error": str(exc), "code": exc.code}, exc.status_code)
+                return
+            except OSError as exc:
+                print(
+                    f"[data-migration] import failed: {type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                self.send_json(
+                    {"error": "データ移行中にファイル操作エラーが発生しました。", "code": "io_error"},
+                    500,
+                )
+                return
+            self._invalidate_caches_after_data_migration()
+            self.send_json(result, 200)
             return
 
         # 0-OBS. OBS WebSocket 接続テスト API (Issue #154):

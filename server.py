@@ -22,7 +22,9 @@ OBS Widgets 統合ローカルWebサーバー エントリポイント
 
 import ctypes
 import errno
+import ntpath
 import os
+import posixpath
 import signal
 import socket
 import ssl
@@ -34,6 +36,8 @@ from http.server import ThreadingHTTPServer
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENV_DATA_DIR = "OBS_WIDGETS_DATA_DIR"
+_APP_DATA_DIR_NAME = "OBS_Widgets"
+_PACKAGE_MARKER_FILENAME = ".obs-widgets-package.json"
 _SERVER_LOG_MAX_BYTES = 5 * 1024 * 1024
 _WSAEADDRINUSE = 10048
 _WSAEACCES = 10013
@@ -132,21 +136,92 @@ class _SafeTextStream:
         return True
 
 
-def _resolve_server_log_dir(base_dir=None, environ=None):
-    """server/config.py の resolve_data_dir と同等の規則で data/logs パスを解決する。"""
-    root = _SCRIPT_DIR if base_dir is None else base_dir
+def _resolve_server_log_dir(base_dir=None, environ=None, *, platform=None):
+    """server/config.py の resolve_data_dir と同一の規則で data/logs パスを解決する (Issue #231)。"""
+    root = _SCRIPT_DIR if base_dir is None else os.fspath(base_dir)
+    use_host_home_fallback = environ is None
     env = os.environ if environ is None else environ
+    target_platform = sys.platform if platform is None else str(platform)
+    is_win = target_platform == "win32"
+    path_mod = ntpath if is_win else posixpath
+
     raw = env.get(_ENV_DATA_DIR)
-    data_dir = os.path.join(root, "data")
     if raw is not None:
         stripped = str(raw).strip()
         if stripped:
-            expanded = os.path.expanduser(stripped)
-            if os.path.isabs(expanded):
-                data_dir = os.path.normpath(expanded)
+            if stripped == "~" or stripped.startswith("~/") or (is_win and stripped.startswith("~\\")):
+                home_key = "USERPROFILE" if is_win else "HOME"
+                home_val = str(env.get(home_key) or "").strip()
+                if home_val and path_mod.isabs(home_val):
+                    expanded = home_val if stripped == "~" else path_mod.join(home_val, stripped[2:])
+                else:
+                    expanded = os.path.expanduser(stripped)
             else:
-                data_dir = os.path.normpath(os.path.join(root, expanded))
-    return os.path.join(data_dir, "logs")
+                expanded = os.path.expanduser(stripped)
+            if path_mod.isabs(expanded):
+                data_dir = path_mod.normpath(expanded)
+            else:
+                data_dir = path_mod.normpath(path_mod.join(root, expanded))
+            return path_mod.join(data_dir, "logs")
+
+    # .git (ディレクトリまたは submodule ファイル) 存在時は開発環境として <root>/data
+    if os.path.lexists(os.path.join(root, ".git")):
+        return path_mod.join(path_mod.normpath(path_mod.join(root, "data")), "logs")
+
+    # パッケージマーカー積極判定 (通常ファイルかつ非 symlink)
+    marker_path = os.path.join(root, _PACKAGE_MARKER_FILENAME)
+    try:
+        is_packaged = (not os.path.islink(marker_path)) and os.path.isfile(marker_path)
+    except OSError:
+        is_packaged = False
+
+    if is_packaged:
+        if target_platform == "win32":
+            appdata = str(env.get("APPDATA") or "").strip()
+            if appdata and ntpath.isabs(appdata):
+                data_dir = ntpath.normpath(ntpath.join(appdata, _APP_DATA_DIR_NAME, "data"))
+                return ntpath.join(data_dir, "logs")
+            profile = str(env.get("USERPROFILE") or "").strip()
+            if profile and ntpath.isabs(profile):
+                data_dir = ntpath.normpath(
+                    ntpath.join(profile, "AppData", "Roaming", _APP_DATA_DIR_NAME, "data")
+                )
+                return ntpath.join(data_dir, "logs")
+            if use_host_home_fallback and sys.platform == "win32":
+                home = os.path.expanduser("~")
+                if home and ntpath.isabs(home):
+                    data_dir = ntpath.normpath(
+                        ntpath.join(home, "AppData", "Roaming", _APP_DATA_DIR_NAME, "data")
+                    )
+                    return ntpath.join(data_dir, "logs")
+        elif target_platform == "darwin":
+            home = str(env.get("HOME") or "").strip()
+            if not (home and posixpath.isabs(home)) and use_host_home_fallback and os.name == "posix":
+                cand = os.path.expanduser("~")
+                if cand and posixpath.isabs(cand):
+                    home = cand
+            if home and posixpath.isabs(home):
+                data_dir = posixpath.normpath(
+                    posixpath.join(home, "Library", "Application Support", _APP_DATA_DIR_NAME, "data")
+                )
+                return posixpath.join(data_dir, "logs")
+        else:
+            xdg = str(env.get("XDG_DATA_HOME") or "").strip()
+            if xdg and posixpath.isabs(xdg):
+                data_dir = posixpath.normpath(posixpath.join(xdg, _APP_DATA_DIR_NAME, "data"))
+                return posixpath.join(data_dir, "logs")
+            home = str(env.get("HOME") or "").strip()
+            if not (home and posixpath.isabs(home)) and use_host_home_fallback and os.name == "posix":
+                cand = os.path.expanduser("~")
+                if cand and posixpath.isabs(cand):
+                    home = cand
+            if home and posixpath.isabs(home):
+                data_dir = posixpath.normpath(
+                    posixpath.join(home, ".local", "share", _APP_DATA_DIR_NAME, "data")
+                )
+                return posixpath.join(data_dir, "logs")
+
+    return path_mod.join(path_mod.normpath(path_mod.join(root, "data")), "logs")
 
 
 def _rotate_log_file_if_needed(log_path, max_bytes=_SERVER_LOG_MAX_BYTES):
