@@ -26,6 +26,8 @@
 管理画面からの自己アップデーター（`server/updater.py` / `server/updater_apply.py`）は以下の信頼境界で動作します。
 
 * **固定信頼起点・HTTPS・リダイレクト全段検証**: 取得元は `kuroyakov/OBS_Widgets` の GitHub Releases のみとし、`api.github.com` / `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com` の HTTPS（`CERT_REQUIRED`・`check_hostname=True`）に限定します。リダイレクトは全段でスキーム・ホスト・パスを検証し、認証ヘッダを除去します。任意 URL 指定・HTTP ダウングレード・認証情報付き URL・ダウングレード版適用は拒否します。
-* **整合性検証と署名検証フック**: 配布 ZIP は `SHA256SUMS.txt` と定数時間比較（`hmac.compare_digest`）で全バイト検証し、不一致・中断時は `.part` ファイルを即削除して中止します。展開時は ZipSlip・シンボリックリンク・特殊ファイル・大文字小文字衝突・サイズ／ファイル数上限・必須ファイル・パッケージマーカーを検証します。なお、同一 Release から `SHA256SUMS.txt` を取得する方式は転送破損検知を主目的とし、暗号署名（Ed25519）の鍵運用・署名付与は Phase 3（Issue #232）で対応予定です（Phase 2 では公開鍵設定時のみ検証するフックを実装済み）。
+* **2 層整合性検証（Ed25519 署名 + SHA-256）**:
+  * **第 1 層（Ed25519 署名検証）**: `PINNED_RELEASE_PUBLIC_KEYS` に公開鍵がピン留めされている場合、標準ライブラリのみ・検証専用の RFC 8032 Ed25519 検証器（`server/ed25519.py`）により、`SHA256SUMS.txt` のパースおよび ZIP ダウンロードより前に `SHA256SUMS.txt.sig` を fail-closed 検証します（複数鍵ローテーション対応）。`.sig` 不在・書式不正・サイズ超過・署名不一致は HTTP 422（`transient=False`）で ZIP 未取得のまま中止し、`.sig` 取得の一時通信エラーは `UpdaterNetworkError`（HTTP 502、`transient=True`）として分離します。鍵の緊急差し替え等で自動更新が拒否された場合も、`data/` は外部領域に保持されているため公式 GitHub Releases から最新 ZIP を手動上書き展開して安全に復旧できます（鍵運用・ローテーション・復旧手順の詳細は [docs/RELEASE_KEY_RUNBOOK.md](docs/RELEASE_KEY_RUNBOOK.md) を参照）。なお、単独配布 `endroll` にも `SHA256SUMS.txt.sig` を添付します（自己アップデーター対象外のため手動検証対象）。
+  * **第 2 層（SHA-256 検証・安全展開）**: 認証済み `SHA256SUMS.txt` と配布 ZIP を定数時間比較（`hmac.compare_digest`）で全バイト検証し、不一致・中断時は `.part` ファイルを即削除して中止します。展開時は ZipSlip・シンボリックリンク・特殊ファイル・大文字小文字衝突・サイズ／ファイル数上限・必須ファイル・パッケージマーカーを検証します。
 * **3 重認可ガード**: `POST /api/updater/apply` および `POST /api/updater/rollback` は `POST /api/server/shutdown` と同じく「多値 `Origin` 全件同一オリジン + localhost 限定（LAN は有効トークン所持でも 403）+ 有効な `X-Widget-Token`」を要求し、拒否時は副作用なし・`Connection: close` で遮断します。
 * **開発環境保護**: `.git`（ディレクトリまたは submodule ファイル）存在時および非パッケージ実行時は自己更新を無効化します。

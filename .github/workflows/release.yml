@@ -184,6 +184,8 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [build, windows-smoke]
+    # 本番署名秘密鍵の保護のため Environment `release` の手動承認ゲートを通過後に実行する (Issue #232)。
+    environment: release
     if: >-
       always()
       && needs.build.result == 'success'
@@ -198,9 +200,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Rebuild verified release artifacts and create release
+      - name: Rebuild verified release artifacts and generate SHA256SUMS.txt
         env:
-          GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ needs.build.outputs.tag }}
           PKG: ${{ needs.build.outputs.pkg }}
           VER: ${{ needs.build.outputs.ver }}
@@ -225,9 +226,39 @@ jobs:
           fi
           prev_tag="$(git tag --list "${PKG}-v*" --sort=-v:refname | grep -Fxv "$REL_TAG" | head -n 1 || true)"
           python3 tools/build_package.py "$PKG" "$VER" --release-notes --repo "$REPO_NAME" --prev-tag "$prev_tag" --target "$TARGET_SHA" > dist/RELEASE_NOTES.md
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+
+      # 秘密鍵は本ステップの env: にのみ渡し、未設定時は fail-closed で即中止する。
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+          RELEASE_ED25519_KEY_ID: ${{ secrets.RELEASE_ED25519_KEY_ID }}
+        run: |
+          if [ -z "${RELEASE_ED25519_PRIVATE_KEY:-}" ] || [ -z "${RELEASE_ED25519_KEY_ID:-}" ]; then
+            echo "RELEASE_ED25519_PRIVATE_KEY and RELEASE_ED25519_KEY_ID secrets are required (fail-closed)" >&2
+            exit 1
+          fi
+          python3 tools/sign_release.py sign \
+            --input dist/SHA256SUMS.txt \
+            --output dist/SHA256SUMS.txt.sig
+
+      # Secrets とコード内ピン留め公開鍵 (server/updater.py) の食い違いを Release 公開前に遮断する。
+      - name: Self-verify SHA256SUMS.txt.sig against pinned public keys
+        run: |
+          python3 tools/sign_release.py verify \
+            --input dist/SHA256SUMS.txt \
+            --signature dist/SHA256SUMS.txt.sig
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ needs.build.outputs.tag }}
+          PKG: ${{ needs.build.outputs.pkg }}
+          VER: ${{ needs.build.outputs.ver }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
           cd dist
-          sha256sum *.zip > SHA256SUMS.txt
-          gh release create "$REL_TAG" *.zip SHA256SUMS.txt \
+          gh release create "$REL_TAG" *.zip SHA256SUMS.txt SHA256SUMS.txt.sig \
             --target "$TARGET_SHA" \
             --title "$PKG v$VER" \
             --notes-file RELEASE_NOTES.md

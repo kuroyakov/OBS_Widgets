@@ -263,7 +263,7 @@
       "properties": [
         {
           "name": "obs_widgets:stdlib:hashlib",
-          "value": "server/handler.py, server/obs_ws.py, server/updater.py, server/ws_server.py, tools/build_package.py, tools/e2e_smoke.py"
+          "value": "server/ed25519.py, server/handler.py, server/obs_ws.py, server/updater.py, server/ws_server.py, tools/build_package.py, tools/e2e_smoke.py, tools/sign_release.py"
         },
         {
           "name": "obs_widgets:stdlib:hmac",
@@ -283,11 +283,11 @@
         },
         {
           "name": "obs_widgets:stdlib:json",
-          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/data_migration.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_hub.py, server/obs_ws.py, server/pngtuber_audio.py, server/stream_prep.py, server/subtitle_mute_link.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/updater.py, server/updater_apply.py, server/version.py, server/voice_command.py, server/voicevox.py, server/ws_server.py, server/youtube_chat.py, server/youtube_live_api.py, tools/build_package.py, tools/ci_coverage_check.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py, tools/windows_smoke.py"
+          "value": "server/away_reactors.py, server/comment_viewer_users.py, server/config.py, server/data_migration.py, server/event_log.py, server/feed_log.py, server/handler.py, server/obs_hub.py, server/obs_ws.py, server/pngtuber_audio.py, server/stream_prep.py, server/subtitle_mute_link.py, server/translator.py, server/twitcasting_chat.py, server/twitch_api.py, server/updater.py, server/updater_apply.py, server/version.py, server/voice_command.py, server/voicevox.py, server/ws_server.py, server/youtube_chat.py, server/youtube_live_api.py, tools/build_package.py, tools/ci_coverage_check.py, tools/e2e_smoke.py, tools/privacy_scan.py, tools/sbom_audit.py, tools/sbom_cve_issue.py, tools/sign_release.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:secrets",
-          "value": "server/config.py, server/handler.py, server/updater.py, server/updater_apply.py"
+          "value": "server/config.py, server/handler.py, server/updater.py, server/updater_apply.py, tools/sign_release.py"
         },
         {
           "name": "obs_widgets:stdlib:shutil",
@@ -307,7 +307,7 @@
         },
         {
           "name": "obs_widgets:stdlib:tempfile",
-          "value": "server/comment_viewer_users.py, server/config.py, server/data_migration.py, server/stream_prep.py, server/updater.py, server/updater_apply.py, tools/build_package.py, tools/e2e_smoke.py, tools/sbom_cve_issue.py, tools/windows_smoke.py"
+          "value": "server/comment_viewer_users.py, server/config.py, server/data_migration.py, server/stream_prep.py, server/updater.py, server/updater_apply.py, tools/build_package.py, tools/e2e_smoke.py, tools/sbom_cve_issue.py, tools/sign_release.py, tools/windows_smoke.py"
         },
         {
           "name": "obs_widgets:stdlib:urllib",
@@ -473,7 +473,7 @@
       "properties": [
         {
           "name": "obs_widgets:used_in",
-          "value": "Admin/index.html, Admin/js/admin.js"
+          "value": "Admin/index.html, Admin/js/admin.js, server/updater.py"
         }
       ]
     },

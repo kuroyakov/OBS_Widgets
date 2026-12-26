@@ -1,13 +1,15 @@
-"""自己アップデーター コアモジュール (Issue #231 Phase 2)。
+"""自己アップデーター コアモジュール (Issue #231 Phase 2 / Issue #232 Phase 3)。
 
 設計不変条件:
 - 固定信頼起点: GitHub リポジトリ (`kuroyakov/OBS_Widgets`) および固定ホスト Allowlist
   (`api.github.com` / `github.com` / `objects.githubusercontent.com` /
   `release-assets.githubusercontent.com`) の HTTPS のみ許可し、リダイレクト全段を検証する。
 - 任意 URL・HTTP ダウングレード・認証情報付き URL・ダウングレード版／同一版適用を拒否する。
-- `SHA256SUMS.txt` を `hmac.compare_digest` で全バイト照合し、不一致時は `.part` を即削除して中止する。
-- 署名検証フック (`PINNED_RELEASE_PUBLIC_KEY` 設定時のみ検証、未設定時はスキップ) を備える。
-  Ed25519 鍵運用・署名付与は Phase 3 (Issue #232) の範囲とする。
+- 第 1 層（Ed25519 署名検証）: `PINNED_RELEASE_PUBLIC_KEYS` 設定時は `SHA256SUMS.txt` のパースおよび
+  ZIP ダウンロードより前に `SHA256SUMS.txt.sig` を標準ライブラリのみの RFC 8032 検証器
+  (`server/ed25519.py`) で fail-closed 検証する（複数鍵ローテーション対応）。
+- 第 2 層（SHA-256 検証）: 認証済み `SHA256SUMS.txt` と配布 ZIP を `hmac.compare_digest` で
+  全バイト照合し、不一致時は `.part` を即削除して中止する。
 - `updater/` および `backups/` は `<BASE_DIR>` および `<DATA_DIR>` の外に配置し、
   バックアップは上限 2 世代（`state.json` 参照中・ロールバック保護分を除外）で自動掃除する。
 - `.git`（ディレクトリまたは submodule ファイル）存在時および配布パッケージマーカー不在時は
@@ -16,6 +18,7 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -37,9 +40,10 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import AbstractSet, Any, Callable, Sequence
+from typing import AbstractSet, Any, Callable, Mapping, Sequence
 
 from . import config as server_config
+from . import ed25519 as server_ed25519
 from . import version as server_version
 
 # ---------------------------------------------------------------------------
@@ -67,6 +71,7 @@ DOWNLOAD_TIMEOUT_SEC = 60.0
 MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_CHECKSUMS_BYTES = 64 * 1024
 MAX_SIGNATURE_BYTES = 8 * 1024
+MAX_SIGNATURE_LINES = 8
 MAX_ARCHIVE_BYTES = 250 * 1024 * 1024
 MAX_EXTRACTED_FILES = 6000
 MAX_EXTRACTED_BYTES = 600 * 1024 * 1024
@@ -76,9 +81,26 @@ MAX_BACKUP_GENERATIONS = 2
 OBS_WIDGETS_ARCHIVE_ROOT = "obs-widgets"
 CHECKSUMS_ASSET_NAME = "SHA256SUMS.txt"
 CHECKSUMS_SIG_ASSET_NAME = "SHA256SUMS.txt.sig"
+SIGNATURE_SCHEME_PREFIX = "ed25519"
 
-# Phase 2 は検証フックのみ（Phase 3 / Issue #232 で Ed25519 公開鍵・署名運用を設定）。
-PINNED_RELEASE_PUBLIC_KEY = ""
+# リリース署名検証用のピン留め Ed25519 公開鍵セット（Phase 3 / Issue #232）。
+# 形式: {key_id: standard_base64(raw_32B_ed25519_public_key)}
+# オーナー作業（docs/RELEASE_KEY_RUNBOOK.md 参照）:
+#   1. ローカルで `python3 tools/sign_release.py keygen --key-id 2026-primary` を実行
+#   2. 出力された公開鍵（32B raw Base64）のみをここへ登録してコミットする
+#      （秘密鍵は GitHub Environment `release` の Secrets のみに登録し、リポジトリへは絶対に含めない）
+#   3. 計画的ローテーション移行期は新旧 2 鍵を併記できる
+# 例:
+# PINNED_RELEASE_PUBLIC_KEYS: dict[str, str] = {
+#     "2026-primary": "<32-byte raw Ed25519 public key in standard Base64>",
+# }
+PINNED_RELEASE_PUBLIC_KEYS: dict[str, str] = {}
+
+SIGNATURE_RECOVERY_GUIDANCE = (
+    "公式 GitHub Releases（https://github.com/kuroyakov/OBS_Widgets/releases）を確認のうえ、"
+    "最新版 ZIP を手動ダウンロードして上書き展開することで安全に復旧できます"
+    "（設定・認証情報・ログなどの data/ は外部領域に保持されます）。"
+)
 
 STATE_FILENAME = "state.json"
 LOCK_FILENAME = "update.lock"
@@ -154,6 +176,8 @@ LAUNCHER_RELOAD_NOTICE = (
 
 _TAG_RE = re.compile(r"^obs-widgets-v([0-9]+\.[0-9]+\.[0-9]+)$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+[* ]?(.+)$")
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SIG_LINE_RE = re.compile(r"^ed25519:([A-Za-z0-9][A-Za-z0-9._-]{0,63}):([A-Za-z0-9+/]+={0,2})$")
 _SAFE_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -1026,49 +1050,208 @@ def parse_sha256sums(text: str) -> dict[str, str]:
     return entries
 
 
+def validate_key_id(key_id: object) -> str:
+    """署名・公開鍵ピン留めに用いる `key_id` を厳格検証する。"""
+    if not isinstance(key_id, str):
+        raise ValueError("key_id must be a string")
+    if not _KEY_ID_RE.fullmatch(key_id) or ".." in key_id:
+        raise ValueError(f"invalid key_id: {key_id!r}")
+    return key_id
+
+
+def decode_strict_base64(value: object, *, expected_len: int, label: str = "value") -> bytes:
+    """標準 Base64 を厳格デコードし、正規再エンコード一致と固定バイト長を検証する。"""
+    if not isinstance(value, str) or not value or not value.isascii():
+        raise ValueError(f"{label} must be a non-empty ASCII Base64 string")
+    if any(ch.isspace() for ch in value):
+        raise ValueError(f"{label} must not contain whitespace")
+    try:
+        raw = base64.b64decode(value.encode("ascii"), validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{label} is not valid Base64") from exc
+    if len(raw) != expected_len:
+        raise ValueError(f"{label} length must be {expected_len} bytes (got {len(raw)})")
+    if base64.b64encode(raw).decode("ascii") != value:
+        raise ValueError(f"{label} is not canonical standard Base64")
+    return raw
+
+
+def normalize_pinned_public_keys(public_keys: Mapping[str, str]) -> dict[str, bytes]:
+    """ピン留め公開鍵マップ `{key_id: base64_32B}` を検証して `{key_id: raw_32B}` へ変換する。"""
+    if not isinstance(public_keys, Mapping):
+        raise UpdaterVerificationError(
+            f"ピン留め公開鍵の設定形式が不正です。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="public_key_invalid",
+        )
+    normalized: dict[str, bytes] = {}
+    for raw_key_id, raw_b64 in public_keys.items():
+        try:
+            key_id = validate_key_id(raw_key_id)
+            pk_bytes = decode_strict_base64(
+                raw_b64,
+                expected_len=server_ed25519.PUBLIC_KEY_BYTES,
+                label=f"public_key[{key_id}]",
+            )
+            point = server_ed25519._point_decompress(pk_bytes)
+            if point is None or server_ed25519._is_small_order_point(point):
+                raise ValueError("invalid Ed25519 public key point")
+        except ValueError as exc:
+            raise UpdaterVerificationError(
+                f"ピン留め公開鍵の設定が不正です ({raw_key_id!r})。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="public_key_invalid",
+            ) from exc
+        normalized[key_id] = pk_bytes
+    return normalized
+
+
+def parse_signature_file(signature_bytes: bytes) -> dict[str, bytes]:
+    """`SHA256SUMS.txt.sig` を厳格にパースし `{key_id: raw_64B_signature}` を返す。
+
+    形式（UTF-8・1 行 1 署名・空行無視・上限 8 行・上限 8KB）:
+        ed25519:<key_id>:<base64_raw_64B_signature>
+    不正書式行・非 UTF-8・制御文字・重複 `key_id`・非正規 Base64・バイト長不正は fail-closed で拒否する。
+    """
+    if not isinstance(signature_bytes, (bytes, bytearray, memoryview)):
+        raise UpdaterVerificationError(
+            f"{CHECKSUMS_SIG_ASSET_NAME} の形式が不正です。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="signature_invalid",
+        )
+    raw_bytes = bytes(signature_bytes)
+    if not raw_bytes:
+        raise UpdaterVerificationError(
+            f"署名検証が有効ですが {CHECKSUMS_SIG_ASSET_NAME} が空です。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="signature_missing",
+        )
+    if len(raw_bytes) > MAX_SIGNATURE_BYTES:
+        raise UpdaterVerificationError(
+            f"{CHECKSUMS_SIG_ASSET_NAME} のサイズが上限 ({MAX_SIGNATURE_BYTES} bytes) を超えています。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="signature_invalid",
+        )
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UpdaterVerificationError(
+            f"{CHECKSUMS_SIG_ASSET_NAME} の文字コードが不正です。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="signature_invalid",
+        ) from exc
+    if any((ord(ch) < 0x20 and ch not in ("\r", "\n")) or ord(ch) == 0x7F for ch in text):
+        raise UpdaterVerificationError(
+            f"{CHECKSUMS_SIG_ASSET_NAME} に不正な制御文字が含まれています。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="signature_invalid",
+        )
+
+    entries: dict[str, bytes] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(entries) >= MAX_SIGNATURE_LINES:
+            raise UpdaterVerificationError(
+                f"{CHECKSUMS_SIG_ASSET_NAME} の署名行数が上限 ({MAX_SIGNATURE_LINES} 行) を超えています。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="signature_invalid",
+            )
+        match = _SIG_LINE_RE.fullmatch(line)
+        if not match:
+            raise UpdaterVerificationError(
+                f"{CHECKSUMS_SIG_ASSET_NAME} の書式が不正です。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="signature_invalid",
+            )
+        key_id = match.group(1)
+        b64_sig = match.group(2)
+        try:
+            validate_key_id(key_id)
+            sig_raw = decode_strict_base64(
+                b64_sig,
+                expected_len=server_ed25519.SIGNATURE_BYTES,
+                label=f"signature[{key_id}]",
+            )
+        except ValueError as exc:
+            raise UpdaterVerificationError(
+                f"{CHECKSUMS_SIG_ASSET_NAME} の署名エンコードが不正です。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="signature_invalid",
+            ) from exc
+        if key_id in entries:
+            raise UpdaterVerificationError(
+                f"{CHECKSUMS_SIG_ASSET_NAME} に重複する key_id ({key_id}) が含まれています。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="signature_invalid",
+            )
+        entries[key_id] = sig_raw
+
+    if not entries:
+        raise UpdaterVerificationError(
+            f"{CHECKSUMS_SIG_ASSET_NAME} に有効な署名行がありません。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="signature_invalid",
+        )
+    return entries
+
+
 def verify_checksums_signature_if_configured(
     checksums_bytes: bytes,
     signature_bytes: bytes | None,
     *,
-    public_key: str | None = None,
-    verifier: Callable[[bytes, bytes, str], bool] | None = None,
+    public_keys: Mapping[str, str] | None = None,
+    verifier: Callable[[bytes, bytes, bytes], bool] | None = None,
 ) -> dict[str, Any]:
-    """署名検証フック（Phase 2）。公開鍵設定時のみ検証を必須化し、未設定時はスキップする。"""
-    key = (PINNED_RELEASE_PUBLIC_KEY if public_key is None else str(public_key)).strip()
-    if not key:
+    """`SHA256SUMS.txt` 生バイト列に対する Ed25519 署名検証（Phase 3 / Issue #232）。
+
+    `PINNED_RELEASE_PUBLIC_KEYS`（または明示 `public_keys`）が空の場合のみスキップを返し、
+    1 件以上設定されている場合は fail-closed で検証を必須化する。
+    複数鍵の移行期には二重署名された `.sig` に対してピン留め済み `key_id` のいずれか 1 件以上で
+    検証が成立すれば合格とする。
+    """
+    raw_keys = PINNED_RELEASE_PUBLIC_KEYS if public_keys is None else public_keys
+    if not isinstance(raw_keys, Mapping):
+        raise UpdaterVerificationError(
+            f"ピン留め公開鍵の設定形式が不正です。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="public_key_invalid",
+        )
+    if not raw_keys:
         return {
             "verified": False,
             "skipped": True,
             "reason": "public_key_not_configured",
+            "verified_key_ids": [],
         }
+
+    pinned = normalize_pinned_public_keys(raw_keys)
     if not signature_bytes:
         raise UpdaterVerificationError(
-            "署名検証が有効ですが SHA256SUMS.txt.sig が見つかりません。",
+            f"署名検証が有効ですが {CHECKSUMS_SIG_ASSET_NAME} が見つかりません。{SIGNATURE_RECOVERY_GUIDANCE}",
             code="signature_missing",
         )
-    if verifier is None:
+
+    parsed_sigs = parse_signature_file(signature_bytes)
+    verify_fn = server_ed25519.verify_ed25519 if verifier is None else verifier
+    verified_key_ids: list[str] = []
+    for key_id, sig_raw in parsed_sigs.items():
+        pk_raw = pinned.get(key_id)
+        if pk_raw is None:
+            continue
+        try:
+            ok = bool(verify_fn(checksums_bytes, sig_raw, pk_raw))
+        except UpdaterError:
+            raise
+        except Exception as exc:
+            raise UpdaterVerificationError(
+                f"{CHECKSUMS_ASSET_NAME} の署名検証中にエラーが発生しました: {type(exc).__name__}。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="signature_invalid",
+            ) from exc
+        if ok:
+            verified_key_ids.append(key_id)
+
+    if not verified_key_ids:
         raise UpdaterVerificationError(
-            "署名検証が有効ですが検証器が未実装です（Phase 3 / Issue #232 で導入予定）。",
-            code="signature_verifier_unavailable",
-        )
-    try:
-        ok = bool(verifier(checksums_bytes, signature_bytes, key))
-    except UpdaterError:
-        raise
-    except Exception as exc:
-        raise UpdaterVerificationError(
-            f"SHA256SUMS.txt の署名検証中にエラーが発生しました: {type(exc).__name__}",
+            f"{CHECKSUMS_ASSET_NAME} の Ed25519 署名検証に失敗しました。"
+            f"改ざんまたは署名鍵不一致の可能性があるため更新を中止しました。{SIGNATURE_RECOVERY_GUIDANCE}",
             code="signature_invalid",
-        ) from exc
-    if not ok:
-        raise UpdaterVerificationError(
-            "SHA256SUMS.txt の署名検証に失敗しました。更新を中止しました。",
-            code="signature_invalid",
         )
+
     return {
         "verified": True,
         "skipped": False,
         "reason": "verified",
+        "key_id": verified_key_ids[0],
+        "verified_key_ids": verified_key_ids,
     }
 
 
@@ -1848,8 +2031,8 @@ def prepare_update_staging(
     ssl_context: ssl.SSLContext | None = None,
     ssl_info: dict[str, Any] | None = None,
     disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
-    public_key: str | None = None,
-    signature_verifier: Callable[[bytes, bytes, str], bool] | None = None,
+    public_keys: Mapping[str, str] | None = None,
+    signature_verifier: Callable[[bytes, bytes, bytes], bool] | None = None,
     progress_callback: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     """リリース確認・SHA256SUMS/署名検証・容量検査・ZIP 取得・安全展開までを一括実行する。"""
@@ -1904,6 +2087,54 @@ def prepare_update_staging(
         ssl_context=ssl_context,
         ssl_info=ssl_info,
     )
+
+    # 第 1 層: SHA256SUMS.txt のパースより前に Ed25519 署名検証を実施する (Issue #232)
+    active_keys = PINNED_RELEASE_PUBLIC_KEYS if public_keys is None else public_keys
+    if not isinstance(active_keys, Mapping):
+        raise UpdaterVerificationError(
+            f"ピン留め公開鍵の設定形式が不正です。{SIGNATURE_RECOVERY_GUIDANCE}",
+            code="public_key_invalid",
+        )
+    sig_bytes: bytes | None = None
+    if active_keys:
+        normalize_pinned_public_keys(active_keys)
+        if not release.get("signature_url"):
+            raise UpdaterVerificationError(
+                f"署名検証が有効ですがリリースに {CHECKSUMS_SIG_ASSET_NAME} が含まれていません。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="signature_missing",
+            )
+        try:
+            sig_bytes = _read_url_bytes(
+                release["signature_url"],
+                allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+                max_bytes=MAX_SIGNATURE_BYTES,
+                headers={"User-Agent": f"OBS-Widgets-Updater/{current_version}"},
+                require_repo_download_path_on_github=True,
+                timeout=HTTP_TIMEOUT_SEC,
+                context_label=CHECKSUMS_SIG_ASSET_NAME,
+                opener=opener,
+                ssl_context=ssl_context,
+                ssl_info=ssl_info,
+            )
+        except UpdaterNotFoundError as exc:
+            raise UpdaterVerificationError(
+                f"署名検証が有効ですが {CHECKSUMS_SIG_ASSET_NAME} が見つかりませんでした。{SIGNATURE_RECOVERY_GUIDANCE}",
+                code="signature_missing",
+            ) from exc
+        except UpdaterSecurityError as exc:
+            if exc.code == "response_too_large":
+                raise UpdaterVerificationError(
+                    f"{CHECKSUMS_SIG_ASSET_NAME} のサイズが上限 ({MAX_SIGNATURE_BYTES} bytes) を超えています。{SIGNATURE_RECOVERY_GUIDANCE}",
+                    code="signature_invalid",
+                ) from exc
+            raise
+    sig_result = verify_checksums_signature_if_configured(
+        checksums_bytes,
+        sig_bytes,
+        public_keys=active_keys,
+        verifier=signature_verifier,
+    )
+
     try:
         checksums_text = checksums_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -1915,29 +2146,6 @@ def prepare_update_staging(
             f"{CHECKSUMS_ASSET_NAME} に {asset_name} のハッシュが記載されていません。",
             code="checksum_entry_missing",
         )
-
-    # 署名検証フック（公開鍵設定時のみ必須化）
-    sig_bytes: bytes | None = None
-    active_key = (PINNED_RELEASE_PUBLIC_KEY if public_key is None else str(public_key)).strip()
-    if active_key and release.get("signature_url"):
-        sig_bytes = _read_url_bytes(
-            release["signature_url"],
-            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
-            max_bytes=MAX_SIGNATURE_BYTES,
-            headers={"User-Agent": f"OBS-Widgets-Updater/{current_version}"},
-            require_repo_download_path_on_github=True,
-            timeout=HTTP_TIMEOUT_SEC,
-            context_label=CHECKSUMS_SIG_ASSET_NAME,
-            opener=opener,
-            ssl_context=ssl_context,
-            ssl_info=ssl_info,
-        )
-    sig_result = verify_checksums_signature_if_configured(
-        checksums_bytes,
-        sig_bytes,
-        public_key=active_key,
-        verifier=signature_verifier,
-    )
 
     _emit("downloading", f"v{to_version} の配布パッケージをダウンロードしています...")
     os.makedirs(dirs["downloads_dir"], exist_ok=True)
@@ -2089,8 +2297,8 @@ def prepare_and_launch_update(
     ssl_context: ssl.SSLContext | None = None,
     ssl_info: dict[str, Any] | None = None,
     disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
-    public_key: str | None = None,
-    signature_verifier: Callable[[bytes, bytes, str], bool] | None = None,
+    public_keys: Mapping[str, str] | None = None,
+    signature_verifier: Callable[[bytes, bytes, bytes], bool] | None = None,
     spawn_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """事前準備・排他ロック・`state.json` 記録・外部デタッチヘルパー起動を一括実行する。"""
@@ -2128,7 +2336,7 @@ def prepare_and_launch_update(
             ssl_context=ssl_context,
             ssl_info=ssl_info,
             disk_usage_fn=disk_usage_fn,
-            public_key=public_key,
+            public_keys=public_keys,
             signature_verifier=signature_verifier,
             progress_callback=_on_progress,
         )
@@ -2508,7 +2716,7 @@ def get_updater_status(
         "corrupt_state_warning": corrupt_notice,
         "backups": public_backups,
         "max_backup_generations": MAX_BACKUP_GENERATIONS,
-        "signature_verification_enabled": bool(PINNED_RELEASE_PUBLIC_KEY.strip()),
+        "signature_verification_enabled": bool(PINNED_RELEASE_PUBLIC_KEYS),
         "endroll_recopy_notice_text": ENDROLL_RECOPY_NOTICE,
         "launcher_reload_notice_text": LAUNCHER_RELOAD_NOTICE,
     }

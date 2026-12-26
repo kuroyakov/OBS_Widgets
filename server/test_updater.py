@@ -1,7 +1,8 @@
-"""server/updater.py の単体テスト (Issue #231 Phase 2)。"""
+"""server/updater.py の単体テスト (Issue #231 Phase 2 / Issue #232 Phase 3)。"""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -18,6 +19,19 @@ from unittest import mock
 
 from server import updater
 from server import version as server_version
+from tools import sign_release
+
+# RFC 8032 §7.1 公開テストベクタのシード（本番鍵ではなく既知テスト定数）
+_TEST_SEED_1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+_TEST_PK_1_B64 = base64.b64encode(sign_release.derive_public_key(_TEST_SEED_1)).decode("ascii")
+_TEST_SEED_2 = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+_TEST_PK_2_B64 = base64.b64encode(sign_release.derive_public_key(_TEST_SEED_2)).decode("ascii")
+_TEST_SEED_3 = bytes.fromhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+_TEST_PK_3_B64 = base64.b64encode(sign_release.derive_public_key(_TEST_SEED_3)).decode("ascii")
+
+
+def _sign_line(key_id: str, data: bytes, seed: bytes) -> str:
+    return sign_release.format_signature_line(key_id, sign_release.sign_ed25519(data, seed))
 
 
 def _make_package_dir(root: str, version: str = "1.3.1", *, add_git_dir: bool = False, add_git_file: bool = False, add_marker: bool = True) -> str:
@@ -198,7 +212,8 @@ class TestUpdaterCore(unittest.TestCase):
         self.assertEqual(updater.GITHUB_REPO_NAME, "OBS_Widgets")
         self.assertTrue(updater.GITHUB_RELEASES_API_URL.startswith("https://api.github.com/repos/kuroyakov/OBS_Widgets/releases"))
         self.assertEqual(updater.MAX_BACKUP_GENERATIONS, 2)
-        self.assertEqual(updater.PINNED_RELEASE_PUBLIC_KEY, "")
+        self.assertIsInstance(updater.PINNED_RELEASE_PUBLIC_KEYS, dict)
+        self.assertEqual(updater.PINNED_RELEASE_PUBLIC_KEYS, {})
         dirs = updater.resolve_updater_dirs()
         self.assertTrue(dirs["updater_dir"])
         self.assertTrue(dirs["backups_dir"])
@@ -371,34 +386,254 @@ class TestUpdaterCore(unittest.TestCase):
             self.assertFalse(os.path.exists(dest))
             self.assertFalse(os.path.exists(dest + ".part"))
 
-    def test_signature_verification_hook(self):
-        data = b"abc  obs-widgets-v1.4.0.zip\n"
-        # Key unset -> skipped
-        res_skip = updater.verify_checksums_signature_if_configured(data, None, public_key="")
+    def test_signature_verification_ed25519_parser_and_multi_key_rotation(self):
+        data = ("a" * 64 + "  obs-widgets-v1.4.0.zip\n").encode("utf-8")
+
+        # 1. Keys unset -> skipped (Phase 2 互換)
+        res_skip = updater.verify_checksums_signature_if_configured(data, None, public_keys={})
         self.assertTrue(res_skip["skipped"])
         self.assertFalse(res_skip["verified"])
 
-        # Key set + missing sig -> fail-closed
+        # 2. Keys set + missing sig -> fail-closed (422, transient=False, 復旧案内付き)
         with self.assertRaises(updater.UpdaterVerificationError) as ctx_miss:
-            updater.verify_checksums_signature_if_configured(data, None, public_key="PUBKEY", verifier=lambda d, s, k: True)
+            updater.verify_checksums_signature_if_configured(
+                data, None, public_keys={"2026-primary": _TEST_PK_1_B64}
+            )
         self.assertEqual(ctx_miss.exception.code, "signature_missing")
+        self.assertEqual(ctx_miss.exception.status_code, 422)
+        self.assertFalse(ctx_miss.exception.transient)
+        self.assertIn("GitHub Releases", str(ctx_miss.exception))
+        self.assertIn("data/", str(ctx_miss.exception))
 
-        # Key set + no verifier -> fail-closed
-        with self.assertRaises(updater.UpdaterVerificationError) as ctx_nv:
-            updater.verify_checksums_signature_if_configured(data, b"SIG", public_key="PUBKEY", verifier=None)
-        self.assertEqual(ctx_nv.exception.code, "signature_verifier_unavailable")
-
-        # Key set + invalid sig -> fail-closed
-        with self.assertRaises(updater.UpdaterVerificationError) as ctx_bad:
-            updater.verify_checksums_signature_if_configured(data, b"SIG", public_key="PUBKEY", verifier=lambda d, s, k: False)
-        self.assertEqual(ctx_bad.exception.code, "signature_invalid")
-
-        # Key set + valid sig -> passes
+        # 3. 本番デフォルト検証器 (verifier=None) で実 Ed25519 検証が成立すること
+        sig1_line = _sign_line("2026-primary", data, _TEST_SEED_1)
+        sig2_line = _sign_line("2027-next", data, _TEST_SEED_2)
         res_ok = updater.verify_checksums_signature_if_configured(
-            data, b"SIG", public_key="PUBKEY", verifier=lambda d, s, k: d == data and s == b"SIG" and k == "PUBKEY"
+            data,
+            (sig1_line + "\n").encode("utf-8"),
+            public_keys={"2026-primary": _TEST_PK_1_B64},
         )
         self.assertTrue(res_ok["verified"])
         self.assertFalse(res_ok["skipped"])
+        self.assertEqual(res_ok["verified_key_ids"], ["2026-primary"])
+
+        # 4. 二重署名（移行期ローテーション）: 旧鍵のみ・新鍵のみ・両鍵いずれも合格
+        dual_sig = f"\n{sig1_line}\n\n{sig2_line}\n".encode("utf-8")
+        res_old_only = updater.verify_checksums_signature_if_configured(
+            data, dual_sig, public_keys={"2026-primary": _TEST_PK_1_B64}
+        )
+        self.assertEqual(res_old_only["verified_key_ids"], ["2026-primary"])
+        res_new_only = updater.verify_checksums_signature_if_configured(
+            data, dual_sig, public_keys={"2027-next": _TEST_PK_2_B64}
+        )
+        self.assertEqual(res_new_only["verified_key_ids"], ["2027-next"])
+        res_both = updater.verify_checksums_signature_if_configured(
+            data,
+            dual_sig,
+            public_keys={"2026-primary": _TEST_PK_1_B64, "2027-next": _TEST_PK_2_B64},
+        )
+        self.assertEqual(res_both["verified_key_ids"], ["2026-primary", "2027-next"])
+
+        # 5. 未知 key_id のみ / 改ざんデータ / 署名不一致 -> fail-closed
+        with self.assertRaises(updater.UpdaterVerificationError) as ctx_unknown:
+            updater.verify_checksums_signature_if_configured(
+                data, dual_sig, public_keys={"2028-other": _TEST_PK_3_B64}
+            )
+        self.assertEqual(ctx_unknown.exception.code, "signature_invalid")
+        self.assertIn("data/", str(ctx_unknown.exception))
+
+        with self.assertRaises(updater.UpdaterVerificationError) as ctx_tampered:
+            updater.verify_checksums_signature_if_configured(
+                data + b" ",
+                (sig1_line + "\n").encode("utf-8"),
+                public_keys={"2026-primary": _TEST_PK_1_B64},
+            )
+        self.assertEqual(ctx_tampered.exception.code, "signature_invalid")
+
+        # 6. T3 入力境界: 書式不正・重複 key_id・行数超過・サイズ超過・非 UTF-8・制御文字・非正規 Base64 を拒否
+        bad_sig_payloads = [
+            b"\n   \n",
+            b"\xff\xfe",
+            (sig1_line + "\x00\n").encode("utf-8"),
+            b"rsa:2026-primary:" + base64.b64encode(b"\x01" * 64) + b"\n",
+            b"ed25519:../bad:" + base64.b64encode(b"\x01" * 64) + b"\n",
+            b"ed25519:2026-primary:" + base64.b64encode(b"\x01" * 63) + b"\n",
+            # 重複 key_id
+            f"{sig1_line}\n{sig1_line}\n".encode("utf-8"),
+            # 行数上限 (8) 超過
+            ("\n".join(_sign_line(f"k{i}", data, _TEST_SEED_1) for i in range(9)) + "\n").encode("utf-8"),
+            # サイズ上限 (MAX_SIGNATURE_BYTES) 超過
+            b"a" * (updater.MAX_SIGNATURE_BYTES + 1),
+        ]
+        for idx, bad_sig in enumerate(bad_sig_payloads):
+            with self.subTest(bad_sig_case=idx):
+                with self.assertRaises(updater.UpdaterVerificationError) as ctx_bad:
+                    updater.verify_checksums_signature_if_configured(
+                        data,
+                        bad_sig,
+                        public_keys={"2026-primary": _TEST_PK_1_B64},
+                    )
+                self.assertEqual(ctx_bad.exception.code, "signature_invalid")
+
+        # 7. T4: 検証器が例外を送出した場合もスキップせず fail-closed
+        def _boom(m, s, k):
+            raise RuntimeError("unexpected")
+
+        with self.assertRaises(updater.UpdaterVerificationError) as ctx_exc:
+            updater.verify_checksums_signature_if_configured(
+                data,
+                (sig1_line + "\n").encode("utf-8"),
+                public_keys={"2026-primary": _TEST_PK_1_B64},
+                verifier=_boom,
+            )
+        self.assertEqual(ctx_exc.exception.code, "signature_invalid")
+
+        # 8. 不正なピン留め公開鍵設定は fail-closed
+        with self.assertRaises(updater.UpdaterVerificationError) as ctx_bad_pk:
+            updater.verify_checksums_signature_if_configured(
+                data,
+                (sig1_line + "\n").encode("utf-8"),
+                public_keys={"2026-primary": "not-valid-base64"},
+            )
+        self.assertEqual(ctx_bad_pk.exception.code, "public_key_invalid")
+
+    def test_prepare_staging_verifies_signature_before_parse_and_zip_download_and_separates_t6(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            dirs = updater.resolve_updater_dirs(base, data_dir)
+            prior_state = {"phase": "completed", "to_version": "1.3.1"}
+            updater.write_updater_state(dirs["updater_dir"], prior_state)
+
+            zip_bytes = _build_release_zip_bytes("1.4.0")
+            zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+            checksums_bytes = f"{zip_sha}  obs-widgets-v1.4.0.zip\n".encode("utf-8")
+            valid_sig_bytes = (_sign_line("2026-primary", checksums_bytes, _TEST_SEED_1) + "\n").encode("utf-8")
+
+            rel_with_sig = _sample_release_json("1.4.0", include_sig=True, asset_size=len(zip_bytes))
+            zip_url = rel_with_sig["assets"][0]["browser_download_url"]
+            sums_url = rel_with_sig["assets"][1]["browser_download_url"]
+            sig_url = rel_with_sig["assets"][2]["browser_download_url"]
+
+            # 1. 細工された非 UTF-8 SHA256SUMS.txt + 不正署名 -> parse_sha256sums より前に signature_invalid (422) で遮断、ZIP 未取得
+            tampered_sums = b"\xff\xfenot-valid-checksums"
+            opener_tampered = _FakeOpener(
+                {
+                    updater.GITHUB_RELEASES_API_URL: json.dumps([rel_with_sig]).encode("utf-8"),
+                    sums_url: tampered_sums,
+                    sig_url: valid_sig_bytes,
+                    zip_url: zip_bytes,
+                }
+            )
+            with mock.patch.dict(updater.PINNED_RELEASE_PUBLIC_KEYS, {"2026-primary": _TEST_PK_1_B64}, clear=True):
+                with self.assertRaises(updater.UpdaterVerificationError) as ctx_order:
+                    updater.prepare_and_launch_update(
+                        port=8080,
+                        base_dir=base,
+                        data_dir=data_dir,
+                        opener=opener_tampered,
+                        disk_usage_fn=lambda p: SimpleNamespace(total=10**12, used=0, free=10**12),
+                    )
+            self.assertEqual(ctx_order.exception.code, "signature_invalid")
+            self.assertEqual(ctx_order.exception.status_code, 422)
+            self.assertFalse(ctx_order.exception.transient)
+            self.assertIn("GitHub Releases", str(ctx_order.exception))
+            self.assertNotIn(zip_url, opener_tampered.calls)
+            # 副作用ゼロ: state.json 非上書き・update.lock 解放・進捗クリア
+            self.assertEqual(updater.read_updater_state(dirs["updater_dir"])["phase"], "completed")
+            self.assertFalse(updater.is_update_lock_active(dirs["updater_dir"]))
+            self.assertNotIn(dirs["updater_dir"], updater._PREPARING_PROGRESS)
+
+            # 2. T6: .sig 取得時の一時通信エラー -> UpdaterNetworkError(transient=True, 502) に分離
+            opener_net = _FakeOpener(
+                {
+                    updater.GITHUB_RELEASES_API_URL: json.dumps([rel_with_sig]).encode("utf-8"),
+                    sums_url: checksums_bytes,
+                    sig_url: urllib.error.URLError("temporary network glitch"),
+                    zip_url: zip_bytes,
+                }
+            )
+            with mock.patch.dict(updater.PINNED_RELEASE_PUBLIC_KEYS, {"2026-primary": _TEST_PK_1_B64}, clear=True):
+                with self.assertRaises(updater.UpdaterNetworkError) as ctx_net:
+                    updater.prepare_and_launch_update(
+                        port=8080,
+                        base_dir=base,
+                        data_dir=data_dir,
+                        opener=opener_net,
+                        disk_usage_fn=lambda p: SimpleNamespace(total=10**12, used=0, free=10**12),
+                    )
+            self.assertTrue(ctx_net.exception.transient)
+            self.assertEqual(ctx_net.exception.status_code, 502)
+            self.assertNotIn(zip_url, opener_net.calls)
+            self.assertFalse(updater.is_update_lock_active(dirs["updater_dir"]))
+
+            # 3. .sig アセット不在 -> signature_missing (422, transient=False)
+            rel_no_sig = _sample_release_json("1.4.0", include_sig=False, asset_size=len(zip_bytes))
+            opener_nosig = _FakeOpener(
+                {
+                    updater.GITHUB_RELEASES_API_URL: json.dumps([rel_no_sig]).encode("utf-8"),
+                    sums_url: checksums_bytes,
+                    zip_url: zip_bytes,
+                }
+            )
+            with mock.patch.dict(updater.PINNED_RELEASE_PUBLIC_KEYS, {"2026-primary": _TEST_PK_1_B64}, clear=True):
+                with self.assertRaises(updater.UpdaterVerificationError) as ctx_nosig:
+                    updater.prepare_update_staging(
+                        base_dir=base,
+                        data_dir=data_dir,
+                        opener=opener_nosig,
+                        disk_usage_fn=lambda p: SimpleNamespace(total=10**12, used=0, free=10**12),
+                    )
+            self.assertEqual(ctx_nosig.exception.code, "signature_missing")
+            self.assertNotIn(zip_url, opener_nosig.calls)
+
+            # 4. .sig サイズ超過 -> signature_invalid (422, transient=False)
+            opener_big_sig = _FakeOpener(
+                {
+                    updater.GITHUB_RELEASES_API_URL: json.dumps([rel_with_sig]).encode("utf-8"),
+                    sums_url: checksums_bytes,
+                    sig_url: b"x" * (updater.MAX_SIGNATURE_BYTES + 10),
+                    zip_url: zip_bytes,
+                }
+            )
+            with mock.patch.dict(updater.PINNED_RELEASE_PUBLIC_KEYS, {"2026-primary": _TEST_PK_1_B64}, clear=True):
+                with self.assertRaises(updater.UpdaterVerificationError) as ctx_big:
+                    updater.prepare_update_staging(
+                        base_dir=base,
+                        data_dir=data_dir,
+                        opener=opener_big_sig,
+                        disk_usage_fn=lambda p: SimpleNamespace(total=10**12, used=0, free=10**12),
+                    )
+            self.assertEqual(ctx_big.exception.code, "signature_invalid")
+            self.assertNotIn(zip_url, opener_big_sig.calls)
+
+            # 5. ST-1/ST-2 復帰確認: 直前の失敗後に正規署名リリースで本番デフォルト経路 (PINNED_RELEASE_PUBLIC_KEYS) が成功
+            opener_ok = _FakeOpener(
+                {
+                    updater.GITHUB_RELEASES_API_URL: json.dumps([rel_with_sig]).encode("utf-8"),
+                    sums_url: checksums_bytes,
+                    sig_url: valid_sig_bytes,
+                    zip_url: zip_bytes,
+                }
+            )
+            with mock.patch.dict(updater.PINNED_RELEASE_PUBLIC_KEYS, {"2026-primary": _TEST_PK_1_B64}, clear=True):
+                st_enabled = updater.get_updater_status(base_dir=base, data_dir=data_dir)
+                self.assertTrue(st_enabled["signature_verification_enabled"])
+                staged = updater.prepare_update_staging(
+                    base_dir=base,
+                    data_dir=data_dir,
+                    opener=opener_ok,
+                    disk_usage_fn=lambda p: SimpleNamespace(total=10**12, used=0, free=10**12),
+                )
+            self.assertTrue(staged["signature_result"]["verified"])
+            self.assertEqual(staged["signature_result"]["verified_key_ids"], ["2026-primary"])
+            self.assertEqual(staged["to_version"], "1.4.0")
+            # 呼出順: Releases API -> SHA256SUMS.txt -> SHA256SUMS.txt.sig -> ZIP
+            self.assertEqual(
+                opener_ok.calls,
+                [updater.GITHUB_RELEASES_API_URL, sums_url, sig_url, zip_url],
+            )
 
     def test_prepare_update_staging_success_and_disk_shortage_zero_side_effects(self):
         with tempfile.TemporaryDirectory() as tmp:
