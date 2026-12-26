@@ -1518,3 +1518,148 @@ textarea {
     grid-template-columns: 1fr;
   }
 }
+
+/* Issue #231 Phase 1: Legacy data/ Approval Migration Panel & System Info */
+.dm-panel {
+  border-color: rgba(168, 85, 247, 0.45);
+}
+
+.dm-target-box {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+}
+
+.dm-code-path {
+  word-break: break-all;
+}
+
+.dm-candidates-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dm-candidate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card-soft);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.dm-candidate-card.is-selected {
+  border-color: var(--accent);
+  background: rgba(168, 85, 247, 0.14);
+}
+
+.dm-candidate-card.is-disabled {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+.dm-candidate-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dm-candidate-radio-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1;
+  min-width: 220px;
+  cursor: inherit;
+}
+
+.dm-candidate-radio-label input[type="radio"] {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+
+.dm-candidate-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dm-candidate-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.dm-summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dm-summary-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+}
+
+.dm-manual-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.dm-manual-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dm-manual-row input[type="text"] {
+  flex: 1;
+  min-width: 240px;
+}
+
+.dm-inline-err {
+  margin: 0;
+  font-size: 12px;
+  color: #fca5a5;
+}
+
+.dm-actions-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 6px;
+}
+
+.dm-sys-info-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}

@@ -240,6 +240,50 @@ class TestStdioRedirect(unittest.TestCase):
                 os.path.join(tmp, "data", "logs"),
             )
 
+    def test_resolve_server_log_dir_matches_config_resolve_data_dir_across_all_modes(self):
+        win_users = "C:\\" + "Users"
+        mac_users = "/" + "Users"
+        lin_home = "/" + "home"
+        with tempfile.TemporaryDirectory() as pkg_dir:
+            marker = os.path.join(pkg_dir, ".obs-widgets-package.json")
+            with open(marker, "w", encoding="utf-8") as fh:
+                json.dump({"package": "obs-widgets", "version": "1.4.0"}, fh)
+
+            cases = [
+                ("win32", {"APPDATA": win_users + r"\テスト ユーザー\AppData\Roaming"}),
+                ("win32", {"USERPROFILE": win_users + r"\SampleWin"}),
+                ("win32", {"APPDATA": win_users + r"\SampleWin\AppData\Roaming", "OBS_WIDGETS_DATA_DIR": r"E:\LogsData"}),
+                ("darwin", {"HOME": mac_users + "/samplemac"}),
+                ("linux", {"XDG_DATA_HOME": "/opt/xdg", "HOME": lin_home + "/samplelin"}),
+                ("linux", {"XDG_DATA_HOME": "rel/xdg", "HOME": lin_home + "/samplelin"}),
+            ]
+            for plat, env in cases:
+                with self.subTest(mode="package", plat=plat, env=env):
+                    path_mod = server_entry.ntpath if plat == "win32" else server_entry.posixpath
+                    expected = path_mod.join(
+                        server_config.resolve_data_dir(base_dir=pkg_dir, environ=env, platform=plat),
+                        "logs",
+                    )
+                    actual = server_entry._resolve_server_log_dir(
+                        base_dir=pkg_dir, environ=env, platform=plat
+                    )
+                    self.assertEqual(actual, expected)
+
+            # .git 混在時は開発環境 <pkg_dir>/data/logs で一致すること
+            with open(os.path.join(pkg_dir, ".git"), "w", encoding="utf-8") as fh:
+                fh.write("gitdir: ../.git/modules/upstream\n")
+            for plat, env in cases:
+                with self.subTest(mode="dev_git", plat=plat, env=env):
+                    path_mod = server_entry.ntpath if plat == "win32" else server_entry.posixpath
+                    expected = path_mod.join(
+                        server_config.resolve_data_dir(base_dir=pkg_dir, environ=env, platform=plat),
+                        "logs",
+                    )
+                    actual = server_entry._resolve_server_log_dir(
+                        base_dir=pkg_dir, environ=env, platform=plat
+                    )
+                    self.assertEqual(actual, expected)
+
     def test_default_log_rotation_limit_is_5mb(self):
         self.assertEqual(server_entry._SERVER_LOG_MAX_BYTES, 5 * 1024 * 1024)
 

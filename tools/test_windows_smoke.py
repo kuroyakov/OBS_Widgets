@@ -62,9 +62,15 @@ class TestWindowsSmokeHelpers(unittest.TestCase):
         self.assertEqual(env_no_owner["OBS_WIDGETS_PORT"], "18080")
         self.assertEqual(env_no_owner["PATH"], "/usr/bin")
 
-        env_with_owner = windows_smoke.build_clean_server_env(18081, owner_pid=4242, base_env=base)
+        env_with_owner = windows_smoke.build_clean_server_env(
+            18081,
+            owner_pid=4242,
+            data_dir="/tmp/smoke_data",
+            base_env=base,
+        )
         self.assertEqual(env_with_owner["OBS_WIDGETS_PORT"], "18081")
         self.assertEqual(env_with_owner["OBS_WIDGETS_OWNER_PID"], "4242")
+        self.assertEqual(env_with_owner["OBS_WIDGETS_DATA_DIR"], "/tmp/smoke_data")
 
         env_no_port = windows_smoke.build_clean_server_env(None, base_env=base)
         self.assertNotIn("OBS_WIDGETS_PORT", env_no_port)
@@ -301,15 +307,15 @@ class TestWindowsSmokeHelpers(unittest.TestCase):
                     windows_smoke._remove_tree_with_retry(stuck, timeout=0.01)
 
     def test_bundled_python_mode_verifies_server_log_generation_on_windows(self):
-        """Windows 同梱 pythonw.exe モードで data/logs/server.log 不在/空は失敗し、非空なら通過する。"""
+        """Windows 同梱 pythonw.exe モードで OBS_WIDGETS_DATA_DIR/logs/server.log 不在/空は失敗し、非空なら通過する。"""
         with tempfile.TemporaryDirectory() as tmp:
             zip_path = Path(tmp) / "obs-widgets-v0.0.1-win64.zip"
             with zipfile.ZipFile(zip_path, "w") as zf:
-                zf.writestr("obs-widgets-v0.0.1-win64/server.py", b"print('ok')\n")
-                zf.writestr("obs-widgets-v0.0.1-win64/obs_widgets_launcher.lua", b"-- lua\n")
-                zf.writestr("obs-widgets-v0.0.1-win64/Admin/index.html", b"<html></html>\n")
-                zf.writestr("obs-widgets-v0.0.1-win64/python/pythonw.exe", b"MZ")
-                zf.writestr("obs-widgets-v0.0.1-win64/python/python.exe", b"MZ")
+                zf.writestr("obs-widgets/server.py", b"print('ok')\n")
+                zf.writestr("obs-widgets/obs_widgets_launcher.lua", b"-- lua\n")
+                zf.writestr("obs-widgets/Admin/index.html", b"<html></html>\n")
+                zf.writestr("obs-widgets/python/pythonw.exe", b"MZ")
+                zf.writestr("obs-widgets/python/python.exe", b"MZ")
 
             def make_fake_proc(pid):
                 p = mock.Mock()
@@ -335,7 +341,8 @@ class TestWindowsSmokeHelpers(unittest.TestCase):
 
             # 2. server.log が 0 バイトなら失敗
             def spawn_writing_empty_log(python_exe, server_py, *, cwd, env, windowless=True):
-                log_path = cwd / "data" / "logs" / "server.log"
+                self.assertIn("OBS_WIDGETS_DATA_DIR", env)
+                log_path = Path(env["OBS_WIDGETS_DATA_DIR"]) / "logs" / "server.log"
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 log_path.write_bytes(b"")
                 return make_fake_proc(102)
@@ -352,11 +359,12 @@ class TestWindowsSmokeHelpers(unittest.TestCase):
                     windows_smoke.run_windows_smoke(zip_path)
             self.assertIn("server.log", str(ctx_empty.exception))
 
-            # 3. server.log が生成されていれば通過
+            # 3. server.log が OBS_WIDGETS_DATA_DIR 配下へ生成されていれば通過
             def spawn_writing_log(python_exe, server_py, *, cwd, env, windowless=True):
                 self.assertTrue(windowless)
                 self.assertEqual(python_exe.name, "pythonw.exe")
-                log_path = cwd / "data" / "logs" / "server.log"
+                self.assertIn("OBS_WIDGETS_DATA_DIR", env)
+                log_path = Path(env["OBS_WIDGETS_DATA_DIR"]) / "logs" / "server.log"
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 log_path.write_text("Unified Server running on 127.0.0.1\n", encoding="utf-8")
                 return make_fake_proc(202)
@@ -449,7 +457,7 @@ class TestWindowsSmokeSimulatedEndToEnd(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["shutdown_exit_code"], 0)
             self.assertEqual(result["watchdog_exit_code"], 0)
-            self.assertEqual(result["pkg_root_name"], "obs-widgets-v0.0.1")
+            self.assertEqual(result["pkg_root_name"], "obs-widgets")
             self.assertGreater(result["extracted_files"], 50)
             self.assertTrue(windows_smoke.is_port_free(int(result["port_shutdown"])))
             self.assertTrue(windows_smoke.is_port_free(int(result["port_watchdog"])))

@@ -12,8 +12,11 @@
       <div class="topbar-brand">
         <h1>配信ウィジェット 管理画面</h1>
         <span id="server-status-badge" class="pill pill-muted">確認中...</span>
+        <span id="app-version-badge" class="pill pill-accent" hidden></span>
+        <span id="self-update-mode-badge" class="pill pill-muted" hidden></span>
       </div>
       <div class="topbar-actions">
+        <button id="btn-open-data-migration" type="button" class="btn btn-ghost" hidden>データ移行</button>
         <a id="link-controller" class="btn btn-ghost" href="/Controller/" hidden>コントローラー</a>
         <button id="btn-toggle-token" type="button" class="btn btn-ghost" hidden>トークン</button>
       </div>
@@ -34,6 +37,64 @@
           <input id="api-token-input" type="password" autocomplete="off" placeholder="API トークン">
           <button id="btn-save-token" type="button" class="btn btn-primary">適用</button>
         </div>
+      </div>
+    </section>
+
+    <section id="data-migration-panel" class="card dm-panel" aria-labelledby="dm-panel-title" hidden>
+      <div class="card-head">
+        <div>
+          <h2 id="dm-panel-title">旧バージョンからのデータ引き継ぎ（承認制）</h2>
+          <p class="hint">旧フォルダの <code>data/</code>（設定・認証情報・PNGアバター画像・証明書等）を現在のデータ保存先へコピーします。自動では取り込まれません。</p>
+        </div>
+        <div class="inline-controls">
+          <button id="btn-dm-refresh" type="button" class="btn btn-sm btn-secondary">候補を再確認</button>
+          <button id="btn-dm-close" type="button" class="btn btn-sm btn-ghost">閉じる</button>
+        </div>
+      </div>
+
+      <div id="dm-target-box" class="dm-target-box" hidden>
+        <span class="hint">現在のデータ保存先:</span>
+        <code id="dm-target-path" class="dm-code-path"></code>
+      </div>
+
+      <div id="dm-cred-warning" class="alert alert-warn">
+        <strong>⚠️ 認証情報を含むデータの取り込み確認</strong>
+        <p class="hint">Twitch / ツイキャス / YouTube の認証トークンや OBS WebSocket パスワード等の機密情報を含みます。取り込み元のフルパスと最終更新日時を必ず確認し、候補を明示選択してから承認ボタンを押してください（元のフォルダやファイルは削除されず、そのまま残ります）。</p>
+      </div>
+
+      <div id="dm-local-only-banner" class="alert alert-warn" hidden>
+        <strong>この端末からは実行できません（localhost 限定）</strong>
+        <p class="hint">データ移行はセキュリティ保護のため、サーバーを実行している PC 本体のブラウザ（<code>http://localhost:8080/Admin/</code>）からのみ操作できます。</p>
+      </div>
+
+      <div id="dm-existing-data-banner" class="alert alert-warn" hidden>
+        <strong>現在のデータ保存先には既に設定が存在します</strong>
+        <p class="hint">既存設定の上書き事故を防ぐため、データ移行による上書きはブロックされています（409 保護）。</p>
+      </div>
+
+      <div id="dm-load-error" class="alert alert-err" role="alert" hidden>
+        <strong>移行候補の確認に失敗しました</strong>
+        <p id="dm-load-error-detail" class="hint"></p>
+      </div>
+
+      <div id="dm-candidates-list" class="dm-candidates-list" role="radiogroup" aria-label="旧 data フォルダ候補"></div>
+      <p id="dm-candidates-empty" class="hint" hidden>自動検出された旧 <code>data/</code> 候補はありません。別の場所や別ドライブに旧フォルダがある場合は、下の手動パス指定から確認できます。</p>
+
+      <div id="dm-manual-box" class="dm-manual-box">
+        <label for="dm-manual-path-input"><strong>旧フォルダのパスを手動で指定して内容を確認</strong></label>
+        <p class="hint">エクスプローラーや Finder から旧版の <code>data</code> フォルダ（または旧版の展開フォルダ）のフルパスを貼り付けて「内容を確認」を押してください。</p>
+        <div class="dm-manual-row">
+          <input id="dm-manual-path-input" type="text" maxlength="1024" autocomplete="off" placeholder="例: C:\OBS_Widgets_old\data または ~/OBS_Widgets_old/data">
+          <button id="btn-dm-preview-manual" type="button" class="btn btn-secondary">内容を確認</button>
+        </div>
+        <p id="dm-manual-error" class="dm-inline-err" hidden></p>
+      </div>
+
+      <div id="dm-result-box" class="obs-result" hidden></div>
+
+      <div class="dm-actions-footer">
+        <button id="btn-dm-import" type="button" class="btn btn-primary" disabled>選択した旧 data/ を承認して取り込む</button>
+        <span id="dm-import-hint" class="hint">取り込む候補を 1 つ選択してください（デフォルト未選択）。</span>
       </div>
     </section>
 
@@ -622,6 +683,20 @@
           </a>
         </div>
       </div>
+
+      <div class="card" id="common-system-card">
+        <div class="card-head">
+          <div>
+            <h2>バージョン情報・旧データ引き継ぎ</h2>
+            <p class="hint">現在のアプリバージョンとデータ引き継ぎ（旧版 <code>data/</code> からの承認取り込み）を確認できます。</p>
+          </div>
+          <button id="btn-common-open-migration" type="button" class="btn btn-secondary" hidden>旧 data/ 引き継ぎを開く</button>
+        </div>
+        <div class="dm-sys-info-row">
+          <span class="hint">バージョン: <strong id="common-app-version-text">-</strong></span>
+          <span id="common-self-update-note" class="hint"></span>
+        </div>
+      </div>
     </section>
 
     <!-- タブ 6: 配信準備補助ボード (Issue #191 Phase 1) -->
@@ -1063,6 +1138,7 @@
   <script src="../shared/api-token.js"></script>
   <script src="../shared/widget-style.js"></script>
   <script src="js/stream-prep-core.js"></script>
+  <script src="js/data-migration-core.js"></script>
   <script src="js/admin.js"></script>
 </body>
 </html>

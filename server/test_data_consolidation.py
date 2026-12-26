@@ -74,6 +74,7 @@ def _http_request(port, method, path, body=None, headers=None):
 class TestDataDirResolutionAndMigration(unittest.TestCase):
     def test_resolve_data_dir_default_and_env_override(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # 1. .git もマーカーもないソース/一時ディレクトリ -> <base_dir>/data
             self.assertEqual(
                 server_config.resolve_data_dir(base_dir=tmp, environ={}),
                 os.path.join(tmp, "data"),
@@ -97,6 +98,98 @@ class TestDataDirResolutionAndMigration(unittest.TestCase):
                 ),
                 os.path.normpath(os.path.join(tmp, "rel", "data_dir")),
             )
+
+    def test_resolve_data_dir_externalization_and_git_protection(self):
+        win_users = "C:\\" + "Users"
+        mac_users = "/" + "Users"
+        lin_home = "/" + "home"
+        # 1. 配布パッケージ環境 (.obs-widgets-package.json 存在・.git 不在) の各 OS 標準データ領域
+        with tempfile.TemporaryDirectory() as pkg_dir:
+            marker_path = os.path.join(pkg_dir, server_config.PACKAGE_MARKER_FILENAME)
+            with open(marker_path, "w", encoding="utf-8") as fh:
+                json.dump({"package": "obs-widgets", "version": "1.4.0"}, fh)
+
+            # Windows (%APPDATA%\OBS_Widgets\data および USERPROFILE フォールバック)
+            win_appdata = win_users + r"\テスト ユーザー\AppData\Roaming"
+            win_info = server_config.resolve_data_dir_info(
+                base_dir=pkg_dir,
+                environ={"APPDATA": win_appdata},
+                platform="win32",
+            )
+            self.assertEqual(
+                win_info["data_dir"],
+                win_appdata + r"\OBS_Widgets\data",
+            )
+            self.assertEqual(win_info["install_mode"], "package")
+            self.assertEqual(win_info["data_dir_mode"], "package_external")
+            self.assertTrue(win_info["self_update_supported"])
+            self.assertEqual(win_info["self_update_disabled_reason"], "")
+
+            win_profile = win_users + r"\SampleUser"
+            win_fallback = server_config.resolve_data_dir(
+                base_dir=pkg_dir,
+                environ={"USERPROFILE": win_profile},
+                platform="win32",
+            )
+            self.assertEqual(
+                win_fallback,
+                win_profile + r"\AppData\Roaming\OBS_Widgets\data",
+            )
+
+            # macOS (~/Library/Application Support/OBS_Widgets/data)
+            mac_home = mac_users + "/sample"
+            mac_info = server_config.resolve_data_dir_info(
+                base_dir=pkg_dir,
+                environ={"HOME": mac_home},
+                platform="darwin",
+            )
+            self.assertEqual(
+                mac_info["data_dir"],
+                mac_home + "/Library/Application Support/OBS_Widgets/data",
+            )
+            self.assertTrue(mac_info["self_update_supported"])
+
+            # Linux ($XDG_DATA_HOME 優先、相対パスは無視して $HOME/.local/share フォールバック)
+            lin_user_home = lin_home + "/sample"
+            linux_xdg = server_config.resolve_data_dir(
+                base_dir=pkg_dir,
+                environ={"XDG_DATA_HOME": "/var/lib/xdg_data", "HOME": lin_user_home},
+                platform="linux",
+            )
+            self.assertEqual(linux_xdg, "/var/lib/xdg_data/OBS_Widgets/data")
+
+            linux_rel_xdg = server_config.resolve_data_dir(
+                base_dir=pkg_dir,
+                environ={"XDG_DATA_HOME": "relative/xdg", "HOME": lin_user_home},
+                platform="linux",
+            )
+            self.assertEqual(linux_rel_xdg, lin_user_home + "/.local/share/OBS_Widgets/data")
+
+            # OBS_WIDGETS_DATA_DIR は配布パッケージ環境でも最優先
+            win_override = server_config.resolve_data_dir_info(
+                base_dir=pkg_dir,
+                environ={
+                    "APPDATA": win_profile + r"\AppData\Roaming",
+                    "OBS_WIDGETS_DATA_DIR": r"D:\OBS_Custom\data",
+                },
+                platform="win32",
+            )
+            self.assertEqual(win_override["data_dir"], r"D:\OBS_Custom\data")
+            self.assertEqual(win_override["data_dir_mode"], "env")
+            self.assertTrue(win_override["self_update_supported"])
+
+            # 2. .git 存在時 (ディレクトリまたは submodule ファイル) はマーカーがあっても <base_dir>/data + 自己更新無効
+            os.makedirs(os.path.join(pkg_dir, ".git"))
+            dev_info = server_config.resolve_data_dir_info(
+                base_dir=pkg_dir,
+                environ={"APPDATA": win_profile + r"\AppData\Roaming", "HOME": mac_home},
+                platform="darwin",
+            )
+            self.assertEqual(dev_info["data_dir"], os.path.join(pkg_dir, "data"))
+            self.assertEqual(dev_info["install_mode"], "dev")
+            self.assertEqual(dev_info["data_dir_mode"], "dev_local")
+            self.assertFalse(dev_info["self_update_supported"])
+            self.assertEqual(dev_info["self_update_disabled_reason"], "dev_git_worktree")
 
     def test_resolve_data_file_and_log_dir_migration_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

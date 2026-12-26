@@ -6,6 +6,8 @@
 """
 
 import os
+import ntpath
+import posixpath
 import re
 import ssl
 import stat
@@ -19,37 +21,190 @@ import tempfile
 import threading
 import time
 
+try:
+    from .version import (
+        APP_VERSION,
+        PACKAGE_MARKER_FILENAME,
+        has_git_marker,
+        has_package_marker,
+        resolve_install_mode,
+    )
+except ImportError:
+    APP_VERSION = "1.3.1"
+    PACKAGE_MARKER_FILENAME = ".obs-widgets-package.json"
+
+    def has_git_marker(base_dir=None):
+        root = BASE_DIR if base_dir is None else os.fspath(base_dir)
+        return os.path.lexists(os.path.join(root, ".git"))
+
+    def has_package_marker(base_dir=None):
+        root = BASE_DIR if base_dir is None else os.fspath(base_dir)
+        marker = os.path.join(root, PACKAGE_MARKER_FILENAME)
+        try:
+            return (not os.path.islink(marker)) and os.path.isfile(marker)
+        except OSError:
+            return False
+
+    def resolve_install_mode(base_dir=None):
+        if has_git_marker(base_dir):
+            return "dev"
+        if has_package_marker(base_dir):
+            return "package"
+        return "source"
+
 DEFAULT_PORT = 8080
 DEFAULT_TLS_PORT = 8443
 ENV_PORT = "OBS_WIDGETS_PORT"
 ENV_TLS_PORT = "OBS_WIDGETS_TLS_PORT"
 ENV_DATA_DIR = "OBS_WIDGETS_DATA_DIR"
+APP_DATA_DIR_NAME = "OBS_Widgets"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 _MIGRATION_LOCK = threading.RLock()
 
 
-def resolve_data_dir(base_dir=None, environ=None):
-    """設定・状態・ログを集約する data ディレクトリを解決する (Issue #153)。
+def _expand_tilde_with_env(raw_path, env, *, is_win):
+    path_mod = ntpath if is_win else posixpath
+    if raw_path == "~" or raw_path.startswith("~/") or (is_win and raw_path.startswith("~\\")):
+        home_key = "USERPROFILE" if is_win else "HOME"
+        home = str(env.get(home_key) or "").strip()
+        if home and path_mod.isabs(home):
+            return home if raw_path == "~" else path_mod.join(home, raw_path[2:])
+    return os.path.expanduser(raw_path)
 
-    環境変数 OBS_WIDGETS_DATA_DIR が設定されている場合はそのパスを優先し、
-    未設定・空白のみの場合は `<base_dir>/data` を返す。
+
+def _resolve_os_external_data_dir(root, env, *, target_platform, use_host_home_fallback):
+    """配布パッケージ環境向けの OS 標準外部データディレクトリを返す。"""
+    if target_platform == "win32":
+        appdata = str(env.get("APPDATA") or "").strip()
+        if appdata and ntpath.isabs(appdata):
+            return ntpath.normpath(ntpath.join(appdata, APP_DATA_DIR_NAME, "data"))
+        profile = str(env.get("USERPROFILE") or "").strip()
+        if profile and ntpath.isabs(profile):
+            return ntpath.normpath(
+                ntpath.join(profile, "AppData", "Roaming", APP_DATA_DIR_NAME, "data")
+            )
+        if use_host_home_fallback and sys.platform == "win32":
+            home = os.path.expanduser("~")
+            if home and ntpath.isabs(home):
+                return ntpath.normpath(
+                    ntpath.join(home, "AppData", "Roaming", APP_DATA_DIR_NAME, "data")
+                )
+        return ntpath.normpath(ntpath.join(root, "data"))
+
+    if target_platform == "darwin":
+        home = str(env.get("HOME") or "").strip()
+        if not (home and posixpath.isabs(home)) and use_host_home_fallback and os.name == "posix":
+            cand = os.path.expanduser("~")
+            if cand and posixpath.isabs(cand):
+                home = cand
+        if home and posixpath.isabs(home):
+            return posixpath.normpath(
+                posixpath.join(home, "Library", "Application Support", APP_DATA_DIR_NAME, "data")
+            )
+        return posixpath.normpath(posixpath.join(root, "data"))
+
+    # Linux / other POSIX: XDG Base Directory Specification ($XDG_DATA_HOME は絶対パスのみ有効)
+    xdg = str(env.get("XDG_DATA_HOME") or "").strip()
+    if xdg and posixpath.isabs(xdg):
+        return posixpath.normpath(posixpath.join(xdg, APP_DATA_DIR_NAME, "data"))
+    home = str(env.get("HOME") or "").strip()
+    if not (home and posixpath.isabs(home)) and use_host_home_fallback and os.name == "posix":
+        cand = os.path.expanduser("~")
+        if cand and posixpath.isabs(cand):
+            home = cand
+    if home and posixpath.isabs(home):
+        return posixpath.normpath(posixpath.join(home, ".local", "share", APP_DATA_DIR_NAME, "data"))
+    return posixpath.normpath(posixpath.join(root, "data"))
+
+
+def resolve_data_dir_info(base_dir=None, environ=None, *, platform=None):
+    """data ディレクトリと実行形態・自己更新可否メタ情報を一括解決して返す (Issue #231 Phase 1)。
+
+    優先順位:
+    1. 環境変数 OBS_WIDGETS_DATA_DIR（非空白）最優先
+    2. `<base_dir>/.git`（ディレクトリまたは submodule ファイル）存在時 -> `<base_dir>/data`（自己更新無効）
+    3. `<base_dir>/.obs-widgets-package.json`（通常ファイル・非 symlink）存在時 -> OS 標準データ領域（自己更新対象）
+    4. それ以外（ソース展開・一時ディレクトリ） -> `<base_dir>/data`（自己更新無効）
     """
-    root = BASE_DIR if base_dir is None else base_dir
+    root = BASE_DIR if base_dir is None else os.fspath(base_dir)
+    use_host_home_fallback = environ is None
     env = os.environ if environ is None else environ
+    target_platform = sys.platform if platform is None else str(platform)
+    is_win = target_platform == "win32"
+    path_mod = ntpath if is_win else posixpath
+
+    install_mode = resolve_install_mode(root)
+    self_update_supported = install_mode == "package"
+    if self_update_supported:
+        disabled_reason = ""
+    elif install_mode == "dev":
+        disabled_reason = "dev_git_worktree"
+    else:
+        disabled_reason = "not_packaged_build"
+
     raw = env.get(ENV_DATA_DIR)
     if raw is not None:
         stripped = str(raw).strip()
         if stripped:
-            expanded = os.path.expanduser(stripped)
-            if os.path.isabs(expanded):
-                return os.path.normpath(expanded)
-            return os.path.normpath(os.path.join(root, expanded))
-    return os.path.join(root, "data")
+            expanded = _expand_tilde_with_env(stripped, env, is_win=is_win)
+            if path_mod.isabs(expanded):
+                resolved = path_mod.normpath(expanded)
+            else:
+                resolved = path_mod.normpath(path_mod.join(root, expanded))
+            return {
+                "data_dir": resolved,
+                "install_mode": install_mode,
+                "data_dir_mode": "env",
+                "self_update_supported": self_update_supported,
+                "self_update_disabled_reason": disabled_reason,
+            }
+
+    if install_mode == "dev":
+        return {
+            "data_dir": path_mod.normpath(path_mod.join(root, "data")),
+            "install_mode": install_mode,
+            "data_dir_mode": "dev_local",
+            "self_update_supported": False,
+            "self_update_disabled_reason": disabled_reason,
+        }
+
+    if install_mode == "package":
+        ext_dir = _resolve_os_external_data_dir(
+            root,
+            env,
+            target_platform=target_platform,
+            use_host_home_fallback=use_host_home_fallback,
+        )
+        return {
+            "data_dir": ext_dir,
+            "install_mode": install_mode,
+            "data_dir_mode": "package_external",
+            "self_update_supported": True,
+            "self_update_disabled_reason": "",
+        }
+
+    return {
+        "data_dir": path_mod.normpath(path_mod.join(root, "data")),
+        "install_mode": install_mode,
+        "data_dir_mode": "source_local",
+        "self_update_supported": False,
+        "self_update_disabled_reason": disabled_reason,
+    }
 
 
-DATA_DIR = resolve_data_dir()
+def resolve_data_dir(base_dir=None, environ=None, *, platform=None):
+    """設定・状態・ログを集約する data ディレクトリを解決する (Issue #153 / #231)。"""
+    return resolve_data_dir_info(base_dir=base_dir, environ=environ, platform=platform)["data_dir"]
+
+
+_DATA_DIR_INFO = resolve_data_dir_info()
+DATA_DIR = _DATA_DIR_INFO["data_dir"]
+INSTALL_MODE = _DATA_DIR_INFO["install_mode"]
+DATA_DIR_MODE = _DATA_DIR_INFO["data_dir_mode"]
+SELF_UPDATE_SUPPORTED = _DATA_DIR_INFO["self_update_supported"]
+SELF_UPDATE_DISABLED_REASON = _DATA_DIR_INFO["self_update_disabled_reason"]
 
 
 def _make_migrated_backup_path(path):

@@ -370,13 +370,15 @@ def _is_allowed_url(url):
     return False
 
 
-def _setup_extracted_package(extract_dir):
+def _setup_extracted_package(extract_dir, data_dir=None):
     """README の最小セットアップ手順を展開先ディレクトリ上で再現する。"""
+    cfg_dir = Path(data_dir) if data_dir is not None else extract_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
     example_copies = [
         (extract_dir / "shared" / "env-config.example.local.js", extract_dir / "shared" / "env-config.local.js"),
-        (extract_dir / "pngtuber_config.example.json", extract_dir / "pngtuber_config.json"),
-        (extract_dir / "twitch_config.example.json", extract_dir / "twitch_config.json"),
-        (extract_dir / "voice_command_config.example.json", extract_dir / "voice_command_config.json"),
+        (extract_dir / "pngtuber_config.example.json", cfg_dir / "pngtuber_config.json"),
+        (extract_dir / "twitch_config.example.json", cfg_dir / "twitch_config.json"),
+        (extract_dir / "voice_command_config.example.json", cfg_dir / "voice_command_config.json"),
     ]
     for src, dst in example_copies:
         if src.is_file() and not dst.exists():
@@ -464,7 +466,8 @@ def run_package_smoke(pkg, zip_path, artifacts_dir=None, keep_temp=False, server
         else:
             pkg_root = extract_dir
 
-        _setup_extracted_package(pkg_root)
+        smoke_data_dir = extract_dir / "_e2e_data" if spec.get("server") else None
+        _setup_extracted_package(pkg_root, data_dir=smoke_data_dir)
 
         if spec.get("mock_obs_ws"):
             obs_mock = MinimalMockObsWsServer()
@@ -477,6 +480,7 @@ def run_package_smoke(pkg, zip_path, artifacts_dir=None, keep_temp=False, server
             server_log_path = extract_dir / "_e2e_server.log"
             server_log_file = open(server_log_path, "w", encoding="utf-8")
             server_env = os.environ.copy()
+            server_env["OBS_WIDGETS_DATA_DIR"] = str(smoke_data_dir)
             if server_port is not None:
                 server_env["OBS_WIDGETS_PORT"] = str(server_port)
             else:

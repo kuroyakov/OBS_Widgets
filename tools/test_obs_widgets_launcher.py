@@ -314,6 +314,31 @@ class TestObsWidgetsLauncherPlatformContracts(unittest.TestCase):
         self.assertIn("test -f ", exec_body)
         self.assertIn("test -x ", exec_body)
 
+    def test_data_dir_and_log_path_three_route_alignment_contract(self):
+        # Issue #231 Phase 1: Lua 側の data_dir / server.log 解決が config.py / server.py と一致する構造検証
+        self.assertIn('local ENV_DATA_DIR = "OBS_WIDGETS_DATA_DIR"', self.source)
+        self.assertIn('local APP_DATA_DIR_NAME = "OBS_Widgets"', self.source)
+        self.assertIn('local PACKAGE_MARKER_FILENAME = ".obs-widgets-package.json"', self.source)
+
+        resolve_body = _extract_lua_function_body(self.source, "resolve_data_dir")
+        pos_env = resolve_body.find("get_env_var(ENV_DATA_DIR)")
+        pos_git = resolve_body.find("has_git_marker(base_dir)")
+        pos_pkg = resolve_body.find("has_package_marker(base_dir)")
+        self.assertGreater(pos_env, -1)
+        self.assertGreater(pos_git, pos_env, "OBS_WIDGETS_DATA_DIR must take precedence over .git")
+        self.assertGreater(pos_pkg, pos_git, ".git must take precedence over package marker")
+        self.assertIn('"APPDATA"', resolve_body)
+        self.assertIn('"Library"', resolve_body)
+        self.assertIn('"Application Support"', resolve_body)
+        self.assertIn('"XDG_DATA_HOME"', resolve_body)
+
+        prep_body = _extract_lua_function_body(self.source, "prepare_macos_log_path")
+        self.assertIn("resolve_data_dir(base_dir)", prep_body)
+        self.assertNotIn('join_path(base_dir, "data")', prep_body)
+
+        wait_body = _extract_lua_function_body(self.source, "start_server_and_wait")
+        self.assertIn("resolve_server_log_path(get_base_dir())", wait_body)
+
     def test_curl_request_does_not_pass_headers_on_cmdline(self):
         curl_body = _extract_lua_function_body(self.source, "curl_request")
         self.assertNotIn('"-H"', curl_body, "curl_request must not pass headers via -H on argv")

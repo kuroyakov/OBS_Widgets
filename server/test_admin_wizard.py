@@ -828,6 +828,7 @@ sandbox.globalThis = sandbox;
             self.skipTest("node binary is not available in PATH")
         js_files = (
             os.path.join(REPO_ROOT, "Admin", "js", "admin.js"),
+            os.path.join(REPO_ROOT, "Admin", "js", "data-migration-core.js"),
             os.path.join(REPO_ROOT, "PngTuber", "js", "settings.js"),
             os.path.join(REPO_ROOT, "VoiceCommand", "js", "settings.js"),
             os.path.join(REPO_ROOT, "CommentViewer", "js", "settings.js"),
