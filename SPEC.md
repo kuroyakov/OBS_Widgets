@@ -26,6 +26,10 @@
   3. `.git` 不在かつ配布パッケージマーカー `<BASE_DIR>/.obs-widgets-package.json`（通常ファイル・非 symlink）が存在する場合は公式配布パッケージ（`install_mode="package"`、`self_update_supported=True`）と積極判定し、OS 標準ユーザーデータ領域（Windows `%APPDATA%\OBS_Widgets\data`、macOS `~/Library/Application Support/OBS_Widgets/data`、Linux `$XDG_DATA_HOME/OBS_Widgets/data` または `~/.local/share/OBS_Widgets/data`）を既定とします。
   4. いずれも存在しないソース展開・一時ディレクトリ（`install_mode="source"`、`self_update_supported=False`）では `<BASE_DIR>/data` を既定とします。
   旧ルート直下の単体設定ファイルや `certs/`・`logs/`・`PngTuber/images/` のみが存在する場合は初回に `DATA_DIR` へ移行して `.migrated` へ退避します。一方、旧版（`v1.3.1` 以前）の展開フォルダ内 `data/` から外部化 `DATA_DIR` への引き継ぎは、無言自動化を行わず管理画面の承認制移行 API（`server/data_migration.py`）経由でのみ原子コピーを実行します（移行元は削除せず `.migrated_to_external` を記録し、移行先に既存ユーザー設定がある場合は `409` で拒否します）。
+- 自己アップデーター（`server/updater.py` / `server/updater_apply.py`、Issue #231 Phase 2）:
+  - 対象は公式配布統合パッケージ（`install_mode="package"`、`obs-widgets`）のみです。`.git` 存在時（`dev`）および非パッケージ実行（`source`）では無効化されます（standalone `endroll` は対象外）。
+  - 取得先は固定リポジトリ `kuroyakov/OBS_Widgets`・固定ホスト Allowlist（`api.github.com` / `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`）の HTTPS のみに限定し、リダイレクト全段検証・`CERT_REQUIRED` TLS 検証・`SHA256SUMS.txt` 定数時間照合・署名検証フック（`PINNED_RELEASE_PUBLIC_KEY` 設定時のみ必須化、鍵運用は Phase 3 / Issue #232）・ZipSlip/symlink 防御・ディスク容量事前検査（`ZIP×3 + 現行サイズ + 100MB`）を行います。任意 URL 指定およびダウングレード／同一版再適用は拒否します。
+  - `updater/` および `backups/` は `<BASE_DIR>` および `<DATA_DIR>` の外へ配置し、外部デタッチヘルパー（`server/updater_apply.py`）が旧サーバー停止待ち・バックアップ作成（上限 2 世代自動掃除、保護対象除外）・管理対象のみの置換（`data/`・`.git`・`extensions/` および未知ユーザーファイルは保護）・元の `OBS_WIDGETS_PORT` / `OBS_WIDGETS_OWNER_PID` を引き継いだ再起動・`/api/config` バージョン一致ヘルスチェックを実行します。失敗時は自動ロールバックし、ロールバック自体の失敗時もバックアップと復旧情報を削除せず保持します。更新準備中のエラーは既存の `state.json` を上書きしません。電源断等で `phase="applying"` が残留した場合は起動時に検知・自動復旧します。
 - 機密保護: `data/` 配下全体および設定ファイル（`twitch_config.json`、`stream_prep.json`、`youtube_api_client_secret.json`、
   `youtube_api_state.json` および `.corrupt*` / `.tmp.*` / `.migrated*` 等）や証明書への直接 HTTP アクセスは
   `403 Forbidden` を返します。
@@ -52,6 +56,9 @@
 | `GET /api/data-migration/candidates` | 旧 `data/` 移行候補（`<BASE_DIR>/data` および親直下の `obs-widgets*` / `OBS_Widgets*` 兄弟フォルダ、深度 1・symlink 除外・更新日時降順）の読み取り専用検出（多値 `Origin` 検証 + `_can_write` 保護、秘密値非露出、LAN 接続時はフルパス非露出） |
 | `POST /api/data-migration/preview` | 手動指定された旧 `data/`（または旧展開フォルダ）パスの読み取り専用検証・サマリー返却（`shutdown` と同一の 3 重ガード、秘密値非露出） |
 | `POST /api/data-migration/import` | 明示承認された旧 `data/` から現行 `DATA_DIR` への単一ロック原子コピー＋移行元 `.migrated_to_external` 記録（`shutdown` と同一の 3 重ガード、移行元非削除、既存ユーザー設定あり時は `409` 拒否） |
+| `GET /api/updater/status` | 自己アップデーター状態・ローカルバックアップ一覧・任意で GitHub Releases 最新版確認（`?check=1`、成功時 120s キャッシュ、`?refresh=1` で再取得。多値 `Origin` 検証 + `_can_write` 保護、LAN 接続時は最小応答） |
+| `POST /api/updater/apply` | 固定リポジトリ／固定ホストからの検証済み昇順アップデート準備と外部デタッチヘルパー起動（`202 Accepted`、`shutdown` と同一の 3 重ガード、任意 URL・ダウングレード・`.git` 環境を拒否、拒否時副作用なし） |
+| `POST /api/updater/rollback` | ローカルバックアップからの手動ロールバック用外部デタッチヘルパー起動（`202 Accepted`、`shutdown` と同一の 3 重ガード、`.git` 環境を拒否、拒否時副作用なし） |
 | `GET /api/status` (`/api/twitch/status`) | Twitch 認証状態・現在のチャンネル情報・カテゴリプリセット・表示設定の一括取得（`?refresh=1` は `can_write` 時のみ検証キャッシュをバイパス） |
 | `GET /api/twitch/categories` | Twitch Helix `search/categories` によるカテゴリ候補検索（`id`/`name` のみ返却、`Origin` + `_can_write` 保護） |
 | `GET /api/twitch/auth` / `GET /api/twitch/callback` | Twitch OAuth 認可フロー（既定で `REQUIRED_SCOPES + OPTIONAL_PINNED_COMMENT_SCOPES` を一括要求。既存利用者の `missing_scopes` 判定は `REQUIRED_SCOPES` のみ維持し、トークンは `data/twitch_config.json` に保存） |
@@ -134,7 +141,7 @@
 ## 6. 配布パッケージ
 
 - パッケージ定義は `tools/build_package.py` が持ち、現行の配布対象は統合パッケージ `obs-widgets`（主配布）と、わんコメ専用テンプレートとして単独残置している `endroll` の 2 種類です。タグ `obs-widgets-vX.Y.Z` または `endroll-vX.Y.Z` の push で release ワークフローが ZIP をビルドして Release に添付します（過去の単体ウィジェット配布版は既存 Releases を参照、新規保守対象外）。
-- 統合パッケージ `obs-widgets` は全ウィジェット・統合管理画面（`Admin/`）・OBS 自動起動 Lua ランチャー（`obs_widgets_launcher.lua`）・統合サーバー一式を含みます。ZIP ファイル名は `obs-widgets-vX.Y.Z.zip`（Windows 同梱版は `obs-widgets-vX.Y.Z-win64.zip`）を維持しつつ、ZIP 内のルートディレクトリ名はバージョン非依存の `obs-widgets/` に固定し、配布パッケージ積極判定およびバージョン正本用の `.obs-widgets-package.json` を生成します。Windows 向けビルド（`--embed-python`）では `tools/embed_python_manifest.json` に固定された Windows Embeddable Python ZIP を SHA-256 検証および ZipSlip / シンボリックリンク防御付きで `python/` 配下へ展開同梱し、決定論的 ZIP を出力します（なお、管理画面からの自己アップデーター本体は Issue #231 Phase 2 で追加され、本構成での一般配布リリースは Phase 1・Phase 2 両マージ後に実施します。standalone `endroll` は外部化・自己更新の対象外です）。
+- 統合パッケージ `obs-widgets` は全ウィジェット・統合管理画面（`Admin/`）・OBS 自動起動 Lua ランチャー（`obs_widgets_launcher.lua`）・統合サーバー一式（`server/updater.py` / `server/updater_apply.py` 含む）を含みます。ZIP ファイル名は `obs-widgets-vX.Y.Z.zip`（Windows 同梱版は `obs-widgets-vX.Y.Z-win64.zip`）を維持しつつ、ZIP 内のルートディレクトリ名はバージョン非依存の `obs-widgets/` に固定し、配布パッケージ積極判定およびバージョン正本用の `.obs-widgets-package.json` を生成します。Windows 向けビルド（`--embed-python`）では `tools/embed_python_manifest.json` に固定された Windows Embeddable Python ZIP を SHA-256 検証および ZipSlip / シンボリックリンク防御付きで `python/` 配下へ展開同梱し、決定論的 ZIP を出力します。管理画面からの自己アップデーターは `obs-widgets` 統合パッケージのみ対象で、standalone `endroll` は外部化・自己更新の対象外です。
 - 単独パッケージ `endroll` は `EndRoll/` のみを同梱した ZIP（`endroll-vX.Y.Z.zip`）を出力します。わんコメ（OneComme）の `templates/custom/EndRoll/`（2 階層下）へ配置し、OBS ブラウザソースの「ローカルファイル」指定で利用します。
 - 同梱ファイルは git 管理対象のみです（`--embed-python` 時の検証済み `python/` ランタイムを除く）。個人設定や第三者素材などの git 管理外ファイルは構造的にパッケージへ入りません。
 - ZIP 化の前にリポジトリ由来ファイル全体へ個人情報スキャン（`tools/privacy_scan.py`）を例外なしで適用し、ヒットしたらビルドを中止します（`--embed-python` の展開はリポジトリ側スキャン通過後に分離して実行します）。

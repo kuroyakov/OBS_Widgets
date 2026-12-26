@@ -4202,7 +4202,7 @@
     const btnRollback = document.getElementById('btn-updater-rollback');
     if (rollbackBox && backupSelect) {
       rollbackBox.hidden = ui.backups.length === 0;
-      const existingSig = Array.from(backupSelect.options).map((o) => o.value).join('|');
+      const existingSig = Array.from(backupSelect.options || []).map((o) => o.value).join('|');
       const nextSig = ui.backups.map((b) => b.backup_id).join('|');
       if (existingSig !== nextSig) {
         backupSelect.innerHTML = '';

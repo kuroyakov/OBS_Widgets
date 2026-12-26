@@ -73,6 +73,10 @@ python3 tools/sbom_audit.py --generate-sbom
 | `cdn.jsdelivr.net` | `obs-websocket-js` および `tesseract.js`（WASM・言語データ含む）の配信元 | スクリプト・WASM・言語データ取得のみ（キャプチャ画像・OCR テキストは送信しない） | `KeyboardVisualizer/keyboard.html`、`ChatCanvas/js/pii.js` | `obs-websocket-js` は SRI により改ざん時自動ブロック。`tesseract.js` 本体は SRI により改ざん時自動ブロック。障害時は個人情報チェック補助を使わず目視確認で運用。 |
 | `fonts.googleapis.com` / `fonts.gstatic.com` | Google Fonts 配信 | スタイル/フォント取得のみ | `Clock/Date.html`, `Ticker/info.html`, `EndRoll/index.html` | 配信障害時はブラウザの標準フォントへ自動フォールバック。 |
 | `images.unsplash.com` | デモ・プレビュー用サンプル画像 | 画像 URL 参照のみ | `CommentViewer/js/feed-renderer.js`, `server/youtube_chat.py`, `server/twitcasting_chat.py` | テスト/デモ表示時のみ使用（本番配信データには影響なし）。 |
+| `api.github.com` | 自己アップデーターの GitHub Releases 一覧確認（固定リポジトリ `kuroyakov/OBS_Widgets`） | 認証情報なし（User-Agent のみ） | `server/updater.py` | 障害・レート制限時は更新確認のみ一時失敗（現行版動作には影響なし）。 |
+| `github.com` | 自己アップデーターの Release ZIP / `SHA256SUMS.txt` 取得起点およびリリースノート参照リンク | 認証情報なし（HTTPS + 固定パス制限） | `server/updater.py`, `Admin/index.html`, `Admin/js/admin.js` | 固定リポジトリ以外のパスは拒否。障害時は現行版のまま継続利用可能。 |
+| `objects.githubusercontent.com` | GitHub Releases アセット（配布 ZIP / `SHA256SUMS.txt`）のリダイレクト先ダウンロード | 認証情報なし（HTTPS 必須 + SHA-256 検証） | `server/updater.py` | リダイレクト全段 Allowlist 検証＋SHA-256 不一致時は即削除・中止。 |
+| `release-assets.githubusercontent.com` | GitHub Releases アセットのリダイレクト先ダウンロード | 認証情報なし（HTTPS 必須 + SHA-256 検証） | `server/updater.py` | 同上。 |
 
 ---
 
@@ -83,14 +87,14 @@ Python 本体に脆弱性（CVE）が公表された際、以下のモジュー�
 | 標準モジュール | 主なリスク領域 | 利用ファイル |
 | :--- | :--- | :--- |
 | `http` (`http.server`, `http.client`) | HTTP リクエストスマグリング、ヘッダインジェクション、DoS | `server.py`, `server/handler.py` |
-| `ssl` | 証明書検証バイパス、TLS ダウングレード、メモリリーク | `server.py`, `server/config.py`, `server/handler.py` |
-| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitcasting_chat.py`, `server/twitch_api.py`, `server/voicevox.py`, `server/youtube_chat.py`, `server/youtube_live_api.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/windows_smoke.py` |
-| `socket` | ネットワーク境界、バインド制御、タイムアウト | `server.py`, `server/handler.py`, `server/obs_ws.py`, `tools/e2e_smoke.py`, `tools/windows_smoke.py` |
+| `ssl` | 証明書検証バイパス、TLS ダウングレード、メモリリーク | `server.py`, `server/config.py`, `server/handler.py`, `server/updater.py` |
+| `urllib` (`urllib.request`, `urllib.parse`) | SSRF、オープンリダイレクト、URL パース不整合 | `server/extensions.py`, `server/handler.py`, `server/pngtuber_audio.py`, `server/translator.py`, `server/twitcasting_chat.py`, `server/twitch_api.py`, `server/updater.py`, `server/updater_apply.py`, `server/voicevox.py`, `server/youtube_chat.py`, `server/youtube_live_api.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/windows_smoke.py` |
+| `socket` | ネットワーク境界、バインド制御、タイムアウト | `server.py`, `server/handler.py`, `server/obs_ws.py`, `server/updater.py`, `tools/e2e_smoke.py`, `tools/windows_smoke.py` |
 | `ipaddress` | プライベート IP / SSRF 判定ロジック | `server/handler.py`, `server/voicevox.py` |
-| `subprocess` | コマンドインジェクション、PATH 解決 | `server.py`, `tools/build_package.py`, `tools/ci_coverage_check.py`, `tools/e2e_smoke.py`, `tools/sbom_audit.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
-| `zipfile` | Zip Slip（パストラバーサル）、Zip Bomb | `tools/build_package.py`, `tools/e2e_smoke.py` |
-| `tempfile` / `shutil` | 一時ファイル競合、シンボリックリンク攻撃 | `server/comment_viewer_users.py`, `server/config.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
-| `hashlib` / `hmac` / `secrets` | 認証トークン生成、WebSocket 署名・定数時間比較 | `server/config.py`, `server/handler.py`, `server/obs_ws.py`, `tools/build_package.py`, `tools/e2e_smoke.py` |
+| `subprocess` | コマンドインジェクション、PATH 解決 | `server.py`, `server/updater.py`, `server/updater_apply.py`, `tools/build_package.py`, `tools/ci_coverage_check.py`, `tools/e2e_smoke.py`, `tools/sbom_audit.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
+| `zipfile` | Zip Slip（パストラバーサル）、Zip Bomb | `server/updater.py`, `tools/build_package.py`, `tools/e2e_smoke.py` |
+| `tempfile` / `shutil` | 一時ファイル競合、シンボリックリンク攻撃 | `server/comment_viewer_users.py`, `server/config.py`, `server/updater.py`, `server/updater_apply.py`, `tools/build_package.py`, `tools/e2e_smoke.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
+| `hashlib` / `hmac` / `secrets` | 認証トークン生成、WebSocket 署名・定数時間比較 | `server/config.py`, `server/handler.py`, `server/obs_ws.py`, `server/updater.py`, `server/updater_apply.py`, `tools/build_package.py`, `tools/e2e_smoke.py` |
 | `html` | XSS エスケープ処理 | `server/handler.py` |
 | `json` | 深さ制限・巨大ペイロードによる DoS | `server/*.py`, `tools/build_package.py`, `tools/ci_coverage_check.py`, `tools/e2e_smoke.py`, `tools/privacy_scan.py`, `tools/sbom_audit.py`, `tools/sbom_cve_issue.py`, `tools/windows_smoke.py` |
 
