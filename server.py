@@ -297,6 +297,7 @@ try:
     from server.config import (
         PORT,
         BASE_DIR,
+        DATA_DIR,
         TLS_PORT,
         TLS_CERT_FILE,
         TLS_KEY_FILE,
@@ -923,9 +924,50 @@ def _warn_if_tls_store_unavailable(tls_info=None, stream=None):
     return True
 
 
+def _run_startup_updater_recovery(base_dir=None, data_dir=None):
+    """起動時に未完の自己更新トランザクションを検知・復旧し、バージョン／実行形態定数を再同期する。"""
+    target_base = BASE_DIR if base_dir is None else base_dir
+    target_data = DATA_DIR if data_dir is None else data_dir
+    from server import updater as _updater_mod
+    from server import version as _version_mod
+    from server import config as _config_mod
+    from server import handler as _handler_mod
+
+    rec = _updater_mod.recover_unfinished_transaction_on_startup(
+        base_dir=target_base,
+        data_dir=target_data,
+    )
+    if isinstance(rec, dict) and rec.get("action") in ("restored_from_backup", "finalized_completed"):
+        refreshed_ver = _version_mod.resolve_app_version(target_base)
+        refreshed_info = _config_mod.resolve_data_dir_info(base_dir=target_base)
+        _version_mod.APP_VERSION = refreshed_ver
+        _config_mod.APP_VERSION = refreshed_ver
+        _handler_mod.APP_VERSION = refreshed_ver
+        for attr, key in (
+            ("INSTALL_MODE", "install_mode"),
+            ("DATA_DIR_MODE", "data_dir_mode"),
+            ("SELF_UPDATE_SUPPORTED", "self_update_supported"),
+            ("SELF_UPDATE_DISABLED_REASON", "self_update_disabled_reason"),
+        ):
+            if key in refreshed_info:
+                setattr(_config_mod, attr, refreshed_info[key])
+                setattr(_handler_mod, attr, refreshed_info[key])
+    return rec
+
+
 def run():
     _redirect_stdio_if_needed()
     os.chdir(BASE_DIR)
+
+    # Issue #231 Phase 2: 前回の更新処理が電源断等で中断されていた場合の起動時検知・復旧
+    try:
+        _run_startup_updater_recovery(base_dir=BASE_DIR, data_dir=DATA_DIR)
+    except Exception as exc:
+        print(
+            f"[updater] 起動時の未完トランザクション確認でエラーが発生しました（起動は継続）: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     ensure_tls_certs_migrated()
     migrate_env_local_to_config()
@@ -972,7 +1014,7 @@ def run():
             "Shutdown requested via authenticated API. Stopping Unified Server..."
         )
 
-    for srv in http_servers:
+    for srv in all_listeners:
         srv.request_shutdown = _request_api_shutdown
 
     cleanup_lock = threading.Lock()

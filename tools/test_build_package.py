@@ -851,6 +851,15 @@ class TestObsWidgetsAndEmbedPython(unittest.TestCase):
                 f"{wf_rel} must disable core.autocrlf before actions/checkout",
             )
 
+    def test_obs_widgets_includes_phase2_updater_modules_and_excludes_tests(self):
+        items = dict(build_package.collect("obs-widgets"))
+        self.assertIn("server/updater.py", items)
+        self.assertIn("server/updater_apply.py", items)
+        self.assertIn("Admin/js/updater-core.js", items)
+        self.assertNotIn("Admin/test/updater.test.js", items)
+        self.assertNotIn("server/test_updater.py", items)
+        self.assertNotIn("server/test_updater_apply.py", items)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
