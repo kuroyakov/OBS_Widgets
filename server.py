@@ -927,6 +927,29 @@ def run():
     _redirect_stdio_if_needed()
     os.chdir(BASE_DIR)
 
+    # Issue #231 Phase 2: 前回の更新処理が電源断等で中断されていた場合の起動時検知・復旧
+    try:
+        from server import updater as _updater_mod
+        from server import version as _version_mod
+        from server import config as _config_mod
+        from server import handler as _handler_mod
+
+        rec = _updater_mod.recover_unfinished_transaction_on_startup(
+            base_dir=BASE_DIR,
+            data_dir=DATA_DIR,
+        )
+        if isinstance(rec, dict) and rec.get("action") in ("restored_from_backup", "finalized_completed"):
+            refreshed_ver = _version_mod.resolve_app_version(BASE_DIR)
+            _version_mod.APP_VERSION = refreshed_ver
+            _config_mod.APP_VERSION = refreshed_ver
+            _handler_mod.APP_VERSION = refreshed_ver
+    except Exception as exc:
+        print(
+            f"[updater] 起動時の未完トランザクション確認でエラーが発生しました（起動は継続）: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     ensure_tls_certs_migrated()
     migrate_env_local_to_config()
     _apply_category_preset_overrides()

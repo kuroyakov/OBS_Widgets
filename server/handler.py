@@ -112,6 +112,29 @@ except ImportError as e:
     _DATA_MIGRATION_ENABLED = False
 
 try:
+    from .updater import (
+        UpdaterError,
+        get_updater_status,
+        prepare_and_launch_rollback,
+        prepare_and_launch_update,
+        validate_no_arbitrary_url_keys,
+    )
+    _UPDATER_ENABLED = True
+except ImportError as e:
+    if os.path.isfile(os.path.join(BASE_DIR, "server", "updater.py")):
+        print(
+            f"[handler] 警告: server/updater.py は存在しますが import に失敗しました"
+            f" (自己アップデーター API は無効化されます): {e}",
+            file=sys.stderr,
+        )
+    UpdaterError = Exception
+    get_updater_status = None
+    prepare_and_launch_rollback = None
+    prepare_and_launch_update = None
+    validate_no_arbitrary_url_keys = None
+    _UPDATER_ENABLED = False
+
+try:
     from .obs_ws import (
         ObsWebSocketClient as _ObsWebSocketClient,
         ObsWsError as _ObsWsError,
@@ -2224,6 +2247,42 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 "auto_prompt": (not has_existing) and has_unmigrated,
                 "candidates": candidates,
             })
+            return
+
+        # 0-D3. 自己アップデーター状態取得・リリース確認 API (Issue #231 Phase 2):
+        #   多値 Origin 越境/null・LAN 未認証は 403 + close_connection で遮断。
+        if parsed.path == "/api/updater/status":
+            if not self._require_migration_read_access():
+                return
+            if not _UPDATER_ENABLED or get_updater_status is None:
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not self._client_is_local():
+                self.send_json({
+                    "status": "ok",
+                    "local_only": True,
+                    "current_version": APP_VERSION,
+                    "install_mode": INSTALL_MODE,
+                    "self_update_supported": False,
+                    "self_update_disabled_reason": "local_only",
+                    "disabled_message": "自己アップデートはサーバーを実行している PC（localhost）からのみ操作できます。",
+                    "busy": False,
+                    "can_apply": False,
+                    "can_rollback": False,
+                    "release": None,
+                    "check_error": None,
+                    "last_state": None,
+                    "corrupt_state_warning": None,
+                    "backups": [],
+                })
+                return
+            check_flag = query.get("check", [""])[0].strip().lower() in ("1", "true", "yes")
+            status_payload = get_updater_status(
+                base_dir=BASE_DIR,
+                data_dir=DATA_DIR,
+                check_remote=bool(check_flag and SELF_UPDATE_SUPPORTED),
+            )
+            self.send_json(status_payload)
             return
 
         # 1. サーバーおよびTwitchステータス確認
@@ -4788,6 +4847,181 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 return
             self._invalidate_caches_after_data_migration()
             self.send_json(result, 200)
+            return
+
+        # 0-UPDATER. 自己アップデート実行・ロールバック API (Issue #231 Phase 2):
+        #   shutdown / data-migration と同一の 3 重認可ガード
+        #   (localhost 限定 + 多値 Origin 全件同一 + 有効 X-Widget-Token)。
+        if parsed.path == "/api/updater/apply":
+            if not self._require_local_privileged_post():
+                return
+            if not _UPDATER_ENABLED or prepare_and_launch_update is None:
+                self.close_connection = True
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not json_valid or not isinstance(req_data, dict):
+                self.close_connection = True
+                self.send_json({"error": "Invalid JSON body"}, 400)
+                return
+            try:
+                validate_no_arbitrary_url_keys(req_data)
+            except UpdaterError as exc:
+                self.close_connection = True
+                self.send_json(exc.to_dict(), exc.status_code)
+                return
+            if not SELF_UPDATE_SUPPORTED:
+                self.close_connection = True
+                self.send_json(
+                    {
+                        "error": "この実行環境では自己更新は無効化されています。",
+                        "code": SELF_UPDATE_DISABLED_REASON or "self_update_disabled",
+                        "transient": False,
+                    },
+                    409,
+                )
+                return
+            shutdown_cb = getattr(self.server, "request_shutdown", None)
+            if not callable(shutdown_cb):
+                self.close_connection = True
+                self.send_json({"error": "Shutdown handler unavailable"}, 503)
+                return
+            raw_target = req_data.get("target_version")
+            target_version = None
+            if raw_target is not None:
+                if not isinstance(raw_target, str):
+                    self.close_connection = True
+                    self.send_json({"error": "target_version must be a string", "code": "invalid_version"}, 400)
+                    return
+                cleaned_target = raw_target.strip()
+                if not cleaned_target:
+                    self.close_connection = True
+                    self.send_json({"error": "target_version must not be empty", "code": "invalid_version"}, 400)
+                    return
+                target_version = cleaned_target
+            server_port = getattr(self.server, "server_port", None) or PORT
+            try:
+                accepted = prepare_and_launch_update(
+                    port=server_port,
+                    base_dir=BASE_DIR,
+                    data_dir=DATA_DIR,
+                    target_version=target_version,
+                )
+            except UpdaterError as exc:
+                self.close_connection = True
+                self.send_json(exc.to_dict(), exc.status_code)
+                return
+            except Exception as exc:
+                print(
+                    f"[updater] apply failed: {type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                self.close_connection = True
+                self.send_json(
+                    {"error": "アップデートの準備中に予期しないエラーが発生しました。", "code": "updater_error"},
+                    500,
+                )
+                return
+
+            def _delayed_shutdown():
+                time.sleep(0.08)
+                try:
+                    shutdown_cb()
+                except Exception:
+                    pass
+
+            self.close_connection = True
+            self.send_json(accepted, 202)
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            try:
+                threading.Thread(target=_delayed_shutdown, name="updater-shutdown", daemon=True).start()
+            except Exception:
+                pass
+            return
+
+        if parsed.path == "/api/updater/rollback":
+            if not self._require_local_privileged_post():
+                return
+            if not _UPDATER_ENABLED or prepare_and_launch_rollback is None:
+                self.close_connection = True
+                self.send_json({"error": "Not Found"}, 404)
+                return
+            if not json_valid or not isinstance(req_data, dict):
+                self.close_connection = True
+                self.send_json({"error": "Invalid JSON body"}, 400)
+                return
+            if not SELF_UPDATE_SUPPORTED:
+                self.close_connection = True
+                self.send_json(
+                    {
+                        "error": "この実行環境では自己更新・ロールバックは無効化されています。",
+                        "code": SELF_UPDATE_DISABLED_REASON or "self_update_disabled",
+                        "transient": False,
+                    },
+                    409,
+                )
+                return
+            shutdown_cb = getattr(self.server, "request_shutdown", None)
+            if not callable(shutdown_cb):
+                self.close_connection = True
+                self.send_json({"error": "Shutdown handler unavailable"}, 503)
+                return
+            raw_backup_id = req_data.get("backup_id")
+            backup_id = None
+            if raw_backup_id is not None:
+                if not isinstance(raw_backup_id, str):
+                    self.close_connection = True
+                    self.send_json({"error": "backup_id must be a string", "code": "invalid_backup_id"}, 400)
+                    return
+                cleaned_id = raw_backup_id.strip()
+                if not cleaned_id:
+                    self.close_connection = True
+                    self.send_json({"error": "backup_id must not be empty", "code": "invalid_backup_id"}, 400)
+                    return
+                backup_id = cleaned_id
+            server_port = getattr(self.server, "server_port", None) or PORT
+            try:
+                accepted = prepare_and_launch_rollback(
+                    port=server_port,
+                    backup_id=backup_id,
+                    base_dir=BASE_DIR,
+                    data_dir=DATA_DIR,
+                )
+            except UpdaterError as exc:
+                self.close_connection = True
+                self.send_json(exc.to_dict(), exc.status_code)
+                return
+            except Exception as exc:
+                print(
+                    f"[updater] rollback failed: {type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                self.close_connection = True
+                self.send_json(
+                    {"error": "ロールバックの準備中に予期しないエラーが発生しました。", "code": "updater_error"},
+                    500,
+                )
+                return
+
+            def _delayed_rb_shutdown():
+                time.sleep(0.08)
+                try:
+                    shutdown_cb()
+                except Exception:
+                    pass
+
+            self.close_connection = True
+            self.send_json(accepted, 202)
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            try:
+                threading.Thread(target=_delayed_rb_shutdown, name="updater-rb-shutdown", daemon=True).start()
+            except Exception:
+                pass
             return
 
         # 0-OBS. OBS WebSocket 接続テスト API (Issue #154):
