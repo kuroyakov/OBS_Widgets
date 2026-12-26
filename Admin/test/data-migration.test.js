@@ -154,3 +154,13 @@ test('Admin HTML & admin.js wire version badge, self-update mode badge, and epoc
   assert.match(src, /\+\+dm\.importEpoch/);
   assert.match(src, /refreshWidgetApiToken/);
 });
+
+test('migration handlers re-render after counter decrement in finally (ST-3 regression)', () => {
+  const src = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+  for (const counter of ['loadingCount', 'previewingCount', 'importingCount']) {
+    const pattern = new RegExp(
+      'dm\\.' + counter + ' = Math\\.max\\(0, dm\\.' + counter + ' - 1\\);\\s*renderDataMigrationPanel\\(\\);'
+    );
+    assert.match(src, pattern, counter + ' finally must re-render after decrement');
+  }
+});

@@ -3746,7 +3746,7 @@
       return false;
     } finally {
       dm.loadingCount = Math.max(0, dm.loadingCount - 1);
-      syncDataMigrationControls();
+      renderDataMigrationPanel();
     }
   }
 
@@ -3787,7 +3787,7 @@
       return false;
     } finally {
       dm.previewingCount = Math.max(0, dm.previewingCount - 1);
-      syncDataMigrationControls();
+      renderDataMigrationPanel();
     }
   }
 
@@ -3858,7 +3858,7 @@
       return false;
     } finally {
       dm.importingCount = Math.max(0, dm.importingCount - 1);
-      syncDataMigrationControls();
+      renderDataMigrationPanel();
     }
   }
 
