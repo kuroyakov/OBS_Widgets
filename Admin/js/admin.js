@@ -396,6 +396,36 @@
       previewingCount: 0,
       importingCount: 0,
     },
+    updater: {
+      initialized: false,
+      localOnly: false,
+      selfUpdateSupported: false,
+      installMode: '',
+      disabledReason: '',
+      disabledMessage: '',
+      currentVersion: '',
+      busy: false,
+      release: null,
+      lastState: null,
+      corruptStateWarning: null,
+      corruptDismissed: false,
+      backups: [],
+      selectedBackupId: '',
+      rollbackConfirmed: false,
+      checkError: '',
+      actionError: '',
+      reconnectTimedOut: false,
+      dismissedKey: '',
+      statusEpoch: 0,
+      checkEpoch: 0,
+      applyEpoch: 0,
+      rollbackEpoch: 0,
+      reconnectEpoch: 0,
+      checkingCount: 0,
+      applyingCount: 0,
+      rollingBackCount: 0,
+      reconnectingCount: 0,
+    },
   };
 
   function parseObsPortInput(rawValue) {
@@ -2502,6 +2532,7 @@
     const applyHash = !options || options.applyHash !== false;
     const preserveUnsavedDrafts = Boolean(options && options.preserveUnsavedDrafts);
     const skipDataMigrationAutoLoad = Boolean(options && options.skipDataMigrationAutoLoad);
+    const skipUpdaterAutoCheck = Boolean(options && options.skipUpdaterAutoCheck);
     const myEpoch = ++state.initialConfigEpoch;
     state.dashboardRefreshEpoch += 1;
     const statusBadge = document.getElementById('server-status-badge');
@@ -2593,6 +2624,11 @@
       }
       if (!skipDataMigrationAutoLoad && isLocal && !state.dataMigration.initialized) {
         loadDataMigrationCandidates({ openPanel: false, preserveSelection: false });
+      }
+      if (!skipUpdaterAutoCheck && isLocal && !state.updater.initialized) {
+        loadUpdaterStatus({ checkRemote: Boolean(cfg.self_update_supported), silent: true });
+      } else {
+        renderUpdaterUi();
       }
       return true;
     } catch (err) {
@@ -3409,6 +3445,7 @@
 
     bindStreamPrepEvents();
     bindDataMigrationEvents();
+    bindUpdaterEvents();
   }
 
   // --- App Version Badge & Legacy data/ Approval Migration UI (Issue #231 Phase 1) ---
@@ -3914,6 +3951,561 @@
 
     document.getElementById('btn-dm-import')?.addEventListener('click', () => {
       executeApprovedDataMigrationImport();
+    });
+  }
+
+  // --- Self-Updater UI (Issue #231 Phase 2) ---
+  const FALLBACK_UPDATER_CORE = {
+    ENDROLL_RECOPY_NOTICE:
+      '統合版同梱の EndRoll/ をわんコメ（OneComme）で利用している場合は、更新後の EndRoll/ フォルダをわんコメのテンプレートフォルダへ再コピーしてください。',
+    LAUNCHER_RELOAD_NOTICE:
+      'obs_widgets_launcher.lua が更新されました。変更は次回の OBS Studio 再起動（またはスクリプト再読み込み）で反映されます。',
+    computeUpdaterUiState() {
+      return {
+        localOnly: true,
+        selfUpdateSupported: false,
+        disabledMessage: '',
+        currentVersion: '',
+        latestVersion: '',
+        updateAvailable: false,
+        release: null,
+        backups: [],
+        selectedBackupId: '',
+        isChecking: false,
+        isApplying: false,
+        isRollingBack: false,
+        isReconnecting: false,
+        isBusy: false,
+        canCheck: false,
+        canApply: false,
+        canRollback: false,
+        progressLabel: '',
+        activeStepIndex: -1,
+        bannerKind: 'none',
+        bannerKey: '',
+        showEndrollNotice: false,
+        showLauncherNotice: false,
+        endrollNoticeText: '',
+        launcherNoticeText: '',
+        checkError: '',
+        actionError: '',
+        reconnectTimedOut: false,
+        corruptStateWarning: null,
+        lastState: null,
+      };
+    },
+  };
+
+  let updaterPollTimer = null;
+
+  function getUpdaterCore() {
+    return window.UpdaterCore || FALLBACK_UPDATER_CORE;
+  }
+
+  function isCurrentPageLocal() {
+    return ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  }
+
+  function stopUpdaterProgressPolling() {
+    if (updaterPollTimer) {
+      clearInterval(updaterPollTimer);
+      updaterPollTimer = null;
+    }
+  }
+
+  function startUpdaterProgressPolling() {
+    stopUpdaterProgressPolling();
+    updaterPollTimer = setInterval(() => {
+      loadUpdaterStatus({ checkRemote: false, silent: true });
+    }, 1000);
+  }
+
+  function sanitizeReleaseHtmlUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return '';
+    if (rawUrl.startsWith('https://github.com/kuroyakov/OBS_Widgets/releases/')) {
+      return rawUrl;
+    }
+    return '';
+  }
+
+  async function updaterApiFetch(url, options) {
+    const doFetch = typeof window.authFetch === 'function' ? window.authFetch : fetch;
+    const res = await doFetch(url, options);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `リクエストに失敗しました (${res.status})`);
+      err.status = res.status;
+      err.code = data.code || '';
+      err.transient = Boolean(data.transient);
+      throw err;
+    }
+    return data;
+  }
+
+  function renderUpdaterUi() {
+    const u = state.updater;
+    const core = getUpdaterCore();
+    const ui = core.computeUpdaterUiState(u, state.config, isCurrentPageLocal());
+
+    const banner = document.getElementById('updater-banner');
+    const titleEl = document.getElementById('updater-banner-title');
+    const msgEl = document.getElementById('updater-banner-message');
+    const relLink = document.getElementById('updater-banner-release-link');
+    const btnApplyBanner = document.getElementById('btn-updater-apply-banner');
+    const btnRetryStatus = document.getElementById('btn-updater-retry-status');
+    const btnDismissBanner = document.getElementById('btn-updater-dismiss-banner');
+    const stepsEl = document.getElementById('updater-progress-steps');
+    const endrollNote = document.getElementById('updater-endroll-note');
+    const endrollNoteText = document.getElementById('updater-endroll-note-text');
+    const launcherNote = document.getElementById('updater-launcher-note');
+    const launcherNoteText = document.getElementById('updater-launcher-note-text');
+    const recoveryBox = document.getElementById('updater-recovery-box');
+    const recoveryPath = document.getElementById('updater-recovery-backup-path');
+    const recoveryInstr = document.getElementById('updater-recovery-instructions');
+
+    if (banner) {
+      banner.classList.remove('is-err', 'is-warn', 'is-ok');
+      const showBanner = ui.bannerKind !== 'none' || ui.reconnectTimedOut;
+      banner.hidden = !showBanner;
+      if (relLink) relLink.hidden = true;
+      if (btnApplyBanner) {
+        btnApplyBanner.hidden = true;
+        btnApplyBanner.disabled = !ui.canApply;
+      }
+      if (btnRetryStatus) btnRetryStatus.hidden = true;
+      if (btnDismissBanner) btnDismissBanner.hidden = true;
+      if (stepsEl) stepsEl.hidden = true;
+      if (endrollNote) endrollNote.hidden = true;
+      if (launcherNote) launcherNote.hidden = true;
+      if (recoveryBox) recoveryBox.hidden = true;
+
+      if (ui.bannerKind === 'rollback_failed') {
+        banner.classList.add('is-err');
+        if (titleEl) titleEl.textContent = '⚠️ 更新および自動ロールバックに失敗しました（手動復旧が必要です）';
+        if (msgEl) msgEl.textContent = (ui.lastState && ui.lastState.error_message) || 'バックアップは削除せず保持されています。';
+        if (recoveryBox) {
+          recoveryBox.hidden = false;
+          if (recoveryPath) recoveryPath.textContent = ui.lastState && ui.lastState.backup_dir ? `バックアップ先: ${ui.lastState.backup_dir}` : '';
+          if (recoveryInstr) recoveryInstr.textContent = (ui.lastState && ui.lastState.recovery_instructions) || '';
+        }
+        if (btnRetryStatus) btnRetryStatus.hidden = false;
+      } else if (ui.bannerKind === 'progress') {
+        if (titleEl) titleEl.textContent = ui.progressLabel || 'アップデートを処理しています...';
+        if (msgEl) {
+          msgEl.textContent = (ui.lastState && ui.lastState.message)
+            || '更新中は OBS やブラウザを閉じずにお待ちください。再起動後に自動で再接続します。';
+        }
+        if (stepsEl) {
+          stepsEl.hidden = false;
+          stepsEl.querySelectorAll('[data-updater-step]').forEach((pill) => {
+            const idx = Number(pill.getAttribute('data-updater-step'));
+            pill.classList.toggle('is-active', idx === ui.activeStepIndex);
+            pill.classList.toggle('is-done', ui.activeStepIndex > idx);
+          });
+        }
+      } else if (ui.reconnectTimedOut) {
+        banner.classList.add('is-warn');
+        if (titleEl) titleEl.textContent = '⚠️ サーバー再起動の確認がタイムアウトしました';
+        if (msgEl) msgEl.textContent = ui.actionError || '数秒待ってから「再確認」を押すか、OBS 側でサーバー状態を確認してください。';
+        if (btnRetryStatus) btnRetryStatus.hidden = false;
+      } else if (ui.bannerKind === 'rolled_back') {
+        banner.classList.add('is-warn');
+        if (titleEl) titleEl.textContent = `⚠️ 更新に失敗したため v${(ui.lastState && ui.lastState.from_version) || ui.currentVersion} へ自動ロールバックしました`;
+        if (msgEl) msgEl.textContent = (ui.lastState && ui.lastState.error_message) || '現行版のまま引き続き利用できます。';
+        if (btnDismissBanner) btnDismissBanner.hidden = false;
+      } else if (ui.bannerKind === 'recovered') {
+        banner.classList.add('is-warn');
+        if (titleEl) titleEl.textContent = '⚠️ 中断された更新から自動復旧しました';
+        if (msgEl) msgEl.textContent = (ui.lastState && ui.lastState.error_message) || '前回の更新処理が中断されていたためバックアップから復旧しました。';
+        if (btnDismissBanner) btnDismissBanner.hidden = false;
+      } else if (ui.bannerKind === 'completed') {
+        banner.classList.add('is-ok');
+        if (titleEl) titleEl.textContent = `✅ v${(ui.lastState && ui.lastState.to_version) || ui.currentVersion} への更新が完了しました`;
+        if (msgEl) msgEl.textContent = (ui.lastState && ui.lastState.message) || '設定・認証情報はそのまま引き継がれています。';
+        if (ui.showEndrollNotice && endrollNote && endrollNoteText) {
+          endrollNoteText.textContent = ui.endrollNoticeText || core.ENDROLL_RECOPY_NOTICE;
+          endrollNote.hidden = false;
+        }
+        if (ui.showLauncherNotice && launcherNote && launcherNoteText) {
+          launcherNoteText.textContent = ui.launcherNoticeText || core.LAUNCHER_RELOAD_NOTICE;
+          launcherNote.hidden = false;
+        }
+        if (btnDismissBanner) btnDismissBanner.hidden = false;
+      } else if (ui.bannerKind === 'corrupt_warning') {
+        banner.classList.add('is-warn');
+        if (titleEl) titleEl.textContent = '⚠️ 更新状態ファイル (state.json) の破損を検出し退避しました';
+        if (msgEl) msgEl.textContent = (ui.corruptStateWarning && ui.corruptStateWarning.message) || '次回の更新確認で自動修復されます。';
+        if (btnDismissBanner) btnDismissBanner.hidden = false;
+      } else if (ui.bannerKind === 'available') {
+        if (titleEl) titleEl.textContent = `新しいバージョン v${ui.latestVersion} が利用可能です（現在: v${ui.currentVersion}）`;
+        if (msgEl) msgEl.textContent = 'ボタン 1 つで安全に更新できます（ダウンロード後に SHA-256 検証・自動バックアップ・失敗時自動ロールバックを行います）。';
+        const safeUrl = sanitizeReleaseHtmlUrl(ui.release && ui.release.html_url);
+        if (relLink && safeUrl) {
+          relLink.href = safeUrl;
+          relLink.hidden = false;
+        }
+        if (btnApplyBanner) {
+          btnApplyBanner.hidden = false;
+          btnApplyBanner.disabled = !ui.canApply;
+        }
+        if (btnDismissBanner) btnDismissBanner.hidden = false;
+      }
+    }
+
+    // 共通設定タブのアップデート・ロールバック欄
+    const btnCheck = document.getElementById('btn-updater-check');
+    if (btnCheck) {
+      btnCheck.hidden = ui.localOnly || !ui.selfUpdateSupported;
+      btnCheck.disabled = !ui.canCheck;
+      btnCheck.textContent = ui.isChecking ? '確認中...' : '更新を確認';
+    }
+
+    const commonArea = document.getElementById('updater-common-area');
+    if (commonArea) {
+      commonArea.hidden = ui.localOnly || !ui.selfUpdateSupported;
+    }
+
+    const commonStatus = document.getElementById('updater-common-status');
+    if (commonStatus) {
+      if (ui.isChecking) {
+        commonStatus.textContent = 'GitHub Releases を確認しています...';
+      } else if (ui.updateAvailable) {
+        commonStatus.textContent = `新版 v${ui.latestVersion} が利用可能です（現在: v${ui.currentVersion}）。`;
+      } else if (ui.release && ui.release.found) {
+        commonStatus.textContent = `最新の状態です（v${ui.currentVersion}）。`;
+      } else if (ui.disabledMessage) {
+        commonStatus.textContent = ui.disabledMessage;
+      } else {
+        commonStatus.textContent = '「更新を確認」を押すと GitHub Releases の最新版を確認します。';
+      }
+    }
+
+    const btnApplyCommon = document.getElementById('btn-updater-apply-common');
+    if (btnApplyCommon) {
+      btnApplyCommon.hidden = !ui.updateAvailable;
+      btnApplyCommon.disabled = !ui.canApply;
+      btnApplyCommon.textContent = ui.isApplying || ui.isReconnecting
+        ? '更新中...'
+        : `v${ui.latestVersion} へ更新する`;
+    }
+
+    const commonErr = document.getElementById('updater-common-error');
+    if (commonErr) {
+      const errText = ui.actionError || ui.checkError;
+      commonErr.textContent = errText || '';
+      commonErr.hidden = !errText;
+    }
+
+    const rollbackBox = document.getElementById('updater-rollback-box');
+    const backupSelect = document.getElementById('updater-backup-select');
+    const rollbackConfirm = document.getElementById('updater-rollback-confirm');
+    const btnRollback = document.getElementById('btn-updater-rollback');
+    if (rollbackBox && backupSelect) {
+      rollbackBox.hidden = ui.backups.length === 0;
+      const existingSig = Array.from(backupSelect.options).map((o) => o.value).join('|');
+      const nextSig = ui.backups.map((b) => b.backup_id).join('|');
+      if (existingSig !== nextSig) {
+        backupSelect.innerHTML = '';
+        for (const b of ui.backups) {
+          const opt = document.createElement('option');
+          opt.value = b.backup_id;
+          const dateText = b.created_at ? b.created_at.replace('T', ' ').replace('Z', ' UTC') : b.backup_id;
+          opt.textContent = `v${b.from_version || '?'} (${dateText})`;
+          backupSelect.appendChild(opt);
+        }
+      }
+      if (ui.selectedBackupId) {
+        backupSelect.value = ui.selectedBackupId;
+      }
+      backupSelect.disabled = ui.isBusy;
+    }
+    if (rollbackConfirm) {
+      rollbackConfirm.checked = Boolean(u.rollbackConfirmed);
+      rollbackConfirm.disabled = ui.isBusy;
+    }
+    if (btnRollback) {
+      btnRollback.disabled = !ui.canRollback;
+    }
+  }
+
+  function applyUpdaterStatusPayload(data, { checkRemote = false } = {}) {
+    const u = state.updater;
+    u.initialized = true;
+    u.localOnly = Boolean(data.local_only);
+    u.selfUpdateSupported = Boolean(data.self_update_supported);
+    u.installMode = String(data.install_mode || '');
+    u.disabledReason = String(data.self_update_disabled_reason || '');
+    u.disabledMessage = String(data.disabled_message || '');
+    u.currentVersion = String(data.current_version || '');
+    u.busy = Boolean(data.busy);
+    if (checkRemote || data.release !== null) {
+      u.release = data.release || null;
+    }
+    if (data.check_error && data.check_error.error) {
+      u.checkError = String(data.check_error.error);
+    } else if (checkRemote) {
+      u.checkError = '';
+    }
+    u.lastState = data.last_state || null;
+    if (data.corrupt_state_warning) {
+      u.corruptStateWarning = data.corrupt_state_warning;
+    } else {
+      u.corruptStateWarning = null;
+      u.corruptDismissed = false;
+    }
+    u.backups = Array.isArray(data.backups) ? data.backups : [];
+    if (!u.backups.some((b) => b.backup_id === u.selectedBackupId)) {
+      u.selectedBackupId = u.backups[0] ? String(u.backups[0].backup_id || '') : '';
+      u.rollbackConfirmed = false;
+    }
+  }
+
+  async function loadUpdaterStatus({ checkRemote = false, forceRefresh = false, silent = false } = {}) {
+    if (!document.getElementById('updater-banner') && !document.getElementById('common-system-card')) {
+      return false;
+    }
+    const u = state.updater;
+    const myEpoch = checkRemote ? ++u.checkEpoch : ++u.statusEpoch;
+    if (checkRemote) {
+      u.checkingCount += 1;
+      u.checkError = '';
+    }
+    renderUpdaterUi();
+    try {
+      const url = checkRemote
+        ? (forceRefresh ? '/api/updater/status?check=1&refresh=1' : '/api/updater/status?check=1')
+        : '/api/updater/status';
+      const data = await updaterApiFetch(url, { cache: 'no-store' });
+      if (checkRemote && u.checkEpoch !== myEpoch) return false;
+      if (!checkRemote && u.statusEpoch !== myEpoch) return false;
+      applyUpdaterStatusPayload(data, { checkRemote });
+      if (checkRemote && !silent) {
+        if (data.check_error && data.check_error.error) {
+          showToast(data.check_error.error, true);
+        } else if (data.release && data.release.update_available) {
+          showToast(`新しいバージョン v${data.release.latest_version} が見つかりました`);
+        } else {
+          showToast('お使いのバージョンは最新です');
+        }
+      }
+      return true;
+    } catch (err) {
+      if (checkRemote && u.checkEpoch !== myEpoch) return false;
+      if (!checkRemote && u.statusEpoch !== myEpoch) return false;
+      u.initialized = true;
+      u.checkError = (err && err.message) || '更新確認に失敗しました。';
+      if (!silent) showToast(u.checkError, true);
+      return false;
+    } finally {
+      if (checkRemote) {
+        u.checkingCount = Math.max(0, u.checkingCount - 1);
+      }
+      renderUpdaterUi();
+    }
+  }
+
+  async function waitForServerRestartAndResync({ expectedVersion = '', timeoutMs = 45000 } = {}) {
+    const u = state.updater;
+    const myEpoch = ++u.reconnectEpoch;
+    u.reconnectingCount += 1;
+    u.reconnectTimedOut = false;
+    renderUpdaterUi();
+    const deadline = Date.now() + timeoutMs;
+    try {
+      // 旧サーバー停止が始まる短い猶予
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      while (Date.now() < deadline) {
+        if (u.reconnectEpoch !== myEpoch) return false;
+        try {
+          const res = await fetch('/api/config', { cache: 'no-store' });
+          if (res.ok) {
+            const cfg = await res.json().catch(() => null);
+            if (cfg && cfg.status === 'ok') {
+              if (typeof window.refreshWidgetApiToken === 'function') {
+                await window.refreshWidgetApiToken();
+              }
+              const stData = await updaterApiFetch('/api/updater/status', { cache: 'no-store' }).catch(() => null);
+              if (u.reconnectEpoch !== myEpoch) return false;
+              const stillBusy = Boolean(
+                stData && (
+                  stData.busy === true
+                  || (stData.last_state && stData.last_state.phase === 'applying')
+                )
+              );
+              if (stillBusy) {
+                if (stData) {
+                  applyUpdaterStatusPayload(stData, { checkRemote: false });
+                  renderUpdaterUi();
+                }
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+                continue;
+              }
+              await loadInitialConfig({
+                forceObsStatus: true,
+                applyHash: false,
+                preserveUnsavedDrafts: false,
+                skipDataMigrationAutoLoad: true,
+                skipUpdaterAutoCheck: true,
+              });
+              if (stData) {
+                applyUpdaterStatusPayload(stData, { checkRemote: false });
+                renderUpdaterUi();
+              } else {
+                await loadUpdaterStatus({ checkRemote: false, silent: true });
+              }
+              if (expectedVersion && cfg.app_version === expectedVersion) {
+                showToast(`v${expectedVersion} への更新が完了しました`);
+              } else if (u.lastState && u.lastState.phase === 'rolled_back') {
+                showToast(u.lastState.error_message || '自動ロールバックが完了しました', true);
+              }
+              return true;
+            }
+          }
+        } catch (e) {
+          // 再起動過渡期は接続失敗を想定しポーリング継続
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      if (u.reconnectEpoch === myEpoch) {
+        u.reconnectTimedOut = true;
+        u.actionError = 'サーバー再起動後の再接続がタイムアウトしました。「再確認」ボタンを押して状態を確認してください。';
+        showToast(u.actionError, true);
+      }
+      return false;
+    } finally {
+      u.reconnectingCount = Math.max(0, u.reconnectingCount - 1);
+      renderUpdaterUi();
+    }
+  }
+
+  async function executeSelfUpdate() {
+    const u = state.updater;
+    const ui = getUpdaterCore().computeUpdaterUiState(u, state.config, isCurrentPageLocal());
+    if (!ui.canApply || !ui.latestVersion) return false;
+
+    const targetVersion = ui.latestVersion;
+    const myEpoch = ++u.applyEpoch;
+    u.statusEpoch += 1;
+    u.checkEpoch += 1;
+    u.applyingCount += 1;
+    u.actionError = '';
+    u.reconnectTimedOut = false;
+    u.dismissedKey = '';
+    startUpdaterProgressPolling();
+    renderUpdaterUi();
+    try {
+      await updaterApiFetch('/api/updater/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_version: targetVersion }),
+      });
+      if (u.applyEpoch !== myEpoch) return false;
+      stopUpdaterProgressPolling();
+      await waitForServerRestartAndResync({ expectedVersion: targetVersion });
+      return true;
+    } catch (err) {
+      if (u.applyEpoch !== myEpoch) return false;
+      stopUpdaterProgressPolling();
+      u.actionError = (err && err.message) || 'アップデートの開始に失敗しました。';
+      showToast(u.actionError, true);
+      await loadUpdaterStatus({ checkRemote: false, silent: true });
+      return false;
+    } finally {
+      stopUpdaterProgressPolling();
+      u.applyingCount = Math.max(0, u.applyingCount - 1);
+      renderUpdaterUi();
+    }
+  }
+
+  async function executeSelfRollback() {
+    const u = state.updater;
+    const ui = getUpdaterCore().computeUpdaterUiState(u, state.config, isCurrentPageLocal());
+    if (!ui.canRollback || !ui.selectedBackupId) return false;
+
+    const backupId = ui.selectedBackupId;
+    const targetBackup = ui.backups.find((b) => b.backup_id === backupId);
+    const expectedVersion = targetBackup ? String(targetBackup.from_version || '') : '';
+    const myEpoch = ++u.rollbackEpoch;
+    u.statusEpoch += 1;
+    u.rollingBackCount += 1;
+    u.actionError = '';
+    u.reconnectTimedOut = false;
+    u.rollbackConfirmed = false;
+    u.dismissedKey = '';
+    renderUpdaterUi();
+    try {
+      await updaterApiFetch('/api/updater/rollback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backup_id: backupId }),
+      });
+      if (u.rollbackEpoch !== myEpoch) return false;
+      await waitForServerRestartAndResync({ expectedVersion });
+      return true;
+    } catch (err) {
+      if (u.rollbackEpoch !== myEpoch) return false;
+      u.actionError = (err && err.message) || 'ロールバックの開始に失敗しました。';
+      showToast(u.actionError, true);
+      return false;
+    } finally {
+      u.rollingBackCount = Math.max(0, u.rollingBackCount - 1);
+      renderUpdaterUi();
+    }
+  }
+
+  function bindUpdaterEvents() {
+    document.getElementById('btn-updater-check')?.addEventListener('click', () => {
+      loadUpdaterStatus({ checkRemote: true, forceRefresh: true, silent: false });
+    });
+
+    document.getElementById('btn-updater-apply-banner')?.addEventListener('click', () => {
+      executeSelfUpdate();
+    });
+
+    document.getElementById('btn-updater-apply-common')?.addEventListener('click', () => {
+      executeSelfUpdate();
+    });
+
+    document.getElementById('btn-updater-retry-status')?.addEventListener('click', async () => {
+      state.updater.reconnectTimedOut = false;
+      state.updater.actionError = '';
+      await loadInitialConfig({
+        forceObsStatus: true,
+        applyHash: false,
+        preserveUnsavedDrafts: false,
+        skipDataMigrationAutoLoad: true,
+        skipUpdaterAutoCheck: true,
+      });
+      await loadUpdaterStatus({ checkRemote: false, silent: false });
+    });
+
+    document.getElementById('btn-updater-dismiss-banner')?.addEventListener('click', () => {
+      const ui = getUpdaterCore().computeUpdaterUiState(state.updater, state.config, isCurrentPageLocal());
+      if (ui.bannerKind === 'corrupt_warning') {
+        state.updater.corruptDismissed = true;
+      } else if (ui.bannerKey) {
+        state.updater.dismissedKey = ui.bannerKey;
+      }
+      renderUpdaterUi();
+    });
+
+    document.getElementById('updater-backup-select')?.addEventListener('change', (ev) => {
+      state.updater.selectedBackupId = String(ev.target.value || '');
+      state.updater.rollbackConfirmed = false;
+      renderUpdaterUi();
+    });
+
+    document.getElementById('updater-rollback-confirm')?.addEventListener('change', (ev) => {
+      state.updater.rollbackConfirmed = Boolean(ev.target.checked);
+      renderUpdaterUi();
+    });
+
+    document.getElementById('btn-updater-rollback')?.addEventListener('click', () => {
+      executeSelfRollback();
+    });
+
+    window.addEventListener('beforeunload', () => {
+      stopUpdaterProgressPolling();
     });
   }
 

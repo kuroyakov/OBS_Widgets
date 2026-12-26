@@ -98,6 +98,44 @@
       </div>
     </section>
 
+    <section id="updater-banner" class="card updater-banner" aria-live="polite" hidden>
+      <div class="updater-banner-head">
+        <div class="updater-banner-title-wrap">
+          <strong id="updater-banner-title"></strong>
+          <p id="updater-banner-message" class="hint"></p>
+        </div>
+        <div id="updater-banner-actions" class="inline-controls">
+          <a id="updater-banner-release-link" class="btn btn-sm btn-ghost" href="https://github.com/kuroyakov/OBS_Widgets/releases" target="_blank" rel="noopener noreferrer" hidden>リリースノート ↗</a>
+          <button id="btn-updater-apply-banner" type="button" class="btn btn-sm btn-primary" hidden>今すぐ更新する</button>
+          <button id="btn-updater-retry-status" type="button" class="btn btn-sm btn-secondary" hidden>再確認</button>
+          <button id="btn-updater-dismiss-banner" type="button" class="btn btn-sm btn-ghost" hidden>閉じる</button>
+        </div>
+      </div>
+
+      <div id="updater-progress-steps" class="updater-steps" hidden>
+        <span class="updater-step-pill" data-updater-step="0">ダウンロード中</span>
+        <span class="updater-step-pill" data-updater-step="1">SHA-256検証中</span>
+        <span class="updater-step-pill" data-updater-step="2">適用・再起動中</span>
+        <span class="updater-step-pill" data-updater-step="3">完了</span>
+      </div>
+
+      <div id="updater-endroll-note" class="alert alert-warn updater-note" hidden>
+        <strong>わんコメ連携（EndRoll）をご利用の方へ</strong>
+        <p id="updater-endroll-note-text" class="hint"></p>
+      </div>
+
+      <div id="updater-launcher-note" class="alert alert-warn updater-note" hidden>
+        <strong>OBS ランチャー（obs_widgets_launcher.lua）更新のお知らせ</strong>
+        <p id="updater-launcher-note-text" class="hint"></p>
+      </div>
+
+      <div id="updater-recovery-box" class="alert alert-err updater-note" role="alert" hidden>
+        <strong>手動復旧情報（バックアップは保持されています）</strong>
+        <p id="updater-recovery-backup-path" class="hint dm-code-path"></p>
+        <p id="updater-recovery-instructions" class="hint"></p>
+      </div>
+    </section>
+
     <div id="toast-banner" class="toast" role="status" aria-live="polite" hidden></div>
 
     <!-- メインナビゲーション -->
@@ -687,14 +725,38 @@
       <div class="card" id="common-system-card">
         <div class="card-head">
           <div>
-            <h2>バージョン情報・旧データ引き継ぎ</h2>
-            <p class="hint">現在のアプリバージョンとデータ引き継ぎ（旧版 <code>data/</code> からの承認取り込み）を確認できます。</p>
+            <h2>バージョン情報・本体アップデート・旧データ引き継ぎ</h2>
+            <p class="hint">現在のアプリバージョン確認、管理画面からの安全な自己アップデート、ローカルバックアップからのロールバック、および旧版 <code>data/</code> 引き継ぎを行えます。</p>
           </div>
-          <button id="btn-common-open-migration" type="button" class="btn btn-secondary" hidden>旧 data/ 引き継ぎを開く</button>
+          <div class="inline-controls">
+            <button id="btn-updater-check" type="button" class="btn btn-secondary" hidden>更新を確認</button>
+            <button id="btn-common-open-migration" type="button" class="btn btn-secondary" hidden>旧 data/ 引き継ぎを開く</button>
+          </div>
         </div>
         <div class="dm-sys-info-row">
           <span class="hint">バージョン: <strong id="common-app-version-text">-</strong></span>
           <span id="common-self-update-note" class="hint"></span>
+        </div>
+
+        <div id="updater-common-area" class="updater-common-area" hidden>
+          <div class="updater-common-row">
+            <span id="updater-common-status" class="hint">未確認</span>
+            <button id="btn-updater-apply-common" type="button" class="btn btn-primary" hidden disabled>新版へ更新する</button>
+          </div>
+          <p id="updater-common-error" class="dm-inline-err" hidden></p>
+          <p id="updater-common-endroll-hint" class="hint">※ 自己アップデートの対象は統合パッケージ（<code>obs-widgets</code>）のみです（standalone EndRoll は対象外）。統合版同梱の <code>EndRoll/</code> をわんコメで利用している場合は更新後に再コピーしてください。</p>
+
+          <div id="updater-rollback-box" class="updater-rollback-box" hidden>
+            <label for="updater-backup-select"><strong>ローカルバックアップからのロールバック（上限 2 世代）</strong></label>
+            <div class="updater-common-row">
+              <select id="updater-backup-select"></select>
+              <label class="updater-confirm-check">
+                <input id="updater-rollback-confirm" type="checkbox">
+                <span>選択したバックアップへ戻し、サーバーを再起動することを確認しました</span>
+              </label>
+              <button id="btn-updater-rollback" type="button" class="btn btn-danger" disabled>ロールバック実行</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1139,6 +1201,7 @@
   <script src="../shared/widget-style.js"></script>
   <script src="js/stream-prep-core.js"></script>
   <script src="js/data-migration-core.js"></script>
+  <script src="js/updater-core.js"></script>
   <script src="js/admin.js"></script>
 </body>
 </html>
