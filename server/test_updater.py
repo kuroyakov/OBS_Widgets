@@ -1,0 +1,582 @@
+"""server/updater.py の単体テスト (Issue #231 Phase 2)。"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import ssl
+import stat
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from types import SimpleNamespace
+from unittest import mock
+
+from server import updater
+from server import version as server_version
+
+
+def _make_package_dir(root: str, version: str = "1.3.1", *, add_git_dir: bool = False, add_git_file: bool = False, add_marker: bool = True) -> str:
+    os.makedirs(os.path.join(root, "server"), exist_ok=True)
+    for rel in (
+        "server.py",
+        "obs_widgets_launcher.lua",
+        "server/config.py",
+        "server/handler.py",
+        "server/version.py",
+        "server/updater.py",
+        "server/updater_apply.py",
+    ):
+        full = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as fh:
+            fh.write(f"# {rel} v{version}\n")
+    if add_marker:
+        with open(os.path.join(root, server_version.PACKAGE_MARKER_FILENAME), "w", encoding="utf-8") as fh:
+            json.dump({"package": "obs-widgets", "version": version}, fh)
+    if add_git_dir:
+        os.makedirs(os.path.join(root, ".git"), exist_ok=True)
+    if add_git_file:
+        with open(os.path.join(root, ".git"), "w", encoding="utf-8") as fh:
+            fh.write("gitdir: ../.git/modules/upstream\n")
+    return root
+
+
+def _build_release_zip_bytes(
+    version: str = "1.4.0",
+    *,
+    root_name: str = "obs-widgets",
+    marker_version: str | None = None,
+    include_python: bool = False,
+    extra_entries: list[tuple[str, bytes, int | None]] | None = None,
+) -> bytes:
+    buf = io.BytesIO()
+    m_ver = version if marker_version is None else marker_version
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        files = {
+            f"{root_name}/server.py": f"# server v{version}\n".encode("utf-8"),
+            f"{root_name}/obs_widgets_launcher.lua": f"-- launcher v{version}\n".encode("utf-8"),
+            f"{root_name}/server/config.py": f"# config v{version}\n".encode("utf-8"),
+            f"{root_name}/server/handler.py": f"# handler v{version}\n".encode("utf-8"),
+            f"{root_name}/server/version.py": f"DEFAULT_APP_VERSION = '{version}'\n".encode("utf-8"),
+            f"{root_name}/{server_version.PACKAGE_MARKER_FILENAME}": json.dumps(
+                {"package": "obs-widgets", "version": m_ver}
+            ).encode("utf-8"),
+        }
+        if include_python:
+            files[f"{root_name}/python/pythonw.exe"] = b"PYW"
+            files[f"{root_name}/python/python.exe"] = b"PY"
+        for arc, data in files.items():
+            zf.writestr(arc, data)
+        for arc, data, ext_attr in extra_entries or []:
+            info = zipfile.ZipInfo(arc)
+            if ext_attr is not None:
+                info.external_attr = ext_attr
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+class _FakeResp:
+    def __init__(self, body: bytes, final_url: str) -> None:
+        self._buf = io.BytesIO(body)
+        self._final_url = final_url
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def geturl(self) -> str:
+        return self._final_url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class _FakeOpener:
+    def __init__(self, routes: dict[str, bytes | tuple[bytes, str] | Exception]) -> None:
+        self.routes = routes
+        self.calls: list[str] = []
+
+    def open(self, req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        self.calls.append(url)
+        val = self.routes[url]
+        if isinstance(val, Exception):
+            raise val
+        if isinstance(val, tuple):
+            body, final_url = val
+            return _FakeResp(body, final_url)
+        return _FakeResp(val, url)
+
+
+def _sample_release_json(version: str = "1.4.0", *, include_sig: bool = False, asset_size: int = 100, tag_prefix: str = "obs-widgets-v") -> dict:
+    tag = f"{tag_prefix}{version}"
+    assets = [
+        {
+            "name": f"obs-widgets-v{version}.zip",
+            "size": asset_size,
+            "browser_download_url": f"https://github.com/kuroyakov/OBS_Widgets/releases/download/{tag}/obs-widgets-v{version}.zip",
+        },
+        {
+            "name": "SHA256SUMS.txt",
+            "size": 128,
+            "browser_download_url": f"https://github.com/kuroyakov/OBS_Widgets/releases/download/{tag}/SHA256SUMS.txt",
+        },
+    ]
+    if include_sig:
+        assets.append(
+            {
+                "name": "SHA256SUMS.txt.sig",
+                "size": 64,
+                "browser_download_url": f"https://github.com/kuroyakov/OBS_Widgets/releases/download/{tag}/SHA256SUMS.txt.sig",
+            }
+        )
+    return {
+        "tag_name": tag,
+        "draft": False,
+        "prerelease": False,
+        "html_url": f"https://github.com/kuroyakov/OBS_Widgets/releases/tag/{tag}",
+        "published_at": "2026-12-26T00:00:00Z",
+        "body": "Test release notes",
+        "assets": assets,
+    }
+
+
+class TestUpdaterCore(unittest.TestCase):
+    def test_semver_parse_compare_and_downgrade_rejection(self):
+        self.assertEqual(updater.parse_semver("1.3.1"), (1, 3, 1))
+        self.assertEqual(updater.compare_semver("1.4.0", "1.3.1"), 1)
+        self.assertEqual(updater.compare_semver("1.3.1", "1.3.1"), 0)
+        self.assertEqual(updater.compare_semver("1.2.9", "1.3.1"), -1)
+        self.assertEqual(updater.compare_semver("1.10.0", "1.9.9"), 1)
+
+        for bad in ("v1.3.1", "1.3", "1.3.1-beta", " 1.3.1 ", "１.３.１", "", None):
+            with self.assertRaises(updater.UpdaterInputError):
+                updater.parse_semver(bad)
+
+        updater.ensure_upgrade_allowed("1.3.1", "1.4.0")
+        for target in ("1.3.1", "1.3.0", "0.9.9"):
+            with self.assertRaises(updater.UpdaterVersionConflictError):
+                updater.ensure_upgrade_allowed("1.3.1", target)
+
+    def test_arbitrary_url_keys_rejected(self):
+        for key in ("url", "download_url", "asset_url", "checksums_url", "repo"):
+            with self.assertRaises(updater.UpdaterInputError) as ctx:
+                updater.validate_no_arbitrary_url_keys({key: "https://evil.example/x.zip"})
+            self.assertEqual(ctx.exception.code, "arbitrary_url_forbidden")
+
+    def test_install_mode_protection_git_dir_file_and_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = _make_package_dir(os.path.join(tmp, "pkg"), "1.3.1")
+            git_dir = _make_package_dir(os.path.join(tmp, "git_dir"), "1.3.1", add_git_dir=True)
+            git_file = _make_package_dir(os.path.join(tmp, "git_file"), "1.3.1", add_git_file=True)
+            source = _make_package_dir(os.path.join(tmp, "source"), "1.3.1", add_marker=False)
+
+            self.assertTrue(updater.get_self_update_policy(pkg)["self_update_supported"])
+            self.assertFalse(updater.get_self_update_policy(git_dir)["self_update_supported"])
+            self.assertEqual(updater.get_self_update_policy(git_dir)["self_update_disabled_reason"], "dev_git_worktree")
+            self.assertFalse(updater.get_self_update_policy(git_file)["self_update_supported"])
+            self.assertFalse(updater.get_self_update_policy(source)["self_update_supported"])
+            self.assertEqual(updater.get_self_update_policy(source)["self_update_disabled_reason"], "not_packaged_build")
+
+            with self.assertRaises(updater.UpdaterDisabledError):
+                updater.ensure_self_update_enabled(git_dir)
+            with self.assertRaises(updater.UpdaterDisabledError):
+                updater.ensure_self_update_enabled(git_file)
+            with self.assertRaises(updater.UpdaterDisabledError):
+                updater.ensure_self_update_enabled(source)
+
+    def test_default_production_constants_route(self):
+        # T7: デフォルト定数経路そのものを検証
+        self.assertEqual(updater.GITHUB_REPO_OWNER, "kuroyakov")
+        self.assertEqual(updater.GITHUB_REPO_NAME, "OBS_Widgets")
+        self.assertTrue(updater.GITHUB_RELEASES_API_URL.startswith("https://api.github.com/repos/kuroyakov/OBS_Widgets/releases"))
+        self.assertEqual(updater.MAX_BACKUP_GENERATIONS, 2)
+        self.assertEqual(updater.PINNED_RELEASE_PUBLIC_KEY, "")
+        dirs = updater.resolve_updater_dirs()
+        self.assertTrue(dirs["updater_dir"])
+        self.assertTrue(dirs["backups_dir"])
+
+    def test_resolve_updater_dirs_outside_base_and_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "obs-widgets")
+            data_ext = os.path.join(tmp, "AppData", "OBS_Widgets", "data")
+            dirs_ext = updater.resolve_updater_dirs(base, data_ext)
+            self.assertFalse(updater._is_within_dir(dirs_ext["updater_dir"], base))
+            self.assertFalse(updater._is_within_dir(dirs_ext["updater_dir"], data_ext))
+            self.assertFalse(updater._is_within_dir(dirs_ext["backups_dir"], base))
+            self.assertFalse(updater._is_within_dir(dirs_ext["backups_dir"], data_ext))
+
+            data_local = os.path.join(base, "data")
+            env = {"APPDATA": os.path.join(tmp, "Roaming"), "HOME": os.path.join(tmp, "home_dir")}
+            dirs_local = updater.resolve_updater_dirs(base, data_local, environ=env, platform="darwin")
+            self.assertFalse(updater._is_within_dir(dirs_local["updater_dir"], base))
+            self.assertFalse(updater._is_within_dir(dirs_local["backups_dir"], base))
+
+    def test_url_allowlist_and_redirect_every_hop_validation(self):
+        updater.validate_https_allowlist_url(
+            updater.GITHUB_RELEASES_API_URL,
+            allowed_hosts=updater.ALLOWED_API_HOSTS,
+            require_releases_api_path=True,
+        )
+        updater.validate_https_allowlist_url(
+            "https://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/obs-widgets-v1.4.0.zip",
+            allowed_hosts=updater.ALLOWED_DOWNLOAD_HOSTS,
+            require_repo_download_path_on_github=True,
+        )
+        updater.validate_https_allowlist_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/12345",
+            allowed_hosts=updater.ALLOWED_DOWNLOAD_HOSTS,
+            require_repo_download_path_on_github=True,
+        )
+        updater.validate_https_allowlist_url(
+            "https://release-assets.githubusercontent.com/asset/12345",
+            allowed_hosts=updater.ALLOWED_DOWNLOAD_HOSTS,
+            require_repo_download_path_on_github=True,
+        )
+
+        bad_urls = [
+            "http://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/a.zip",
+            "https://evil.example/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/a.zip",
+            "https://github.com/other/repo/releases/download/obs-widgets-v1.4.0/a.zip",
+            "https://user:pass" + "@" + "github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/a.zip",
+            "https://github.com:8443/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/a.zip",
+            "https://github.com/kuroyakov/OBS_Widgets/releases/download/../evil/a.zip",
+            "https://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/a.zip#frag",
+            "https://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/a.zip\n",
+        ]
+        for bad in bad_urls:
+            with self.assertRaises(updater.UpdaterSecurityError, msg=bad):
+                updater.validate_https_allowlist_url(
+                    bad,
+                    allowed_hosts=updater.ALLOWED_DOWNLOAD_HOSTS,
+                    require_repo_download_path_on_github=True,
+                )
+
+        # Redirect handler tests
+        handler = updater._StrictAllowlistRedirectHandler(
+            allowed_hosts=updater.ALLOWED_DOWNLOAD_HOSTS,
+            require_repo_download_path_on_github=True,
+        )
+        req = urllib.request.Request(
+            "https://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/obs-widgets-v1.4.0.zip",
+            headers={"Authorization": "Bearer secret", "Cookie": "a=b", "X-Widget-Token": "tok"},
+        )
+        redirected = handler.redirect_request(
+            req,
+            None,
+            302,
+            "Found",
+            {},
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+        )
+        self.assertIsNotNone(redirected)
+        self.assertFalse(redirected.has_header("Authorization"))
+        self.assertFalse(redirected.has_header("Cookie"))
+        self.assertFalse(redirected.has_header("X-Widget-Token"))
+
+        for bad_hop in (
+            "http://objects.githubusercontent.com/asset/1",
+            "https://evil.example/asset/1",
+            "https://github.com/evil/repo/releases/download/v1/a.zip",
+        ):
+            with self.assertRaises(updater.UpdaterSecurityError, msg=bad_hop):
+                handler.redirect_request(req, None, 302, "Found", {}, bad_hop)
+
+        # Exceed max redirects
+        handler_lim = updater._StrictAllowlistRedirectHandler(
+            allowed_hosts=updater.ALLOWED_DOWNLOAD_HOSTS,
+            require_repo_download_path_on_github=True,
+            max_redirects=2,
+        )
+        handler_lim.redirect_request(req, None, 302, "Found", {}, "https://objects.githubusercontent.com/a")
+        handler_lim.redirect_request(req, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/b")
+        with self.assertRaises(updater.UpdaterSecurityError) as ctx:
+            handler_lim.redirect_request(req, None, 302, "Found", {}, "https://objects.githubusercontent.com/c")
+        self.assertEqual(ctx.exception.code, "too_many_redirects")
+
+        # HTTP rejected by _RejectHttpHandler & build_https_opener TLS check
+        with self.assertRaises(updater.UpdaterSecurityError):
+            updater._RejectHttpHandler().http_open(urllib.request.Request("http://github.com/"))
+
+        with self.assertRaises(updater.UpdaterNetworkError) as ctx_tls:
+            updater.build_https_opener(
+                allowed_hosts=updater.ALLOWED_API_HOSTS,
+                ssl_context=ssl.create_default_context(),
+                ssl_info={"ok": False, "error": "ca_count=0"},
+            )
+        self.assertEqual(ctx_tls.exception.code, "tls_unavailable")
+        self.assertFalse(ctx_tls.exception.transient)
+
+    def test_fetch_latest_release_ignores_endroll_and_prerelease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = _make_package_dir(tmp, "1.3.1")
+            releases = [
+                _sample_release_json("9.9.9", tag_prefix="endroll-v"),
+                dict(_sample_release_json("2.0.0"), prerelease=True),
+                dict(_sample_release_json("3.0.0"), draft=True),
+                _sample_release_json("1.4.0"),
+                _sample_release_json("1.3.2"),
+            ]
+            opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: json.dumps(releases).encode("utf-8")})
+            info = updater.fetch_latest_release_info(current_version="1.3.1", base_dir=pkg, opener=opener)
+            self.assertTrue(info["found"])
+            self.assertEqual(info["latest_version"], "1.4.0")
+            self.assertTrue(info["update_available"])
+
+    def test_sha256sums_parse_and_verification_failure_cleans_part_file(self):
+        valid_hex = "a" * 64
+        parsed = updater.parse_sha256sums(f"{valid_hex}  obs-widgets-v1.4.0.zip\n")
+        self.assertEqual(parsed["obs-widgets-v1.4.0.zip"], valid_hex)
+
+        for bad in (
+            "",
+            "not-a-hash  obs-widgets-v1.4.0.zip\n",
+            f"{valid_hex}  ../evil.zip\n",
+            f"{valid_hex}  dir/a.zip\n",
+            f"{valid_hex}  a.zip\n{valid_hex}  a.zip\n",
+        ):
+            with self.assertRaises(updater.UpdaterVerificationError, msg=bad):
+                updater.parse_sha256sums(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_bytes = _build_release_zip_bytes("1.4.0")
+            bad_hex = "0" * 64
+            url = "https://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.4.0/obs-widgets-v1.4.0.zip"
+            dest = os.path.join(tmp, "dl", "obs-widgets-v1.4.0.zip")
+            opener = _FakeOpener({url: zip_bytes})
+            with self.assertRaises(updater.UpdaterVerificationError) as ctx:
+                updater.download_and_verify_zip(url, dest, bad_hex, opener=opener)
+            self.assertEqual(ctx.exception.code, "sha256_mismatch")
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+            # Truncated download also removes .part
+            with self.assertRaises(updater.UpdaterNetworkError) as ctx_trunc:
+                updater.download_and_verify_zip(
+                    url,
+                    dest,
+                    hashlib.sha256(zip_bytes).hexdigest(),
+                    expected_size=len(zip_bytes) + 100,
+                    opener=opener,
+                )
+            self.assertEqual(ctx_trunc.exception.code, "download_truncated")
+            self.assertTrue(ctx_trunc.exception.transient)
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+    def test_signature_verification_hook(self):
+        data = b"abc  obs-widgets-v1.4.0.zip\n"
+        # Key unset -> skipped
+        res_skip = updater.verify_checksums_signature_if_configured(data, None, public_key="")
+        self.assertTrue(res_skip["skipped"])
+        self.assertFalse(res_skip["verified"])
+
+        # Key set + missing sig -> fail-closed
+        with self.assertRaises(updater.UpdaterVerificationError) as ctx_miss:
+            updater.verify_checksums_signature_if_configured(data, None, public_key="PUBKEY", verifier=lambda d, s, k: True)
+        self.assertEqual(ctx_miss.exception.code, "signature_missing")
+
+        # Key set + no verifier -> fail-closed
+        with self.assertRaises(updater.UpdaterVerificationError) as ctx_nv:
+            updater.verify_checksums_signature_if_configured(data, b"SIG", public_key="PUBKEY", verifier=None)
+        self.assertEqual(ctx_nv.exception.code, "signature_verifier_unavailable")
+
+        # Key set + invalid sig -> fail-closed
+        with self.assertRaises(updater.UpdaterVerificationError) as ctx_bad:
+            updater.verify_checksums_signature_if_configured(data, b"SIG", public_key="PUBKEY", verifier=lambda d, s, k: False)
+        self.assertEqual(ctx_bad.exception.code, "signature_invalid")
+
+        # Key set + valid sig -> passes
+        res_ok = updater.verify_checksums_signature_if_configured(
+            data, b"SIG", public_key="PUBKEY", verifier=lambda d, s, k: d == data and s == b"SIG" and k == "PUBKEY"
+        )
+        self.assertTrue(res_ok["verified"])
+        self.assertFalse(res_ok["skipped"])
+
+    def test_prepare_update_staging_success_and_disk_shortage_zero_side_effects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            zip_bytes = _build_release_zip_bytes("1.4.0")
+            zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+            checksums_bytes = f"{zip_sha}  obs-widgets-v1.4.0.zip\n".encode("utf-8")
+            rel = _sample_release_json("1.4.0", asset_size=len(zip_bytes))
+            opener = _FakeOpener(
+                {
+                    updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8"),
+                    rel["assets"][0]["browser_download_url"]: (
+                        zip_bytes,
+                        "https://objects.githubusercontent.com/release/obs-widgets-v1.4.0.zip",
+                    ),
+                    rel["assets"][1]["browser_download_url"]: (
+                        checksums_bytes,
+                        "https://release-assets.githubusercontent.com/release/SHA256SUMS.txt",
+                    ),
+                }
+            )
+
+            # Insufficient disk space -> 507 and zero side effects on base_dir
+            with self.assertRaises(updater.UpdaterDiskSpaceError):
+                updater.prepare_update_staging(
+                    base_dir=base,
+                    data_dir=data_dir,
+                    opener=opener,
+                    disk_usage_fn=lambda p: SimpleNamespace(total=1000, used=999, free=1),
+                )
+            self.assertEqual(server_version.resolve_app_version(base), "1.3.1")
+
+            # Sufficient disk space -> staging succeeds and downloads zip cleaned up
+            staged = updater.prepare_update_staging(
+                base_dir=base,
+                data_dir=data_dir,
+                opener=opener,
+                disk_usage_fn=lambda p: SimpleNamespace(total=10**12, used=0, free=10**12),
+            )
+            self.assertEqual(staged["to_version"], "1.4.0")
+            self.assertTrue(os.path.isdir(staged["staging_app_dir"]))
+            self.assertEqual(os.listdir(staged["dirs"]["downloads_dir"]), [])
+            # Base dir untouched until helper runs
+            self.assertEqual(server_version.resolve_app_version(base), "1.3.1")
+
+    def test_safe_extract_rejects_zipslip_symlink_and_marker_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_cases = [
+                ("zipslip", _build_release_zip_bytes("1.4.0", extra_entries=[("../escape.txt", b"x", None)]), updater.UpdaterSecurityError),
+                ("backslash", _build_release_zip_bytes("1.4.0", extra_entries=[("obs-widgets\\evil.txt", b"x", None)]), updater.UpdaterSecurityError),
+                ("symlink", _build_release_zip_bytes("1.4.0", extra_entries=[("obs-widgets/link", b"/etc/passwd", (stat.S_IFLNK | 0o777) << 16)]), updater.UpdaterSecurityError),
+                ("marker_mismatch", _build_release_zip_bytes("1.4.0", marker_version="9.9.9"), updater.UpdaterVerificationError),
+                ("missing_root", _build_release_zip_bytes("1.4.0", root_name="wrong-root"), updater.UpdaterVerificationError),
+            ]
+            for label, payload, exc_cls in bad_cases:
+                zp = os.path.join(tmp, f"{label}.zip")
+                dest = os.path.join(tmp, f"out_{label}")
+                with open(zp, "wb") as fh:
+                    fh.write(payload)
+                with self.assertRaises(exc_cls, msg=label):
+                    updater.safe_extract_release_zip(zp, dest, expected_version="1.4.0")
+
+    def test_backup_pruning_two_generations_and_protected_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backups_dir = os.path.join(tmp, "backups")
+            for idx, ver in enumerate(("1.1.0", "1.2.0", "1.3.0")):
+                bdir = os.path.join(backups_dir, f"v{ver}_20261226T00000{idx}Z")
+                os.makedirs(os.path.join(bdir, "app"), exist_ok=True)
+                with open(os.path.join(bdir, updater.BACKUP_META_FILENAME), "w", encoding="utf-8") as fh:
+                    json.dump({"from_version": ver, "created_epoch": 1000.0 + idx}, fh)
+
+            oldest_path = os.path.join(backups_dir, "v1.1.0_20261226T000000Z")
+            # Protect oldest -> should NOT delete it
+            removed_none = updater.prune_backups(backups_dir, max_generations=2, protected_dirs=[oldest_path])
+            self.assertEqual(removed_none, [])
+            self.assertTrue(os.path.isdir(oldest_path))
+
+            # Unprotected -> prunes oldest, keeps newest 2
+            removed = updater.prune_backups(backups_dir, max_generations=2)
+            self.assertEqual(removed, ["v1.1.0_20261226T000000Z"])
+            remaining = [b["from_version"] for b in updater.list_valid_backups(backups_dir)]
+            self.assertEqual(remaining, ["1.3.0", "1.2.0"])
+
+    def test_corrupt_state_json_quarantined_and_recovered_on_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            updater_dir = os.path.join(tmp, "updater")
+            os.makedirs(updater_dir, exist_ok=True)
+            state_path = os.path.join(updater_dir, updater.STATE_FILENAME)
+            with open(state_path, "wb") as fh:
+                fh.write(b"{broken-json\xff")
+
+            state = updater.read_updater_state(updater_dir)
+            self.assertIsNone(state)
+            notice = updater.get_corrupt_state_notice(updater_dir)
+            self.assertIsNotNone(notice)
+            self.assertTrue(notice["quarantined_file"].startswith("state.json.corrupt."))
+            self.assertTrue(os.path.isfile(os.path.join(updater_dir, notice["quarantined_file"])))
+
+            # Writing a valid state clears corrupt notice (ST-2)
+            updater.write_updater_state(updater_dir, {"phase": "completed", "to_version": "1.4.0"})
+            self.assertIsNone(updater.get_corrupt_state_notice(updater_dir))
+            self.assertEqual(updater.read_updater_state(updater_dir)["phase"], "completed")
+
+    def test_startup_recovery_live_helper_ignored_and_dead_helper_restored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.4.0")
+            # Simulate unknown user file and legacy data
+            with open(os.path.join(base, "my_memo.txt"), "w", encoding="utf-8") as fh:
+                fh.write("keep me")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            dirs = updater.resolve_updater_dirs(base, data_dir)
+
+            # Create valid v1.3.1 backup
+            bdir = os.path.join(dirs["backups_dir"], "v1.3.1_20261226T000000Z")
+            _make_package_dir(os.path.join(bdir, "app"), "1.3.1")
+            with open(os.path.join(bdir, updater.BACKUP_META_FILENAME), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "from_version": "1.3.1",
+                        "to_version": "1.4.0",
+                        "backed_up_entries": ["server.py", "obs_widgets_launcher.lua", "server", server_version.PACKAGE_MARKER_FILENAME],
+                    },
+                    fh,
+                )
+
+            # Case 1: Live helper PID (current process) -> must NOT touch install_dir
+            updater.write_updater_state(
+                dirs["updater_dir"],
+                {
+                    "phase": "applying",
+                    "subphase": "health_check",
+                    "from_version": "1.3.1",
+                    "to_version": "1.4.0",
+                    "backup_dir": bdir,
+                    "helper_pid": os.getpid(),
+                },
+            )
+            res_live = updater.recover_unfinished_transaction_on_startup(base_dir=base, data_dir=data_dir)
+            self.assertEqual(res_live["action"], "helper_running")
+            self.assertEqual(server_version.resolve_app_version(base), "1.4.0")
+
+            # Case 2: Dead helper PID during replacing -> restores v1.3.1 and keeps user file
+            updater.write_updater_state(
+                dirs["updater_dir"],
+                {
+                    "phase": "applying",
+                    "subphase": "replacing",
+                    "from_version": "1.3.1",
+                    "to_version": "1.4.0",
+                    "backup_dir": bdir,
+                    "helper_pid": 99999999,
+                },
+            )
+            res_dead = updater.recover_unfinished_transaction_on_startup(base_dir=base, data_dir=data_dir)
+            self.assertEqual(res_dead["action"], "restored_from_backup")
+            self.assertEqual(server_version.resolve_app_version(base), "1.3.1")
+            with open(os.path.join(base, "my_memo.txt"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "keep me")
+            self.assertEqual(updater.read_updater_state(dirs["updater_dir"])["phase"], "recovered")
+
+    def test_update_lock_rejects_live_and_reclaims_dead(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            updater_dir = os.path.join(tmp, "updater")
+            updater.acquire_update_lock(updater_dir, pid=os.getpid(), role="server")
+            with self.assertRaises(updater.UpdaterBusyError):
+                updater.acquire_update_lock(updater_dir, pid=os.getpid(), role="helper")
+            updater.release_update_lock(updater_dir, expected_pid=os.getpid())
+
+            # Dead PID stale lock is reclaimed
+            updater.acquire_update_lock(updater_dir, pid=99999999, role="server")
+            updater.acquire_update_lock(updater_dir, pid=os.getpid(), role="helper")
+            self.assertTrue(updater.is_update_lock_active(updater_dir))
+            updater.release_update_lock(updater_dir, expected_pid=os.getpid())
+            self.assertFalse(updater.is_update_lock_active(updater_dir))
+
+
+if __name__ == "__main__":
+    unittest.main()
