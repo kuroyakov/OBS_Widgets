@@ -577,6 +577,75 @@ class TestUpdaterCore(unittest.TestCase):
             updater.release_update_lock(updater_dir, expected_pid=os.getpid())
             self.assertFalse(updater.is_update_lock_active(updater_dir))
 
+    def test_pre_apply_failure_preserves_existing_state_json_on_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            dirs = updater.resolve_updater_dirs(base, data_dir)
+
+            prior_state = {
+                "phase": "rollback_failed",
+                "backup_dir": os.path.join(dirs["backups_dir"], "v1.2.0_keep"),
+                "recovery_instructions": "manual restore instructions",
+            }
+            updater.write_updater_state(dirs["updater_dir"], prior_state)
+
+            failing_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: urllib.error.URLError("offline")})
+            with self.assertRaises(updater.UpdaterNetworkError):
+                updater.prepare_and_launch_update(
+                    port=8080,
+                    base_dir=base,
+                    data_dir=data_dir,
+                    opener=failing_opener,
+                )
+
+            after = updater.read_updater_state(dirs["updater_dir"])
+            self.assertEqual(after["phase"], "rollback_failed")
+            self.assertEqual(after["backup_dir"], prior_state["backup_dir"])
+            self.assertEqual(after["recovery_instructions"], prior_state["recovery_instructions"])
+            self.assertFalse(updater.is_update_lock_active(dirs["updater_dir"]))
+            self.assertNotIn(dirs["updater_dir"], updater._PREPARING_PROGRESS)
+
+    def test_release_check_cache_ttl_bypass_and_no_error_caching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            rel = _sample_release_json("1.4.0", asset_size=1234)
+            ok_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8")})
+            err_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: urllib.error.URLError("temp outage")})
+
+            # Clear any cache entry
+            updater._RELEASE_CHECK_CACHE.clear()
+
+            # Error is NOT cached (T6 / ST-1)
+            st_err = updater.get_updater_status(base_dir=base, data_dir=data_dir, check_remote=True, opener=err_opener)
+            self.assertIsNotNone(st_err["check_error"])
+            self.assertEqual(len(err_opener.calls), 1)
+
+            # Next call retries and succeeds, populating cache
+            st_ok1 = updater.get_updater_status(base_dir=base, data_dir=data_dir, check_remote=True, opener=ok_opener)
+            self.assertIsNone(st_ok1["check_error"])
+            self.assertEqual(st_ok1["release"]["latest_version"], "1.4.0")
+            self.assertEqual(len(ok_opener.calls), 1)
+
+            # Second call hits cache (no extra API request)
+            st_ok2 = updater.get_updater_status(base_dir=base, data_dir=data_dir, check_remote=True, opener=ok_opener)
+            self.assertEqual(st_ok2["release"]["latest_version"], "1.4.0")
+            self.assertEqual(len(ok_opener.calls), 1)
+
+            # force_refresh=True bypasses cache
+            st_ok3 = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                check_remote=True,
+                force_refresh=True,
+                opener=ok_opener,
+            )
+            self.assertEqual(st_ok3["release"]["latest_version"], "1.4.0")
+            self.assertEqual(len(ok_opener.calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

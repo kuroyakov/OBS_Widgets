@@ -429,6 +429,30 @@ class TestUpdaterApplyHelper(unittest.TestCase):
             self.assertEqual(result["error_code"], "file_lock_timeout")
             self.assertEqual(server_version.resolve_app_version(install_dir), "1.3.1")
 
+    def test_cleanup_stale_temp_runtimes_removes_only_old_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = os.path.join(tmp, "obs_widgets_updater_rt_old")
+            fresh_dir = os.path.join(tmp, "obs_widgets_updater_rt_fresh")
+            current_dir = os.path.join(tmp, "obs_widgets_updater_rt_current")
+            other_dir = os.path.join(tmp, "unrelated_dir")
+            for d in (old_dir, fresh_dir, current_dir, other_dir):
+                os.makedirs(d, exist_ok=True)
+            old_ts = 1000.0
+            os.utime(old_dir, (old_ts, old_ts))
+            os.utime(current_dir, (old_ts, old_ts))
+            os.utime(other_dir, (old_ts, old_ts))
+
+            removed = updater_apply._cleanup_stale_temp_runtimes(
+                current_temp_dir=current_dir,
+                temp_root=tmp,
+                max_age_sec=3600.0,
+            )
+            self.assertEqual(removed, ["obs_widgets_updater_rt_old"])
+            self.assertFalse(os.path.exists(old_dir))
+            self.assertTrue(os.path.exists(fresh_dir))
+            self.assertTrue(os.path.exists(current_dir))
+            self.assertTrue(os.path.exists(other_dir))
+
 
 class _StubHandlerServer(ThreadingHTTPServer):
     def __init__(self, addr, cls):

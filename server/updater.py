@@ -159,6 +159,9 @@ _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 _UPDATER_LOCK = threading.RLock()
 _STATE_CORRUPT_NOTICES: dict[str, dict[str, str]] = {}
+_PREPARING_PROGRESS: dict[str, dict[str, Any]] = {}
+RELEASE_CHECK_CACHE_TTL_SEC = 120.0
+_RELEASE_CHECK_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -2090,16 +2093,15 @@ def prepare_and_launch_update(
     helper_spawned = False
     try:
         def _on_progress(subphase: str, message: str) -> None:
-            write_updater_state(
-                dirs["updater_dir"],
-                {
+            with _UPDATER_LOCK:
+                _PREPARING_PROGRESS[dirs["updater_dir"]] = {
                     "phase": "preparing",
                     "subphase": subphase,
                     "from_version": current_version,
                     "to_version": target_version or "",
                     "message": message,
-                },
-            )
+                    "updated_at": _utc_now_iso(),
+                }
 
         staged = prepare_update_staging(
             base_dir=norm_base,
@@ -2173,6 +2175,8 @@ def prepare_and_launch_update(
                 "message": f"v{to_version} への適用・再起動を開始しています...",
             },
         )
+        with _UPDATER_LOCK:
+            _PREPARING_PROGRESS.pop(dirs["updater_dir"], None)
 
         helper_log_path = os.path.join(dirs["updater_dir"], "helper.log")
         spawner = _spawn_detached_helper if spawn_fn is None else spawn_fn
@@ -2211,22 +2215,11 @@ def prepare_and_launch_update(
             "to_version": to_version,
             "helper_pid": helper_pid,
         }
-    except Exception as exc:
+    except Exception:
+        with _UPDATER_LOCK:
+            _PREPARING_PROGRESS.pop(dirs["updater_dir"], None)
         if not helper_spawned:
-            err = exc if isinstance(exc, UpdaterError) else UpdaterError(str(exc))
-            write_updater_state(
-                dirs["updater_dir"],
-                {
-                    "phase": "failed",
-                    "subphase": "aborted",
-                    "from_version": current_version,
-                    "to_version": target_version or "",
-                    "error_code": err.code,
-                    "error_message": str(err),
-                    "transient": bool(err.transient),
-                    "failed_at": _utc_now_iso(),
-                },
-            )
+            # 事前準備・検証エラーでは既存の state.json (rolled_back / rollback_failed 等) を上書きしない (T2/T6)
             if staging_dir:
                 try:
                     _remove_tree_safe(staging_dir)
@@ -2239,6 +2232,9 @@ def prepare_and_launch_update(
                     pass
             release_update_lock(dirs["updater_dir"], expected_pid=os.getpid())
         raise
+    finally:
+        with _UPDATER_LOCK:
+            _PREPARING_PROGRESS.pop(dirs["updater_dir"], None)
 
 
 def prepare_and_launch_rollback(
@@ -2372,6 +2368,7 @@ def get_updater_status(
     base_dir: str | os.PathLike[str] | None = None,
     data_dir: str | os.PathLike[str] | None = None,
     check_remote: bool = False,
+    force_refresh: bool = False,
     platform: str | None = None,
     opener: Any = None,
     ssl_context: ssl.SSLContext | None = None,
@@ -2382,8 +2379,13 @@ def get_updater_status(
     norm_data = _norm_abs(server_config.DATA_DIR if data_dir is None else data_dir)
     policy = get_self_update_policy(norm_base)
     dirs = resolve_updater_dirs(norm_base, norm_data, platform=platform)
+    target_platform = sys.platform if platform is None else str(platform)
 
     state = read_updater_state(dirs["updater_dir"])
+    with _UPDATER_LOCK:
+        prep_overlay = _PREPARING_PROGRESS.get(dirs["updater_dir"])
+        if prep_overlay is not None:
+            state = dict(prep_overlay)
     corrupt_notice = get_corrupt_state_notice(dirs["updater_dir"])
     backups = list_valid_backups(dirs["backups_dir"])
     busy = is_update_lock_active(dirs["updater_dir"])
@@ -2391,17 +2393,34 @@ def get_updater_status(
     release_info: dict[str, Any] | None = None
     check_error: dict[str, Any] | None = None
     if check_remote and policy["self_update_supported"]:
-        try:
-            release_info = fetch_latest_release_info(
-                current_version=policy["current_version"],
-                base_dir=norm_base,
-                platform=platform,
-                opener=opener,
-                ssl_context=ssl_context,
-                ssl_info=ssl_info,
-            )
-        except UpdaterError as exc:
-            check_error = exc.to_dict()
+        cache_key = (norm_base, policy["current_version"], target_platform)
+        now_mono = time.monotonic()
+        cached: dict[str, Any] | None = None
+        if not force_refresh:
+            with _UPDATER_LOCK:
+                entry = _RELEASE_CHECK_CACHE.get(cache_key)
+                if entry is not None and now_mono < entry[0]:
+                    cached = dict(entry[1])
+        if cached is not None:
+            release_info = cached
+        else:
+            try:
+                release_info = fetch_latest_release_info(
+                    current_version=policy["current_version"],
+                    base_dir=norm_base,
+                    platform=platform,
+                    opener=opener,
+                    ssl_context=ssl_context,
+                    ssl_info=ssl_info,
+                )
+                with _UPDATER_LOCK:
+                    _RELEASE_CHECK_CACHE[cache_key] = (
+                        time.monotonic() + RELEASE_CHECK_CACHE_TTL_SEC,
+                        dict(release_info),
+                    )
+            except UpdaterError as exc:
+                # エラー応答はキャッシュしない (T6 / ST-1)
+                check_error = exc.to_dict()
 
     public_backups = [
         {

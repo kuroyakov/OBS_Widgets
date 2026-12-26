@@ -2277,10 +2277,12 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                 })
                 return
             check_flag = query.get("check", [""])[0].strip().lower() in ("1", "true", "yes")
+            refresh_flag = query.get("refresh", [""])[0].strip().lower() in ("1", "true", "yes")
             status_payload = get_updater_status(
                 base_dir=BASE_DIR,
                 data_dir=DATA_DIR,
                 check_remote=bool(check_flag and SELF_UPDATE_SUPPORTED),
+                force_refresh=refresh_flag,
             )
             self.send_json(status_payload)
             return

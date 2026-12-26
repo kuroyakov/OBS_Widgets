@@ -649,6 +649,42 @@ def _validate_install_import_only(install_dir: str, python_exe: str) -> tuple[bo
         return False, f"import_check_error ({type(exc).__name__})"
 
 
+def _cleanup_stale_temp_runtimes(
+    current_temp_dir: str = "",
+    *,
+    temp_root: str | None = None,
+    max_age_sec: float = 3600.0,
+) -> list[str]:
+    """過去のヘルパー実行で残った古い一時ランタイム複製ディレクトリを掃除する。"""
+    root = tempfile.gettempdir() if temp_root is None else temp_root
+    if not root or not os.path.isdir(root):
+        return []
+    current_real = os.path.normcase(os.path.realpath(current_temp_dir)) if current_temp_dir else ""
+    now_ts = time.time()
+    removed: list[str] = []
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.startswith("obs_widgets_updater_rt_"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            entry_real = os.path.normcase(os.path.realpath(entry.path))
+            if current_real and entry_real == current_real:
+                continue
+            age = now_ts - entry.stat(follow_symlinks=False).st_mtime
+            if age < max_age_sec:
+                continue
+            _remove_tree_safe(entry.path)
+            removed.append(entry.name)
+        except OSError:
+            continue
+    return removed
+
+
 def _cleanup_staging_and_temp(staging_dir: str, temp_runtime_dir: str, job_file_path: str = "") -> None:
     if staging_dir:
         try:
@@ -667,6 +703,7 @@ def _cleanup_staging_and_temp(staging_dir: str, temp_runtime_dir: str, job_file_
             _remove_tree_safe(temp_runtime_dir)
         except OSError:
             pass
+    _cleanup_stale_temp_runtimes(temp_runtime_dir)
 
 
 def _should_restart_server(owner_pid: object, is_alive_fn: Callable[[object], bool]) -> bool:
