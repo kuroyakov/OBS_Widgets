@@ -398,6 +398,37 @@ class TestUpdaterApplyHelper(unittest.TestCase):
             self.assertEqual(server_version.resolve_app_version(install_dir), "1.3.1")
             self.assertTrue(os.path.isdir(backup_dir))
 
+    def test_rollback_safety_backup_failure_restarts_and_records_state(self):
+        # 監査Round1 medium (T4): create_backup失敗時に旧サーバー復帰・確定状態記録
+        with tempfile.TemporaryDirectory() as tmp:
+            install_dir = _create_mini_app(os.path.join(tmp, "obs-widgets"), "1.4.0")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            dirs = updater.resolve_updater_dirs(install_dir, data_dir)
+            backup_dir = os.path.join(dirs["backups_dir"], "v1.3.1_20261226T000000Z_abc")
+            _create_mini_app(os.path.join(backup_dir, "app"), "1.3.1")
+            job = {
+                "mode": "rollback", "tx_id": "rb_fail", "from_version": "1.4.0", "to_version": "1.3.1",
+                "install_dir": install_dir, "data_dir": data_dir, "updater_dir": dirs["updater_dir"],
+                "backups_dir": dirs["backups_dir"], "backup_dir": backup_dir,
+                "server_python_exe": sys.executable, "port": _find_free_port(),
+                "old_server_pid": None, "owner_pid": os.getpid(), "health_timeout_sec": 1.0,
+            }
+            started = []
+            with mock.patch.object(updater_apply, "create_backup", side_effect=OSError("disk full")):
+                result = updater_apply.run_rollback_job(
+                    job,
+                    start_server_fn=lambda j: started.append(j) or object(),
+                    health_check_fn=lambda *a, **k: (True, "ok"),
+                    is_alive_fn=lambda pid: True,
+                )
+            self.assertEqual(result["phase"], "rolled_back")
+            self.assertEqual(result["error_code"], "safety_backup_failed")
+            self.assertEqual(len(started), 1)
+            self.assertEqual(server_version.resolve_app_version(install_dir), "1.4.0")
+            state = updater.read_updater_state(dirs["updater_dir"])
+            self.assertEqual(state["phase"], "rolled_back")
+
     def test_lock_wait_timeout_leaves_install_dir_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
             install_dir = _create_mini_app(os.path.join(tmp, "obs-widgets"), "1.3.1")

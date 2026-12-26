@@ -607,6 +607,28 @@ class TestUpdaterCore(unittest.TestCase):
             self.assertFalse(updater.is_update_lock_active(dirs["updater_dir"]))
             self.assertNotIn(dirs["updater_dir"], updater._PREPARING_PROGRESS)
 
+    def test_spawn_failure_restores_prior_state_and_removes_job(self):
+        # 監査Round1 medium (T2): spawner失敗時にapplying残置・誤復旧を防ぐ
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.4.0")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            dirs = updater.resolve_updater_dirs(base, data_dir)
+            updater.write_updater_state(dirs["updater_dir"], {"phase": "rolled_back", "backup_dir": "/keep"})
+            backup_dir = os.path.join(dirs["backups_dir"], "v1.3.1_20261226T000000Z_abc")
+            _make_package_dir(os.path.join(backup_dir, "app"), "1.3.1")
+            with open(os.path.join(backup_dir, "backup_meta.json"), "w", encoding="utf-8") as fh:
+                json.dump({"from_version": "1.3.1", "to_version": "1.4.0", "created_epoch": 1000.0}, fh)
+            def boom(**kwargs):
+                raise OSError("spawn blocked")
+            with self.assertRaises(OSError):
+                updater.prepare_and_launch_rollback(port=8080, base_dir=base, data_dir=data_dir, spawn_fn=boom)
+            after = updater.read_updater_state(dirs["updater_dir"])
+            self.assertEqual(after["phase"], "rolled_back")
+            self.assertEqual(after["backup_dir"], "/keep")
+            self.assertEqual([n for n in os.listdir(dirs["updater_dir"]) if n.startswith("job_")], [])
+            self.assertFalse(updater.is_update_lock_active(dirs["updater_dir"]))
+
     def test_release_check_cache_ttl_bypass_and_no_error_caching(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")

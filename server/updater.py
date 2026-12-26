@@ -1436,6 +1436,19 @@ def read_updater_state(updater_dir: str) -> dict[str, Any] | None:
         return None
 
 
+def _restore_state_snapshot(updater_dir: str, snapshot: dict[str, Any] | None) -> None:
+    """spawn失敗時にapplying書込前のstate.jsonへ戻す（未存在なら削除）(T2)。"""
+    state_path = os.path.join(_norm_abs(updater_dir), STATE_FILENAME)
+    try:
+        if snapshot is None:
+            if os.path.isfile(state_path) and not os.path.islink(state_path):
+                os.remove(state_path)
+        else:
+            write_updater_state(updater_dir, dict(snapshot))
+    except OSError:
+        pass
+
+
 def get_corrupt_state_notice(updater_dir: str) -> dict[str, str] | None:
     norm_dir = _norm_abs(updater_dir)
     with _UPDATER_LOCK:
@@ -2091,6 +2104,9 @@ def prepare_and_launch_update(
     temp_runtime_dir = ""
     staging_dir = ""
     helper_spawned = False
+    job_file_path = ""
+    state_snapshot: dict[str, Any] | None = None
+    state_snapshot_taken = False
     try:
         def _on_progress(subphase: str, message: str) -> None:
             with _UPDATER_LOCK:
@@ -2157,6 +2173,8 @@ def prepare_and_launch_update(
         }
         _atomic_write_json(job_file_path, job_payload, mode=0o600)
 
+        state_snapshot = read_updater_state(dirs["updater_dir"])
+        state_snapshot_taken = True
         write_updater_state(
             dirs["updater_dir"],
             {
@@ -2230,6 +2248,13 @@ def prepare_and_launch_update(
                     _remove_tree_safe(temp_runtime_dir)
                 except OSError:
                     pass
+            if state_snapshot_taken:
+                _restore_state_snapshot(dirs["updater_dir"], state_snapshot)
+            if job_file_path:
+                try:
+                    os.remove(job_file_path)
+                except OSError:
+                    pass
             release_update_lock(dirs["updater_dir"], expected_pid=os.getpid())
         raise
     finally:
@@ -2258,6 +2283,9 @@ def prepare_and_launch_rollback(
     acquire_update_lock(dirs["updater_dir"], pid=os.getpid(), role="server", to_version=backup["from_version"])
     temp_runtime_dir = ""
     helper_spawned = False
+    job_file_path = ""
+    state_snapshot: dict[str, Any] | None = None
+    state_snapshot_taken = False
     try:
         requires_bundled_python = (sys.platform == "win32" or platform == "win32") and os.path.isfile(
             os.path.join(norm_base, "python", "pythonw.exe")
@@ -2298,6 +2326,8 @@ def prepare_and_launch_rollback(
         }
         _atomic_write_json(job_file_path, job_payload, mode=0o600)
 
+        state_snapshot = read_updater_state(dirs["updater_dir"])
+        state_snapshot_taken = True
         write_updater_state(
             dirs["updater_dir"],
             {
@@ -2357,6 +2387,13 @@ def prepare_and_launch_rollback(
             if temp_runtime_dir:
                 try:
                     _remove_tree_safe(temp_runtime_dir)
+                except OSError:
+                    pass
+            if state_snapshot_taken:
+                _restore_state_snapshot(dirs["updater_dir"], state_snapshot)
+            if job_file_path:
+                try:
+                    os.remove(job_file_path)
                 except OSError:
                     pass
             release_update_lock(dirs["updater_dir"], expected_pid=os.getpid())

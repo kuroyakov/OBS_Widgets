@@ -1100,14 +1100,37 @@ def run_rollback_job(
             for name in os.listdir(install_dir)
             if name in KNOWN_MANAGED_TOP_ENTRIES and name not in PROTECTED_NEVER_TOUCH_ENTRIES
         )
-        safety_dir, _ = create_backup(
-            install_dir,
-            data_dir,
-            safety_root,
-            from_version=from_version,
-            to_version=target_version,
-            managed_entries=frozenset(current_managed_entries),
-        )
+        try:
+            safety_dir, _ = create_backup(
+                install_dir,
+                data_dir,
+                safety_root,
+                from_version=from_version,
+                to_version=target_version,
+                managed_entries=frozenset(current_managed_entries),
+            )
+        except Exception as exc:
+            # 退避失敗時は現行版未変更のため旧サーバーを再起動し確定結果を記録する (T4)
+            restart_ok = True
+            if _should_restart_server(owner_pid, is_alive_fn):
+                try:
+                    orig_proc = start_server_fn(job)
+                    restart_ok, _ = health_check_fn(port, from_version, proc=orig_proc, timeout_sec=health_timeout)
+                except Exception:
+                    restart_ok = False
+            final_state = {
+                **base_state,
+                "phase": "rolled_back" if restart_ok else "rollback_failed",
+                "subphase": "done" if restart_ok else "failed",
+                "error_code": "safety_backup_failed",
+                "error_message": f"退避バックアップ作成に失敗したためロールバックを中止し現行版（v{from_version}）を維持しました: {type(exc).__name__}",
+                "backup_dir": backup_dir,
+            }
+            if not restart_ok:
+                final_state["recovery_instructions"] = f"OBS を終了後に {backup_dir}/app の内容を {install_dir} へ手動コピーしてください。"
+            _write_state(updater_dir, final_state)
+            _cleanup_staging_and_temp("", temp_runtime_dir, job_file_path)
+            return final_state
 
         rb_proc = None
         try:
