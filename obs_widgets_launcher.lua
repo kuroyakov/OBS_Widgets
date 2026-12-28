@@ -1564,15 +1564,31 @@ local function apply_config_update_info(body)
     end
 end
 
+local function handle_update_check_failure()
+    state.update_checking = false
+    local info = state.update_info
+    info.last_check_ts = os.time()
+    -- T2: 既に「更新あり」を保持している状態での一時失敗は既存表示を上書き消失させない
+    if info.update_available and info.latest_version then
+        log_warn("更新確認で一時エラーが発生しましたが、既存の更新通知を維持します。")
+    else
+        info.status = "error"
+        log_warn("更新確認に失敗しました。時間をおいて再確認してください。")
+    end
+end
+
 local function apply_updater_status_response(body)
     if type(body) ~= "string" or body == "" then
+        handle_update_check_failure()
         return "error"
     end
     local trimmed = trim(body)
     if trimmed:sub(1, 1) ~= "{" or trimmed:sub(-1) ~= "}" then
+        handle_update_check_failure()
         return "error"
     end
     if trimmed:find('"status"%s*:%s*"ok"') == nil then
+        handle_update_check_failure()
         return "error"
     end
 
@@ -1649,20 +1665,10 @@ local function apply_updater_status_response(body)
     end
 
     state.update_checking = false
-    return "unfetched"
-end
-
-local function handle_update_check_failure()
-    state.update_checking = false
-    local info = state.update_info
-    info.last_check_ts = os.time()
-    -- T2: 既に「更新あり」を保持している状態での一時失敗は既存表示を上書き消失させない
-    if info.update_available and info.latest_version then
-        log_warn("更新確認で一時エラーが発生しましたが、既存の更新通知を維持します。")
-    else
-        info.status = "error"
-        log_warn("更新確認に失敗しました。時間をおいて再確認してください。")
+    if info.status == "checking" then
+        info.status = "unknown"
     end
+    return "unfetched"
 end
 
 local function is_self_update_disabled_locally()
@@ -1682,13 +1688,15 @@ local function is_self_update_disabled_locally()
     return false
 end
 
-local function fetch_updater_status(port, async_check, force_refresh)
+local function fetch_updater_status(port, check_mode, force_refresh)
     local path = "/api/updater/status"
-    if async_check then
+    if check_mode == "async" or check_mode == true then
         path = "/api/updater/status?check=async"
         if force_refresh then
             path = path .. "&refresh=1"
         end
+    elseif check_mode == "poll" then
+        path = "/api/updater/status?check=poll"
     end
     local ok, code, body, err = http_request("GET", port, path, { Connection = "close" }, nil)
     if not ok then
@@ -1718,7 +1726,7 @@ local function start_update_poll_timer(port, ugen)
         end
 
         attempts = attempts + 1
-        local ok, outcome = fetch_updater_status(port, false, false)
+        local ok, outcome = fetch_updater_status(port, "poll", false)
         if not ok then
             remove_managed_timer(poll_cb)
             if state.update_poll_timer == poll_cb then
@@ -1764,7 +1772,7 @@ local function request_async_update_check(force_refresh)
         state.update_info.status = "checking"
     end
 
-    local ok, outcome = fetch_updater_status(port, true, force_refresh == true)
+    local ok, outcome = fetch_updater_status(port, "async", force_refresh == true)
     if not ok then
         handle_update_check_failure()
         return false
@@ -1880,7 +1888,11 @@ local function refresh_update_status_on_properties_open()
     if state.unloaded or not is_supported_platform() or state.busy then
         return
     end
-    local ok, outcome = fetch_updater_status(state.active_port, false, false)
+    local mode = state.update_checking and "poll" or false
+    local ok, outcome = fetch_updater_status(state.active_port, mode, false)
+    if ok and outcome ~= "in_progress" then
+        stop_update_poll_timer()
+    end
     if ok and outcome == "unfetched" and not is_self_update_disabled_locally() and not state.update_checking then
         request_async_update_check(false)
     elseif ok and outcome == "in_progress" and not state.update_poll_timer then
@@ -2219,9 +2231,12 @@ local function on_check_update_clicked(props, _prop)
     end
 
     if state.update_checking then
-        local ok = fetch_updater_status(state.active_port, false, false)
+        local ok, outcome = fetch_updater_status(state.active_port, "poll", false)
         if not ok then
+            stop_update_poll_timer()
             handle_update_check_failure()
+        elseif outcome ~= "in_progress" then
+            stop_update_poll_timer()
         end
     else
         request_async_update_check(true)

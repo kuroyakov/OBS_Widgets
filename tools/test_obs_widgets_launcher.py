@@ -633,6 +633,26 @@ class TestObsWidgetsLauncherLifecycleAndGuards(unittest.TestCase):
         fail_body = _extract_lua_function_body(self.source, "handle_update_check_failure")
         self.assertIn("if info.update_available and info.latest_version then", fail_body)
 
+    def test_update_display_unfetched_resets_checking_and_uses_poll_mode(self):
+        """medium2 / low2 回帰: unfetched 応答時に checking 固着せず、ポーリングは ?check=poll を使うこと。"""
+        apply_body = _extract_lua_function_body(self.source, "apply_updater_status_response")
+        self.assertIn('if info.status == "checking" then', apply_body)
+        self.assertIn('info.status = "unknown"', apply_body)
+        self.assertIn("handle_update_check_failure()", apply_body)
+
+        fetch_body = _extract_lua_function_body(self.source, "fetch_updater_status")
+        self.assertIn('elseif check_mode == "poll" then', fetch_body)
+        self.assertIn("/api/updater/status?check=poll", fetch_body)
+
+        poll_body = _extract_lua_function_body(self.source, "start_update_poll_timer")
+        self.assertIn('fetch_updater_status(port, "poll", false)', poll_body)
+
+        btn_body = _extract_lua_function_body(self.source, "on_check_update_clicked")
+        self.assertIn('fetch_updater_status(state.active_port, "poll", false)', btn_body)
+
+        props_refresh_body = _extract_lua_function_body(self.source, "refresh_update_status_on_properties_open")
+        self.assertIn('state.update_checking and "poll" or false', props_refresh_body)
+
 
 class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
     """Lua ランチャーが依存する HTTP エンドポイント契約と curl 通信形式の実測検証。"""
@@ -1015,11 +1035,17 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
     @staticmethod
     def _lua_apply_updater_status(info: dict, body: str) -> str:
         """obs_widgets_launcher.lua の apply_updater_status_response を忠実に再現する。"""
+        def _fail() -> str:
+            info["update_checking"] = False
+            if not (info.get("update_available") and info.get("latest_version")):
+                info["status"] = "error"
+            return "error"
+
         trimmed = body.strip()
         if not (trimmed.startswith("{") and trimmed.endswith("}")):
-            return "error"
+            return _fail()
         if not re.search(r'"status"\s*:\s*"ok"', trimmed):
-            return "error"
+            return _fail()
 
         def _extract_str(key: str):
             m = re.search(rf'"{re.escape(key)}"\s*:\s*"([^"]*)"', trimmed)
@@ -1062,10 +1088,7 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
             return "in_progress"
 
         if has_check_error:
-            info["update_checking"] = False
-            if not (info.get("update_available") and info.get("latest_version")):
-                info["status"] = "error"
-            return "error"
+            return _fail()
 
         if has_release:
             info["update_checking"] = False
@@ -1082,6 +1105,8 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
             return "done"
 
         info["update_checking"] = False
+        if info.get("status") == "checking":
+            info["status"] = "unknown"
         return "unfetched"
 
     def _run_lua_style_curl_get(self, curl_bin: str, port: int, path: str):
@@ -1157,6 +1182,15 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
                 "release": None,
                 "check_error": {"error": "network timeout", "code": "network_error", "transient": True},
             },
+            "/api/updater/status?step=unfetched": {
+                "status": "ok",
+                "current_version": "1.3.1",
+                "install_mode": "package",
+                "self_update_supported": True,
+                "check_in_progress": False,
+                "release": None,
+                "check_error": None,
+            },
             "/api/updater/status?step=latest": {
                 "status": "ok",
                 "current_version": "1.4.0",
@@ -1204,11 +1238,26 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
             self.assertTrue(pkg_info["update_checking"])
             self.assertEqual(pkg_info["status"], "checking")
 
+            # medium2: checking 中に unfetched 応答を受けても checking 固着せず unknown へ復帰する
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=unfetched")
+            self.assertTrue(ok)
+            self.assertEqual(code, 200)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "unfetched")
+            self.assertFalse(pkg_info["update_checking"])
+            self.assertEqual(pkg_info["status"], "unknown")
+
             ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=update")
             self.assertTrue(ok)
             self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "done")
             self.assertTrue(pkg_info["update_available"])
             self.assertEqual(pkg_info["latest_version"], "1.4.0")
+            self.assertEqual(pkg_info["status"], "update_available")
+
+            # 既に update_available の状態で unfetched が返っても既存表示を保持する
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=unfetched")
+            self.assertTrue(ok)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "unfetched")
+            self.assertFalse(pkg_info["update_checking"])
             self.assertEqual(pkg_info["status"], "update_available")
 
             # T2: 一時エラーでも既存の「更新あり」状態を保持
