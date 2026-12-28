@@ -50,6 +50,12 @@ local STARTUP_POLL_MAX_ATTEMPTS = 30 -- 最大 15 秒
 local SHUTDOWN_POLL_INTERVAL_MS = 300
 local SHUTDOWN_POLL_MAX_ATTEMPTS = 15 -- 最大 4.5 秒
 local OPEN_ADMIN_DEBOUNCE_SEC = 1
+local CHECK_UPDATE_DEBOUNCE_SEC = 2
+local UPDATE_CHECK_INTERVAL_SEC = 6 * 3600 -- 6 時間ごと
+local UPDATE_PERIODIC_TICK_MS = 60 * 1000 -- 1 分ごとに経過時間を判定
+local UPDATE_POLL_INTERVAL_MS = 1000
+local UPDATE_POLL_MAX_ATTEMPTS = 25 -- 最大 25 秒（サーバー側 20 秒タイムアウトを包含）
+local PACKAGE_MARKER_MAX_BYTES = 16 * 1024
 
 local WINHTTP_MAX_RESPONSE_BYTES = 256 * 1024
 
@@ -61,11 +67,26 @@ local state = {
     busy = false,
     busy_reason = "",
     generation = 0,
+    update_gen = 0,
+    update_checking = false,
     unloaded = false,
     frontend_cb_registered = false,
     shutting_down_on_exit = false,
     last_open_admin_ts = 0,
+    last_check_update_ts = 0,
     active_timers = {},
+    update_poll_timer = nil,
+    update_periodic_timer = nil,
+    update_info = {
+        current_version = nil,
+        install_mode = nil,
+        self_update_supported = nil,
+        latest_version = nil,
+        update_available = false,
+        status = "unknown",
+        last_check_ts = 0,
+        notified_version = nil,
+    },
     server_pid = nil,
     win_ffi_ready = false,
     win_ffi_init_attempted = false,
@@ -278,6 +299,11 @@ local function bump_generation()
     return state.generation
 end
 
+local function bump_update_generation()
+    state.update_gen = state.update_gen + 1
+    return state.update_gen
+end
+
 local function clear_all_timers()
     if obs and obs.timer_remove then
         for cb, _ in pairs(state.active_timers) do
@@ -287,6 +313,8 @@ local function clear_all_timers()
     else
         state.active_timers = {}
     end
+    state.update_poll_timer = nil
+    state.update_periodic_timer = nil
 end
 
 local function add_managed_timer(cb, interval_ms)
@@ -1410,12 +1438,463 @@ local function is_obs_widgets_config_response(body, expected_port)
     return has_obs_ws_port and has_enabled_widgets
 end
 
+local function sanitize_semver(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    if raw:match("^%d+%.%d+%.%d+$") then
+        return raw
+    end
+    return nil
+end
+
+local function sanitize_install_mode(raw)
+    if raw == "dev" or raw == "package" or raw == "source" then
+        return raw
+    end
+    return nil
+end
+
+local function extract_json_string(body, key)
+    if type(body) ~= "string" or type(key) ~= "string" then
+        return nil
+    end
+    return body:match('"' .. key .. '"%s*:%s*"([^"]*)"')
+end
+
+local function extract_json_bool(body, key)
+    if type(body) ~= "string" or type(key) ~= "string" then
+        return nil
+    end
+    local val = body:match('"' .. key .. '"%s*:%s*(true)') or body:match('"' .. key .. '"%s*:%s*(false)')
+    if val == "true" then
+        return true
+    elseif val == "false" then
+        return false
+    end
+    return nil
+end
+
+local function read_package_marker_version(base_dir)
+    if not base_dir or base_dir == "" then
+        return nil
+    end
+    -- .git 存在時は server/version.py と整合させマーカー値を使わない
+    if has_git_marker(base_dir) or not has_package_marker(base_dir) then
+        return nil
+    end
+    local marker_path = join_path(base_dir, PACKAGE_MARKER_FILENAME)
+    local ok, content = pcall(function()
+        local f = io.open(marker_path, "rb")
+        if not f then
+            return nil
+        end
+        local data = f:read(PACKAGE_MARKER_MAX_BYTES)
+        f:close()
+        return data
+    end)
+    if not ok or type(content) ~= "string" or content == "" then
+        return nil
+    end
+    return sanitize_semver(extract_json_string(content, "version"))
+end
+
+local function detect_local_install_info(base_dir)
+    if has_git_marker(base_dir) then
+        return {
+            install_mode = "dev",
+            self_update_supported = false,
+            current_version = nil,
+        }
+    end
+    if has_package_marker(base_dir) then
+        return {
+            install_mode = "package",
+            self_update_supported = true,
+            current_version = read_package_marker_version(base_dir),
+        }
+    end
+    return {
+        install_mode = "source",
+        self_update_supported = false,
+        current_version = nil,
+    }
+end
+
+local function stop_update_poll_timer()
+    if state.update_poll_timer then
+        remove_managed_timer(state.update_poll_timer)
+        state.update_poll_timer = nil
+    end
+end
+
+local function reset_update_info()
+    stop_update_poll_timer()
+    bump_update_generation()
+    state.update_checking = false
+    local local_info = detect_local_install_info(get_base_dir())
+    state.update_info = {
+        current_version = local_info.current_version,
+        install_mode = local_info.install_mode,
+        self_update_supported = local_info.self_update_supported,
+        latest_version = nil,
+        update_available = false,
+        status = "unknown",
+        last_check_ts = 0,
+        notified_version = nil,
+    }
+end
+
+local function apply_config_update_info(body)
+    if type(body) ~= "string" or body == "" then
+        return
+    end
+    local info = state.update_info
+    local ver = sanitize_semver(extract_json_string(body, "app_version"))
+    if ver then
+        info.current_version = ver
+    end
+    local mode = sanitize_install_mode(extract_json_string(body, "install_mode"))
+    if mode then
+        info.install_mode = mode
+    end
+    local supported = extract_json_bool(body, "self_update_supported")
+    if supported ~= nil then
+        info.self_update_supported = supported
+    end
+end
+
+local function apply_updater_status_response(body)
+    if type(body) ~= "string" or body == "" then
+        return "error"
+    end
+    local trimmed = trim(body)
+    if trimmed:sub(1, 1) ~= "{" or trimmed:sub(-1) ~= "}" then
+        return "error"
+    end
+    if trimmed:find('"status"%s*:%s*"ok"') == nil then
+        return "error"
+    end
+
+    local info = state.update_info
+    local ver = sanitize_semver(extract_json_string(trimmed, "current_version"))
+    if ver then
+        info.current_version = ver
+    end
+    local mode = sanitize_install_mode(extract_json_string(trimmed, "install_mode"))
+    if mode then
+        info.install_mode = mode
+    end
+    local supported = extract_json_bool(trimmed, "self_update_supported")
+    if supported ~= nil then
+        info.self_update_supported = supported
+    end
+
+    if info.self_update_supported == false or info.install_mode == "dev" or info.install_mode == "source" then
+        state.update_checking = false
+        info.update_available = false
+        info.latest_version = nil
+        info.status = "disabled"
+        return "disabled"
+    end
+
+    local in_progress = extract_json_bool(trimmed, "check_in_progress") == true
+    local has_release = trimmed:find('"release"%s*:%s*{') ~= nil
+    local has_check_error = trimmed:find('"check_error"%s*:%s*{') ~= nil
+
+    if in_progress then
+        state.update_checking = true
+        if not (info.update_available and info.latest_version) then
+            info.status = "checking"
+        end
+        return "in_progress"
+    end
+
+    if has_check_error then
+        state.update_checking = false
+        info.last_check_ts = os.time()
+        -- T2: 既に「更新あり」を保持している状態での一時失敗は既存表示を上書き消失させない
+        if info.update_available and info.latest_version then
+            log_warn("更新確認で一時エラーが発生しましたが、既存の更新通知を維持します。")
+        else
+            info.status = "error"
+            log_warn("更新確認に失敗しました。時間をおいて再確認してください。")
+        end
+        return "error"
+    end
+
+    if has_release then
+        state.update_checking = false
+        info.last_check_ts = os.time()
+        local latest_ver = sanitize_semver(extract_json_string(trimmed, "latest_version"))
+        local update_avail = extract_json_bool(trimmed, "update_available") == true
+        if update_avail and latest_ver then
+            info.latest_version = latest_ver
+            info.update_available = true
+            info.status = "update_available"
+            if info.notified_version ~= latest_ver then
+                info.notified_version = latest_ver
+                log_info(string.format(
+                    "新しいバージョン v%s が利用可能です（現在: %s）。管理画面から更新できます。",
+                    latest_ver,
+                    info.current_version and ("v" .. info.current_version) or "確認待ち"
+                ))
+            end
+        else
+            info.latest_version = latest_ver
+            info.update_available = false
+            info.status = "up_to_date"
+        end
+        return "done"
+    end
+
+    state.update_checking = false
+    return "unfetched"
+end
+
+local function handle_update_check_failure()
+    state.update_checking = false
+    local info = state.update_info
+    info.last_check_ts = os.time()
+    -- T2: 既に「更新あり」を保持している状態での一時失敗は既存表示を上書き消失させない
+    if info.update_available and info.latest_version then
+        log_warn("更新確認で一時エラーが発生しましたが、既存の更新通知を維持します。")
+    else
+        info.status = "error"
+        log_warn("更新確認に失敗しました。時間をおいて再確認してください。")
+    end
+end
+
+local function is_self_update_disabled_locally()
+    local info = state.update_info
+    if info.install_mode == "dev" or info.install_mode == "source" or info.self_update_supported == false then
+        return true
+    end
+    if info.install_mode == nil then
+        local local_info = detect_local_install_info(get_base_dir())
+        info.install_mode = local_info.install_mode
+        info.self_update_supported = local_info.self_update_supported
+        if not info.current_version and local_info.current_version then
+            info.current_version = local_info.current_version
+        end
+        return not local_info.self_update_supported
+    end
+    return false
+end
+
+local function fetch_updater_status(port, async_check, force_refresh)
+    local path = "/api/updater/status"
+    if async_check then
+        path = "/api/updater/status?check=async"
+        if force_refresh then
+            path = path .. "&refresh=1"
+        end
+    end
+    local ok, code, body, err = http_request("GET", port, path, { Connection = "close" }, nil)
+    if not ok then
+        return false, "http_error", err
+    end
+    if code ~= 200 then
+        return false, "http_status", string.format("HTTP %s", tostring(code))
+    end
+    local outcome = apply_updater_status_response(body)
+    return true, outcome, nil
+end
+
+local function start_update_poll_timer(port, ugen)
+    stop_update_poll_timer()
+    if state.unloaded or ugen ~= state.update_gen or port ~= state.active_port then
+        return
+    end
+    local attempts = 0
+    local poll_cb
+    poll_cb = function()
+        if state.unloaded or ugen ~= state.update_gen or port ~= state.active_port then
+            remove_managed_timer(poll_cb)
+            if state.update_poll_timer == poll_cb then
+                state.update_poll_timer = nil
+            end
+            return
+        end
+
+        attempts = attempts + 1
+        local ok, outcome = fetch_updater_status(port, false, false)
+        if not ok then
+            remove_managed_timer(poll_cb)
+            if state.update_poll_timer == poll_cb then
+                state.update_poll_timer = nil
+            end
+            handle_update_check_failure()
+            return
+        end
+
+        if outcome ~= "in_progress" then
+            remove_managed_timer(poll_cb)
+            if state.update_poll_timer == poll_cb then
+                state.update_poll_timer = nil
+            end
+            return
+        end
+
+        if attempts >= UPDATE_POLL_MAX_ATTEMPTS then
+            remove_managed_timer(poll_cb)
+            if state.update_poll_timer == poll_cb then
+                state.update_poll_timer = nil
+            end
+            handle_update_check_failure()
+        end
+    end
+
+    state.update_poll_timer = poll_cb
+    add_managed_timer(poll_cb, UPDATE_POLL_INTERVAL_MS)
+end
+
+local function request_async_update_check(force_refresh)
+    if state.unloaded or not is_supported_platform() or state.busy then
+        return false
+    end
+    if is_self_update_disabled_locally() then
+        return false
+    end
+
+    local port = state.active_port
+    local ugen = bump_update_generation()
+    state.update_checking = true
+    if not (state.update_info.update_available and state.update_info.latest_version) then
+        state.update_info.status = "checking"
+    end
+
+    local ok, outcome = fetch_updater_status(port, true, force_refresh == true)
+    if not ok then
+        handle_update_check_failure()
+        return false
+    end
+    if outcome == "in_progress" then
+        start_update_poll_timer(port, ugen)
+    end
+    return true
+end
+
+local function on_server_ready_for_update_check()
+    if state.unloaded or not is_supported_platform() then
+        return
+    end
+    if is_self_update_disabled_locally() then
+        return
+    end
+    request_async_update_check(false)
+end
+
+local function start_periodic_update_timer()
+    if state.update_periodic_timer then
+        remove_managed_timer(state.update_periodic_timer)
+        state.update_periodic_timer = nil
+    end
+    if state.unloaded or not is_supported_platform() then
+        return
+    end
+    local tick_cb
+    tick_cb = function()
+        if state.unloaded or not is_supported_platform() then
+            remove_managed_timer(tick_cb)
+            if state.update_periodic_timer == tick_cb then
+                state.update_periodic_timer = nil
+            end
+            return
+        end
+        if state.busy or state.update_checking then
+            return
+        end
+        if is_self_update_disabled_locally() then
+            return
+        end
+        local now = os.time()
+        if state.update_info.last_check_ts == 0 or (now - state.update_info.last_check_ts) >= UPDATE_CHECK_INTERVAL_SEC then
+            request_async_update_check(false)
+        end
+    end
+    state.update_periodic_timer = tick_cb
+    add_managed_timer(tick_cb, UPDATE_PERIODIC_TICK_MS)
+end
+
+local function format_update_status_text()
+    if not is_supported_platform() then
+        return "現在バージョン: 非対応 OS（Windows / macOS のみ対応）"
+    end
+    local info = state.update_info
+    local mode = info.install_mode
+    local ver = info.current_version
+    if mode == nil then
+        local local_info = detect_local_install_info(get_base_dir())
+        mode = local_info.install_mode
+        if not ver then
+            ver = local_info.current_version
+        end
+    end
+    local ver_str = ver and ("v" .. ver) or "確認待ち"
+
+    if mode == "dev" then
+        return string.format("現在バージョン: %s（開発環境 / 自己更新無効）", ver_str)
+    end
+    if mode == "source" or info.self_update_supported == false then
+        return string.format("現在バージョン: %s（配布パッケージ以外 / 自己更新無効）", ver_str)
+    end
+    if info.update_available and info.latest_version then
+        return string.format(
+            "現在バージョン: %s → 新しいバージョン v%s があります（管理画面から更新できます）",
+            ver_str,
+            info.latest_version
+        )
+    end
+    if state.update_checking or info.status == "checking" then
+        return string.format("現在バージョン: %s（更新を確認中...）", ver_str)
+    end
+    if info.status == "up_to_date" then
+        return string.format("現在バージョン: %s（最新です）", ver_str)
+    end
+    if info.status == "error" then
+        return string.format("現在バージョン: %s（更新確認に失敗しました。時間をおいて再確認してください）", ver_str)
+    end
+    return string.format("現在バージョン: %s（更新未確認）", ver_str)
+end
+
+local function apply_update_status_property(prop)
+    if not (prop and obs) then
+        return
+    end
+    if obs.obs_property_set_description then
+        obs.obs_property_set_description(prop, format_update_status_text())
+    end
+    if obs.obs_property_text_set_info_type then
+        local info_type = obs.OBS_TEXT_INFO_NORMAL
+        if state.update_info.update_available and state.update_info.latest_version and obs.OBS_TEXT_INFO_WARNING then
+            info_type = obs.OBS_TEXT_INFO_WARNING
+        end
+        if info_type ~= nil then
+            pcall(obs.obs_property_text_set_info_type, prop, info_type)
+        end
+    end
+end
+
+local function refresh_update_status_on_properties_open()
+    if state.unloaded or not is_supported_platform() or state.busy then
+        return
+    end
+    local ok, outcome = fetch_updater_status(state.active_port, false, false)
+    if ok and outcome == "unfetched" and not is_self_update_disabled_locally() and not state.update_checking then
+        request_async_update_check(false)
+    elseif ok and outcome == "in_progress" and not state.update_poll_timer then
+        start_update_poll_timer(state.active_port, state.update_gen)
+    end
+end
+
 local function check_server_health(port)
     local ok, code, body, err = http_request("GET", port, "/api/config", { Connection = "close" }, nil)
     if not ok then
         return "down", err
     end
     if code == 200 and is_obs_widgets_config_response(body, port) then
+        apply_config_update_info(body)
         return "running", nil
     end
     return "conflict", string.format("HTTP %s（OBS_Widgets 以外の応答）", tostring(code))
@@ -1543,6 +2022,7 @@ local function start_server_and_wait(port, gen, on_complete)
             state.active_port = port
             release_busy(gen)
             log_info(string.format("サーバーが起動しました (http://localhost:%d/Admin/)", port))
+            on_server_ready_for_update_check()
             if on_complete then
                 on_complete(true)
             end
@@ -1652,6 +2132,7 @@ local function ensure_server_started_on_load()
     local status, detail = check_server_health(port)
     if status == "running" then
         log_info(string.format("既存の OBS_Widgets サーバーを検出しました (port=%d)。起動をスキップして再利用します。", port))
+        on_server_ready_for_update_check()
         return
     elseif status == "conflict" then
         log_error(string.format(
@@ -1710,6 +2191,48 @@ local function on_open_admin_clicked(_props, _prop)
     return false
 end
 
+local function on_check_update_clicked(props, _prop)
+    if state.unloaded then
+        return false
+    end
+    if not is_supported_platform() then
+        log_unsupported_platform_error()
+        return false
+    end
+    if state.busy then
+        log_info("[ERR-14] サーバー操作が進行中のため、完了後に更新を確認してください。")
+        return false
+    end
+    local now = os.time()
+    if now - state.last_check_update_ts < CHECK_UPDATE_DEBOUNCE_SEC then
+        log_info("[ERR-14] 更新確認操作の連打をスキップしました。")
+        return false
+    end
+    state.last_check_update_ts = now
+
+    if is_self_update_disabled_locally() then
+        log_info("開発環境または配布パッケージ以外の環境のため、自己更新チェックは無効です。")
+        if props and obs and obs.obs_properties_get then
+            apply_update_status_property(obs.obs_properties_get(props, "update_status"))
+        end
+        return true
+    end
+
+    if state.update_checking then
+        local ok = fetch_updater_status(state.active_port, false, false)
+        if not ok then
+            handle_update_check_failure()
+        end
+    else
+        request_async_update_check(true)
+    end
+
+    if props and obs and obs.obs_properties_get then
+        apply_update_status_property(obs.obs_properties_get(props, "update_status"))
+    end
+    return true
+end
+
 local function on_restart_clicked(_props, _prop)
     if state.unloaded then
         return false
@@ -1727,6 +2250,8 @@ local function on_restart_clicked(_props, _prop)
     state.busy_reason = "restart"
     local gen = bump_generation()
     clear_all_timers()
+    reset_update_info()
+    start_periodic_update_timer()
     log_info(string.format("サーバーを再起動します (port=%d)...", state.active_port))
     stop_then_start(state.active_port, state.active_port, gen, nil)
     return false
@@ -1767,6 +2292,8 @@ local function on_apply_port_clicked(_props, _prop)
         state.busy_reason = "start_same_port"
         local gen = bump_generation()
         clear_all_timers()
+        reset_update_info()
+        start_periodic_update_timer()
         start_server_and_wait(new_port, gen, nil)
         return false
     end
@@ -1782,6 +2309,9 @@ local function on_apply_port_clicked(_props, _prop)
     elseif target_status == "running" then
         log_info(string.format("変更先ポート %d で稼働中の既存 OBS_Widgets サーバーへ切り替えます。", new_port))
         state.active_port = new_port
+        reset_update_info()
+        check_server_health(new_port)
+        on_server_ready_for_update_check()
         log_port_change_guidance(new_port)
         return false
     end
@@ -1790,6 +2320,8 @@ local function on_apply_port_clicked(_props, _prop)
     state.busy_reason = "apply_port"
     local gen = bump_generation()
     clear_all_timers()
+    reset_update_info()
+    start_periodic_update_timer()
     log_info(string.format("ポートを %d -> %d へ変更してサーバーを再起動します...", state.active_port, new_port))
     stop_then_start(state.active_port, new_port, gen, function(started)
         if started then
@@ -1815,6 +2347,8 @@ local function on_frontend_event(event)
     end
     state.shutting_down_on_exit = true
     bump_generation()
+    bump_update_generation()
+    state.update_checking = false
     clear_all_timers()
 
     local port = state.active_port
@@ -1844,6 +2378,7 @@ OBS 起動時に OBS_Widgets サーバーを自動で起動し、OBS 終了時�
 ・ポート変更後は「ポート変更を適用」ボタンを押してください。
 ・ポートを変更した場合、既存の OBS ブラウザソース URL は自動更新されないため、各ソースのポート番号も新しい値へ変更してください。
 ・既定ポート (8080) 以外では Twitch / TwitCasting の OAuth リダイレクト URI の再設定が必要です（YouTube OAuth 認可は 8080 固定）。
+・公式配布パッケージ環境（Windows / macOS）では現在バージョンと更新の有無を表示します。更新の適用は「管理画面を開く」から行ってください（開発環境・配布パッケージ以外では自己更新無効）。
 ・Windows: 同梱 Python (<BASE_DIR>\python\pythonw.exe) を窓なしで起動します。
 ・macOS: python3 を自動探索し（/usr/bin/python3 は CLT 確認付きで後方フォールバック）、ログを data/logs/server.log へ出力します。
 ・Linux: Lua ランチャー非対応です（展開フォルダで python3 server.py を手動起動してください）。]]
@@ -1854,7 +2389,15 @@ function script_defaults(settings)
 end
 
 function script_properties()
+    refresh_update_status_on_properties_open()
     local props = obs.obs_properties_create()
+    local update_prop = obs.obs_properties_add_text(
+        props,
+        "update_status",
+        format_update_status_text(),
+        obs.OBS_TEXT_INFO
+    )
+    apply_update_status_property(update_prop)
     obs.obs_properties_add_int(
         props,
         "port",
@@ -1864,6 +2407,11 @@ function script_properties()
         1
     )
     obs.obs_properties_add_button(props, "btn_open_admin", "管理画面を開く", on_open_admin_clicked)
+    local check_btn = obs.obs_properties_add_button(props, "btn_check_update", "更新を確認", on_check_update_clicked)
+    if check_btn and obs.obs_property_set_enabled then
+        local enabled = is_supported_platform() and (not is_self_update_disabled_locally())
+        pcall(obs.obs_property_set_enabled, check_btn, enabled)
+    end
     obs.obs_properties_add_button(props, "btn_restart", "サーバーを再起動", on_restart_clicked)
     obs.obs_properties_add_button(props, "btn_apply_port", "ポート変更を適用", on_apply_port_clicked)
     return props
@@ -1896,6 +2444,7 @@ function script_load(settings)
         return
     end
     get_base_dir()
+    reset_update_info()
 
     local raw_port = (settings and obs and obs.obs_data_get_int) and obs.obs_data_get_int(settings, "port") or DEFAULT_PORT
     local valid_port, err = validate_port(raw_port)
@@ -1914,15 +2463,18 @@ function script_load(settings)
     end
 
     ensure_server_started_on_load()
+    start_periodic_update_timer()
 end
 
 function script_unload()
     -- 要件: script_unload ではサーバーを停止しない。タイマーとコールバックのみ確実に解除する。
     state.unloaded = true
     bump_generation()
+    bump_update_generation()
     clear_all_timers()
     state.busy = false
     state.busy_reason = ""
+    state.update_checking = false
 
     if state.frontend_cb_registered and obs.obs_frontend_remove_event_callback then
         pcall(obs.obs_frontend_remove_event_callback, on_frontend_event)

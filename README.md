@@ -64,6 +64,7 @@ Twitch / YouTube Live / ツイキャス配信のための OBS Studio 向けウ�
 2. **OBS Studio に Lua ランチャーを登録する（Windows / macOS）**
    - OBS Studio を開き、メニューの **「ツール」→「スクリプト」** から **「＋」** を押し、展開フォルダ直下の `obs_widgets_launcher.lua` を登録します（例: Windows で `C:\OBS_Widgets\obs-widgets\` へ展開した場合は `C:\OBS_Widgets\obs-widgets\obs_widgets_launcher.lua`、macOS で `~/OBS_Widgets/obs-widgets/` へ展開した場合は `~/OBS_Widgets/obs-widgets/obs_widgets_launcher.lua`）。
    - 登録すると OBS 起動時にローカルサーバーが自動起動（Windows は窓なし）し、OBS 終了時に自動停止します（macOS でも展開フォルダで `python3 server.py` を手動起動できます。**Linux は Lua ランチャー非対応のため、`obs_widgets_launcher.lua` は登録せず、展開フォルダで `python3 server.py` を手動起動してください**）。
+   - スクリプト画面には現在バージョンと更新状態（公式配布パッケージ版のみ起動時および 6 時間ごとに非同期チェック・手動「更新を確認」ボタン付き）が表示されます。新しいバージョンがある場合は「管理画面を開く」ボタンから管理画面を開いて更新を適用してください（競合防止のため Lua 画面からの直接適用は行いません。開発環境および配布パッケージ以外の環境では外部チェックを行わず自己更新無効と表示します）。
 3. **管理画面を開いて初期確認を行う**
    - スクリプト画面の **「管理画面を開く」** ボタン（またはブラウザで `http://localhost:8080/admin/`）を開き、ダッシュボードの「はじめてガイド」に沿って時計・お知らせバーの OBS ブラウザソース登録から始められます（OBS 連携・外部連携が必要な機能は「共通設定」「外部連携」タブから設定します）。
 

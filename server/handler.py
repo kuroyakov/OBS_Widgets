@@ -2271,17 +2271,21 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     "can_rollback": False,
                     "release": None,
                     "check_error": None,
+                    "check_in_progress": False,
                     "last_state": None,
                     "corrupt_state_warning": None,
                     "backups": [],
                 })
                 return
-            check_flag = query.get("check", [""])[0].strip().lower() in ("1", "true", "yes")
+            check_raw = query.get("check", [""])[0].strip().lower()
+            check_flag = check_raw in ("1", "true", "yes")
+            async_check_flag = check_raw == "async"
             refresh_flag = query.get("refresh", [""])[0].strip().lower() in ("1", "true", "yes")
             status_payload = get_updater_status(
                 base_dir=BASE_DIR,
                 data_dir=DATA_DIR,
                 check_remote=bool(check_flag and SELF_UPDATE_SUPPORTED),
+                async_check=bool(async_check_flag and SELF_UPDATE_SUPPORTED),
                 force_refresh=refresh_flag,
             )
             self.send_json(status_payload)
