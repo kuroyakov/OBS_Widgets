@@ -690,7 +690,8 @@ DEFAULT_COMMENT_VIEWER_SETTINGS = {
     "read_alerts": True,
     "translate_enabled": True,
     "max_comments": 8,
-    "hide_after_sec": 0       # 0 = 消さない（常時表示）、正数の場合は秒数後にフェードアウト
+    "hide_after_sec": 0,      # 0 = 消さない（常時表示）、正数の場合は秒数後にフェードアウト
+    "hide_emote_only": False, # True = スタンプ(エモート)のみのコメントを通常オーバーレイで非表示
 }
 
 
@@ -1619,6 +1620,8 @@ def _load_twitch_config_uncached_with_meta():
                 if "viewer_settings" in loaded and isinstance(loaded["viewer_settings"], dict):
                     merged_vs = DEFAULT_COMMENT_VIEWER_SETTINGS.copy()
                     merged_vs.update(loaded["viewer_settings"])
+                    # T3/T4: hide_emote_only は厳密な bool のみ受け入れ、非 bool 破損値は安全側 False へ正規化
+                    merged_vs["hide_emote_only"] = (merged_vs.get("hide_emote_only") is True)
                     base["viewer_settings"] = merged_vs
                 _scrub_template_placeholders(base)
                 _normalize_loaded_obs_fields(base)
@@ -1733,6 +1736,11 @@ def save_twitch_config(
             sanitized[k] = v
 
         if "viewer_settings" in sanitized and isinstance(sanitized["viewer_settings"], dict):
+            if "hide_emote_only" in sanitized["viewer_settings"]:
+                if not isinstance(sanitized["viewer_settings"]["hide_emote_only"], bool):
+                    raise ValueError(
+                        "viewer_settings.hide_emote_only は真偽値 (true / false) で指定してください"
+                    )
             vs = current.get("viewer_settings", DEFAULT_COMMENT_VIEWER_SETTINGS.copy()).copy()
             vs.update(sanitized["viewer_settings"])
             sanitized["viewer_settings"] = vs

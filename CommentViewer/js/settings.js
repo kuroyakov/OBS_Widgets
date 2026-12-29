@@ -22,6 +22,7 @@ const configErrorDetail = document.getElementById('config-error-detail');
 const hudLog = document.getElementById('hud-log');
 
 const selTheme = document.getElementById('sel-theme');
+const chkHideEmoteOnly = document.getElementById('chk-hide-emote-only');
 const twitchChannelSection = document.getElementById('twitch-channel-section');
 const btnTwitchRefresh = document.getElementById('btn-twitch-refresh');
 const lblTwitchAuthStatus = document.getElementById('lbl-twitch-auth-status');
@@ -119,7 +120,8 @@ let currentSettings = {
   read_alerts: true,
   translate_enabled: true,
   max_comments: 8,
-  hide_after_sec: 0
+  hide_after_sec: 0,
+  hide_emote_only: false
 };
 
 let allUsers = [];
@@ -295,7 +297,10 @@ function setDot(el, state, title) {
 
 function applySettingsToForm(s) {
   currentSettings = Object.assign({}, currentSettings, s || {});
+  // T3: hide_emote_only は厳密な true のみ有効扱い（"false" や非 bool は安全側 false へ正規化）
+  currentSettings.hide_emote_only = (currentSettings.hide_emote_only === true);
   if (selTheme) selTheme.value = currentSettings.theme === 'comic' ? 'comic' : 'default';
+  if (chkHideEmoteOnly) chkHideEmoteOnly.checked = (currentSettings.hide_emote_only === true);
   if (chkTtsEnabled) chkTtsEnabled.checked = Boolean(currentSettings.tts_enabled);
   if (chkTranslateEnabled) chkTranslateEnabled.checked = Boolean(currentSettings.translate_enabled);
   if (selSpeaker && currentSettings.speaker_id !== undefined) {
@@ -312,6 +317,7 @@ function applySettingsToForm(s) {
 async function saveSettingsFromForm() {
   const next = Object.assign({}, currentSettings, {
     theme: selTheme ? selTheme.value : 'default',
+    hide_emote_only: chkHideEmoteOnly ? Boolean(chkHideEmoteOnly.checked) : (currentSettings.hide_emote_only === true),
     tts_enabled: chkTtsEnabled ? chkTtsEnabled.checked : true,
     translate_enabled: chkTranslateEnabled ? chkTranslateEnabled.checked : true,
     speaker_id: selSpeaker ? (parseInt(selSpeaker.value, 10) || 3) : 3,
@@ -357,7 +363,7 @@ async function saveSettingsFromForm() {
   }
 }
 
-[selTheme, chkTtsEnabled, chkTranslateEnabled, selSpeaker, rngSpeed, rngVolume, chkReadUser, chkReadAlerts]
+[selTheme, chkHideEmoteOnly, chkTtsEnabled, chkTranslateEnabled, selSpeaker, rngSpeed, rngVolume, chkReadUser, chkReadAlerts]
   .filter(Boolean)
   .forEach((el) => el.addEventListener('change', saveSettingsFromForm));
 if (rngSpeed) rngSpeed.addEventListener('input', () => { if (lblSpeed) lblSpeed.textContent = Number(rngSpeed.value).toFixed(2); });
