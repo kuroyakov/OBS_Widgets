@@ -1593,13 +1593,29 @@
     renderStylePreview();
   }
 
+  function sanitizeHexPreview(hex, fallback) {
+    if (typeof hex !== 'string') return fallback;
+    const s = hex.trim();
+    return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s) ? s.toLowerCase() : fallback;
+  }
+
   function hexToRgbaPreview(hex, opacity) {
-    const clean = String(hex || '#0f172a').replace('#', '');
-    if (clean.length !== 6) return `rgba(15, 23, 42, ${opacity ?? 0.8})`;
+    const numOpacity = typeof opacity === 'number' ? opacity : Number(opacity);
+    const a = (opacity !== null && opacity !== undefined && opacity !== '' && Number.isFinite(numOpacity))
+      ? Math.min(1, Math.max(0, numOpacity))
+      : 0.8;
+    const raw = typeof hex === 'string' ? hex.trim() : '';
+    if (!/^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(raw)) {
+      return `rgba(15, 23, 42, ${a})`;
+    }
+    let clean = raw.startsWith('#') ? raw.slice(1) : raw;
+    if (clean.length === 3) {
+      clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+    }
     const r = parseInt(clean.slice(0, 2), 16);
     const g = parseInt(clean.slice(2, 4), 16);
     const b = parseInt(clean.slice(4, 6), 16);
-    return `rgba(${r}, ${g}, ${b}, ${opacity ?? 0.8})`;
+    return `rgba(${r}, ${g}, ${b}, ${a})`;
   }
 
   function renderStylePreview() {
@@ -1689,25 +1705,148 @@
       wrap.appendChild(box);
       stage.appendChild(wrap);
     } else if (wkey === 'comment_viewer') {
-      const card = document.createElement('div');
-      card.style.width = '100%';
-      card.style.padding = '10px 14px';
-      card.style.borderRadius = s.preset === 'comic' ? '18px' : '10px';
-      card.style.background = hexToRgbaPreview(s.bg_color, s.bg_opacity);
-      card.style.border = `2px solid ${s.accent_color || '#a855f7'}`;
-      card.style.color = s.text_color || '#ffffff';
-      const user = document.createElement('div');
-      user.style.fontSize = '12px';
-      user.style.fontWeight = '700';
-      user.style.color = s.accent_color || '#a855f7';
-      user.textContent = 'リスナーA';
-      const msg = document.createElement('div');
-      msg.style.fontSize = `${Math.min(26, Math.max(12, s.font_size || 16))}px`;
-      msg.style.fontWeight = '700';
-      msg.textContent = 'こんにちは！配信楽しみにしています！';
-      card.appendChild(user);
-      card.appendChild(msg);
-      stage.appendChild(card);
+      const bgRgba = hexToRgbaPreview(s.bg_color, s.bg_opacity);
+      const textColor = sanitizeHexPreview(s.text_color, '#ffffff');
+      const fontSize = Math.min(48, Math.max(12, Number.isFinite(Number(s.font_size)) ? Number(s.font_size) : 16));
+
+      if (s.preset === 'comic') {
+        const accentColor = sanitizeHexPreview(s.accent_color, '#ffffff');
+        const wrap = document.createElement('div');
+        wrap.className = 'cv-preview-comic';
+        wrap.style.width = '100%';
+        wrap.style.display = 'flex';
+        wrap.style.flexDirection = 'column';
+        wrap.style.alignItems = 'flex-start';
+
+        const header = document.createElement('div');
+        header.className = 'comment-header';
+        header.style.display = 'flex';
+        header.style.alignItems = 'center';
+        header.style.gap = '6px';
+        header.style.marginBottom = '5px';
+        header.style.marginLeft = '2px';
+
+        const avatar = document.createElement('div');
+        avatar.className = 'user-avatar';
+        avatar.style.width = '28px';
+        avatar.style.height = '28px';
+        avatar.style.borderRadius = '50%';
+        avatar.style.border = '2px solid #ffffff';
+        avatar.style.background = '#8b5cf6';
+        avatar.style.color = '#ffffff';
+        avatar.style.display = 'flex';
+        avatar.style.alignItems = 'center';
+        avatar.style.justifyContent = 'center';
+        avatar.style.fontSize = '13px';
+        avatar.style.fontWeight = '900';
+        avatar.style.flexShrink = '0';
+        avatar.textContent = 'リ';
+
+        const pill = document.createElement('div');
+        pill.className = 'author-pill';
+        pill.style.display = 'inline-flex';
+        pill.style.alignItems = 'center';
+        pill.style.background = '#ffffff';
+        pill.style.padding = '2px 10px 2px 7px';
+        pill.style.borderRadius = '999px';
+        pill.style.border = '1.5px solid #111111';
+        pill.style.transform = 'skewX(-10deg)';
+
+        const user = document.createElement('span');
+        user.className = 'user-name';
+        user.style.display = 'inline-block';
+        user.style.transform = 'skewX(10deg)';
+        user.style.color = '#111111';
+        user.style.fontSize = '12px';
+        user.style.fontWeight = '800';
+        user.textContent = '@リスナーA';
+        pill.appendChild(user);
+
+        header.appendChild(avatar);
+        header.appendChild(pill);
+        wrap.appendChild(header);
+
+        const bubble = document.createElement('div');
+        bubble.className = 'comment-bubble';
+        bubble.style.position = 'relative';
+        bubble.style.background = bgRgba;
+        bubble.style.border = `2px solid ${accentColor}`;
+        bubble.style.borderRadius = '3px';
+        bubble.style.transform = 'skewX(-10deg)';
+        bubble.style.padding = '6px 16px 7px 14px';
+        bubble.style.marginLeft = '36px';
+        bubble.style.boxShadow = '0 4px 14px rgba(0, 0, 0, 0.85)';
+        bubble.style.maxWidth = 'calc(100% - 40px)';
+
+        const msg = document.createElement('div');
+        msg.className = 'comment-body';
+        msg.style.transform = 'skewX(10deg)';
+        msg.style.fontSize = `${fontSize}px`;
+        msg.style.fontWeight = '800';
+        msg.style.lineHeight = '1.4';
+        msg.style.color = textColor;
+        msg.style.textShadow = '0 1px 3px rgba(0, 0, 0, 0.9)';
+        msg.textContent = 'こんにちは！配信楽しみにしています！';
+        bubble.appendChild(msg);
+
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('class', 'bubble-tail');
+        svg.setAttribute('viewBox', '0 0 28 14');
+        svg.setAttribute('aria-hidden', 'true');
+        svg.style.display = 'block';
+        svg.style.position = 'absolute';
+        svg.style.top = '-13px';
+        svg.style.left = '-14px';
+        svg.style.width = '28px';
+        svg.style.height = '14px';
+        svg.style.overflow = 'visible';
+        svg.style.pointerEvents = 'none';
+
+        const fillPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        fillPath.setAttribute('class', 'bubble-tail-fill');
+        fillPath.setAttribute('d', 'M 12,11 L 1,1 L 25,11 Z');
+        fillPath.setAttribute('fill', bgRgba);
+        fillPath.setAttribute('stroke', 'none');
+
+        const strokePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        strokePath.setAttribute('class', 'bubble-tail-stroke');
+        strokePath.setAttribute('d', 'M 12,12 L 1,1 L 25,12');
+        strokePath.setAttribute('fill', 'none');
+        strokePath.setAttribute('stroke', accentColor);
+        strokePath.setAttribute('stroke-width', '2');
+        strokePath.setAttribute('stroke-linejoin', 'round');
+        strokePath.setAttribute('stroke-linecap', 'round');
+
+        svg.appendChild(fillPath);
+        svg.appendChild(strokePath);
+        bubble.appendChild(svg);
+
+        wrap.appendChild(bubble);
+        stage.appendChild(wrap);
+      } else {
+        const accentColor = sanitizeHexPreview(s.accent_color, '#a855f7');
+        const card = document.createElement('div');
+        card.className = 'cv-preview-default';
+        card.style.width = '100%';
+        card.style.padding = '10px 14px';
+        card.style.borderRadius = '12px';
+        card.style.background = bgRgba;
+        card.style.border = `1px solid ${accentColor}`;
+        card.style.color = textColor;
+        const user = document.createElement('div');
+        user.style.fontSize = '14px';
+        user.style.fontWeight = '800';
+        user.style.color = accentColor;
+        user.textContent = 'リスナーA';
+        const msg = document.createElement('div');
+        msg.style.fontSize = `${fontSize}px`;
+        msg.style.fontWeight = '700';
+        msg.style.color = textColor;
+        msg.textContent = 'こんにちは！配信楽しみにしています！';
+        card.appendChild(user);
+        card.appendChild(msg);
+        stage.appendChild(card);
+      }
     }
   }
 
