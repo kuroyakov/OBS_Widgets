@@ -146,6 +146,11 @@ class MockElement {
     this.listeners.get(type).push(fn);
   }
 
+  dispatchEvent(ev) {
+    const fns = this.listeners.get(ev && ev.type) || [];
+    for (const fn of fns) fn(ev);
+  }
+
   _matchesSelector(sel) {
     const s = sel.trim();
     if (s.startsWith('#')) return this.id === s.slice(1);
@@ -795,4 +800,157 @@ test('translator-jimaku.js Stage 3 MyMemory fetch enforces 5s AbortController ti
 
   assert.equal(h.stage.children.length, 2);
   assert.equal(h.ttsQueued[h.ttsQueued.length - 1], 'タイムアウト後も表示される');
+});
+
+test('Admin style editor: repeated saves reflect subsequent input edits and preset switches in preview and payload', async () => {
+  const adminSrc = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+
+  const presetsStart = adminSrc.indexOf('const STYLE_PRESETS = {');
+  const presetsEnd = adminSrc.indexOf('const STYLE_OPEN_URLS = {');
+  assert.ok(presetsStart > 0 && presetsEnd > presetsStart, 'STYLE_PRESETS / STYLE_FIELD_DEFS found');
+
+  const editorStart = adminSrc.indexOf('function getActiveStyleObj()');
+  const editorEnd = adminSrc.indexOf('// --- Ticker Editor ---');
+  assert.ok(editorStart > 0 && editorEnd > editorStart, 'style editor functions found');
+
+  const presetsSnippet = adminSrc.slice(presetsStart, presetsEnd);
+  const editorSnippet = adminSrc.slice(editorStart, editorEnd);
+
+  const presetsWrap = new MockElement('div');
+  presetsWrap.id = 'style-preset-buttons';
+  const fieldsWrap = new MockElement('div');
+  fieldsWrap.id = 'style-fields-container';
+  const cssInput = new MockElement('textarea');
+  cssInput.id = 'style-custom-css';
+  cssInput.value = '';
+  const cssCount = new MockElement('span');
+  cssCount.id = 'style-css-count';
+  const stage = new MockElement('div');
+  stage.id = 'style-preview-stage';
+
+  const byId = new Map([
+    ['style-preset-buttons', presetsWrap],
+    ['style-fields-container', fieldsWrap],
+    ['style-custom-css', cssInput],
+    ['style-css-count', cssCount],
+    ['style-preview-stage', stage],
+  ]);
+
+  const doc = {
+    createElement: (tag) => new MockElement(tag),
+    createElementNS: (_ns, tag) => new MockElement(tag),
+    createTextNode: (text) => {
+      const n = new MockElement('#text');
+      n.textContent = String(text);
+      return n;
+    },
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  };
+
+  const savedPayloads = [];
+  const broadcastMessages = [];
+  const styleBroadcasts = [];
+
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+    }
+    postMessage(msg) {
+      broadcastMessages.push({ channel: this.name, msg: JSON.parse(JSON.stringify(msg)) });
+    }
+    close() {}
+  }
+
+  const state = {
+    activeStyleWidget: 'comment_viewer',
+    widgetStyles: {}
+  };
+
+  const sandbox = {
+    document: doc,
+    window: {
+      OBSWidgetStyle: {
+        broadcastStyleUpdate: (wkey, styleObj) => {
+          styleBroadcasts.push({ wkey, styleObj: { ...styleObj } });
+        }
+      }
+    },
+    BroadcastChannel: FakeBroadcastChannel,
+    state,
+    apiSaveConfig: async (payload) => {
+      savedPayloads.push(JSON.parse(JSON.stringify(payload)));
+      return { ok: true };
+    },
+    showToast: () => {},
+    refreshDashboardConfig: async () => true,
+    Math,
+    Number,
+    String,
+    Object,
+    parseInt
+  };
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(
+    `${presetsSnippet}\n${editorSnippet}\nthis.__exports = { getActiveStyleObj, renderStyleEditor, renderStylePreview, saveActiveStyle };`,
+    ctx,
+    { filename: 'admin-style-editor-slice.js' }
+  );
+  const { renderStyleEditor, saveActiveStyle } = ctx.__exports;
+
+  // Initial render
+  renderStyleEditor();
+  assert.ok(stage.querySelector('.cv-preview-default'));
+
+  // 1. Switch to comic preset, change text color, and save (1st save)
+  const comicBtn1 = presetsWrap.children.find((b) => b.textContent === 'コミック吹き出し');
+  assert.ok(comicBtn1, 'comic preset button exists');
+  comicBtn1.dispatchEvent({ type: 'click' });
+  assert.ok(stage.querySelector('.cv-preview-comic'));
+
+  const textColorPicker1 = fieldsWrap.querySelector('#style-field-comment_viewer-text_color');
+  assert.ok(textColorPicker1, 'text_color picker exists');
+  textColorPicker1.value = '#112233';
+  textColorPicker1.dispatchEvent({ type: 'input' });
+  assert.equal(stage.querySelector('.comment-body').style.color, '#112233');
+
+  await saveActiveStyle();
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].widget_styles.comment_viewer.preset, 'comic');
+  assert.equal(savedPayloads[0].widget_styles.comment_viewer.text_color, '#112233');
+  assert.equal(savedPayloads[0].viewer_settings.theme, 'comic');
+
+  // 2. Without re-rendering editor, change text color again -> preview & 2nd save must reflect new value
+  textColorPicker1.value = '#445566';
+  textColorPicker1.dispatchEvent({ type: 'input' });
+  assert.equal(stage.querySelector('.comment-body').style.color, '#445566');
+
+  await saveActiveStyle();
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads[1].widget_styles.comment_viewer.preset, 'comic');
+  assert.equal(savedPayloads[1].widget_styles.comment_viewer.text_color, '#445566');
+  assert.equal(savedPayloads[1].viewer_settings.theme, 'comic');
+
+  // 3. After 2nd save, click "スタンダード" preset -> preview & 3rd save must switch back to default
+  const defaultBtn = presetsWrap.children.find((b) => b.textContent === 'スタンダード');
+  assert.ok(defaultBtn, 'default preset button exists');
+  defaultBtn.dispatchEvent({ type: 'click' });
+  assert.ok(stage.querySelector('.cv-preview-default'));
+  assert.equal(stage.querySelector('.cv-preview-comic'), null);
+
+  await saveActiveStyle();
+  assert.equal(savedPayloads.length, 3);
+  assert.equal(savedPayloads[2].widget_styles.comment_viewer.preset, 'default');
+  assert.equal(savedPayloads[2].viewer_settings.theme, 'default');
+  assert.deepEqual(
+    broadcastMessages[broadcastMessages.length - 1],
+    {
+      channel: 'obs_widgets_comment_viewer_v1',
+      msg: { type: 'update_settings', settings: { theme: 'default' } }
+    }
+  );
+  assert.equal(styleBroadcasts[styleBroadcasts.length - 1].styleObj.preset, 'default');
 });

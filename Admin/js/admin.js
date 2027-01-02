@@ -1481,7 +1481,7 @@
       btn.className = `chip-btn ${styleObj.preset === pkey ? 'active' : ''}`;
       btn.textContent = pdef.label;
       btn.addEventListener('click', () => {
-        Object.assign(styleObj, pdef.values);
+        Object.assign(getActiveStyleObj(), pdef.values);
         renderStyleEditor();
       });
       presetsWrap.appendChild(btn);
@@ -1509,13 +1509,13 @@
         text.value = styleObj[def.key] || '#ffffff';
         text.maxLength = 7;
         picker.addEventListener('input', () => {
-          styleObj[def.key] = picker.value;
+          getActiveStyleObj()[def.key] = picker.value;
           text.value = picker.value;
           renderStylePreview();
         });
         text.addEventListener('input', () => {
           const v = text.value.trim();
-          styleObj[def.key] = v;
+          getActiveStyleObj()[def.key] = v;
           if (/^#[0-9a-fA-F]{6}$/.test(v)) picker.value = v;
           renderStylePreview();
         });
@@ -1535,7 +1535,7 @@
         valSpan.textContent = `${Math.round(Number(inp.value) * 100)}%`;
         inp.addEventListener('input', () => {
           const num = Number(inp.value);
-          styleObj[def.key] = num;
+          getActiveStyleObj()[def.key] = num;
           valSpan.textContent = `${Math.round(num * 100)}%`;
           renderStylePreview();
         });
@@ -1552,7 +1552,7 @@
         inp.addEventListener('input', () => {
           const num = Number(inp.value);
           if (Number.isFinite(num)) {
-            styleObj[def.key] = def.step && def.step < 1 ? num : Math.round(num);
+            getActiveStyleObj()[def.key] = def.step && def.step < 1 ? num : Math.round(num);
             renderStylePreview();
           }
         });
@@ -1568,7 +1568,7 @@
         }
         sel.value = styleObj[def.key] || def.options[0][0];
         sel.addEventListener('change', () => {
-          styleObj[def.key] = sel.value;
+          getActiveStyleObj()[def.key] = sel.value;
           renderStylePreview();
         });
         field.appendChild(sel);
@@ -1579,7 +1579,7 @@
         if (def.maxLength) inp.maxLength = def.maxLength;
         inp.value = String(styleObj[def.key] ?? '');
         inp.addEventListener('input', () => {
-          styleObj[def.key] = inp.value;
+          getActiveStyleObj()[def.key] = inp.value;
           renderStylePreview();
         });
         field.appendChild(inp);
