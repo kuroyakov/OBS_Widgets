@@ -55,6 +55,7 @@ local UPDATE_CHECK_INTERVAL_SEC = 6 * 3600 -- 6 時間ごと
 local UPDATE_PERIODIC_TICK_MS = 60 * 1000 -- 1 分ごとに経過時間を判定
 local UPDATE_POLL_INTERVAL_MS = 1000
 local UPDATE_POLL_MAX_ATTEMPTS = 25 -- 最大 25 秒（サーバー側 20 秒タイムアウトを包含）
+local UPDATE_CHECK_TIMEOUT_SEC = 25 -- タイマー不発火・遅延時も 25 秒で上限解消
 local PACKAGE_MARKER_MAX_BYTES = 16 * 1024
 
 local WINHTTP_MAX_RESPONSE_BYTES = 256 * 1024
@@ -69,6 +70,9 @@ local state = {
     generation = 0,
     update_gen = 0,
     update_checking = false,
+    update_check_started_at = 0,
+    update_manual_pending = false,
+    update_ui_dirty = false,
     unloaded = false,
     frontend_cb_registered = false,
     shutting_down_on_exit = false,
@@ -1528,10 +1532,28 @@ local function stop_update_poll_timer()
     end
 end
 
+local function clear_update_checking_state()
+    state.update_checking = false
+    state.update_check_started_at = 0
+    state.update_manual_pending = false
+    local info = state.update_info
+    if info.status == "checking" then
+        if info.update_available and info.latest_version then
+            info.status = "update_available"
+        else
+            info.status = "unknown"
+        end
+        state.update_ui_dirty = true
+    end
+end
+
 local function reset_update_info()
     stop_update_poll_timer()
     bump_update_generation()
     state.update_checking = false
+    state.update_check_started_at = 0
+    state.update_manual_pending = false
+    state.update_ui_dirty = false
     local local_info = detect_local_install_info(get_base_dir())
     state.update_info = {
         current_version = local_info.current_version,
@@ -1566,15 +1588,39 @@ end
 
 local function handle_update_check_failure()
     state.update_checking = false
+    state.update_check_started_at = 0
+    state.update_manual_pending = false
+    state.update_ui_dirty = true
     local info = state.update_info
     info.last_check_ts = os.time()
     -- T2: 既に「更新あり」を保持している状態での一時失敗は既存表示を上書き消失させない
     if info.update_available and info.latest_version then
+        info.status = "update_available"
         log_warn("更新確認で一時エラーが発生しましたが、既存の更新通知を維持します。")
     else
         info.status = "error"
         log_warn("更新確認に失敗しました。時間をおいて再確認してください。")
     end
+end
+
+local function is_update_check_timed_out()
+    if not (state.update_checking or state.update_info.status == "checking") then
+        return false
+    end
+    local started_at = state.update_check_started_at or 0
+    if started_at <= 0 then
+        return state.update_poll_timer == nil
+    end
+    return (os.time() - started_at) >= UPDATE_CHECK_TIMEOUT_SEC
+end
+
+local function enforce_update_check_timeout()
+    if is_update_check_timed_out() then
+        stop_update_poll_timer()
+        handle_update_check_failure()
+        return true
+    end
+    return false
 end
 
 local function apply_updater_status_response(body)
@@ -1608,6 +1654,9 @@ local function apply_updater_status_response(body)
 
     if info.self_update_supported == false or info.install_mode == "dev" or info.install_mode == "source" then
         state.update_checking = false
+        state.update_check_started_at = 0
+        state.update_manual_pending = false
+        state.update_ui_dirty = true
         info.update_available = false
         info.latest_version = nil
         info.status = "disabled"
@@ -1620,6 +1669,9 @@ local function apply_updater_status_response(body)
 
     if in_progress then
         state.update_checking = true
+        if (state.update_check_started_at or 0) <= 0 then
+            state.update_check_started_at = os.time()
+        end
         if not (info.update_available and info.latest_version) then
             info.status = "checking"
         end
@@ -1628,9 +1680,13 @@ local function apply_updater_status_response(body)
 
     if has_check_error then
         state.update_checking = false
+        state.update_check_started_at = 0
+        state.update_manual_pending = false
+        state.update_ui_dirty = true
         info.last_check_ts = os.time()
         -- T2: 既に「更新あり」を保持している状態での一時失敗は既存表示を上書き消失させない
         if info.update_available and info.latest_version then
+            info.status = "update_available"
             log_warn("更新確認で一時エラーが発生しましたが、既存の更新通知を維持します。")
         else
             info.status = "error"
@@ -1640,7 +1696,11 @@ local function apply_updater_status_response(body)
     end
 
     if has_release then
+        local manual_pending = state.update_manual_pending
         state.update_checking = false
+        state.update_check_started_at = 0
+        state.update_manual_pending = false
+        state.update_ui_dirty = true
         info.last_check_ts = os.time()
         local latest_ver = sanitize_semver(extract_json_string(trimmed, "latest_version"))
         local update_avail = extract_json_bool(trimmed, "update_available") == true
@@ -1648,7 +1708,7 @@ local function apply_updater_status_response(body)
             info.latest_version = latest_ver
             info.update_available = true
             info.status = "update_available"
-            if info.notified_version ~= latest_ver then
+            if manual_pending or info.notified_version ~= latest_ver then
                 info.notified_version = latest_ver
                 log_info(string.format(
                     "新しいバージョン v%s が利用可能です（現在: %s）。管理画面から更新できます。",
@@ -1660,13 +1720,22 @@ local function apply_updater_status_response(body)
             info.latest_version = latest_ver
             info.update_available = false
             info.status = "up_to_date"
+            if manual_pending then
+                log_info(string.format(
+                    "更新確認が完了しました: 現在バージョン %s は最新です。",
+                    info.current_version and ("v" .. info.current_version) or "確認待ち"
+                ))
+            end
         end
         return "done"
     end
 
     state.update_checking = false
+    state.update_check_started_at = 0
+    state.update_manual_pending = false
     if info.status == "checking" then
         info.status = "unknown"
+        state.update_ui_dirty = true
     end
     return "unfetched"
 end
@@ -1710,24 +1779,40 @@ local function fetch_updater_status(port, check_mode, force_refresh)
 end
 
 local function start_update_poll_timer(port, ugen)
-    stop_update_poll_timer()
-    if state.unloaded or ugen ~= state.update_gen or port ~= state.active_port then
-        return
+    if state.unloaded or port ~= state.active_port then
+        stop_update_poll_timer()
+        clear_update_checking_state()
+        return false
     end
+    if ugen ~= state.update_gen then
+        return false
+    end
+    stop_update_poll_timer()
     local attempts = 0
     local poll_cb
     poll_cb = function()
-        if state.unloaded or ugen ~= state.update_gen or port ~= state.active_port then
+        if state.unloaded or port ~= state.active_port then
             remove_managed_timer(poll_cb)
             if state.update_poll_timer == poll_cb then
                 state.update_poll_timer = nil
+            end
+            clear_update_checking_state()
+            return
+        end
+        if ugen ~= state.update_gen then
+            remove_managed_timer(poll_cb)
+            if state.update_poll_timer == poll_cb then
+                state.update_poll_timer = nil
+                clear_update_checking_state()
             end
             return
         end
 
         attempts = attempts + 1
-        local ok, outcome = fetch_updater_status(port, "poll", false)
-        if not ok then
+        local call_ok, ok, outcome = pcall(function()
+            return fetch_updater_status(port, "poll", false)
+        end)
+        if not call_ok or not ok then
             remove_managed_timer(poll_cb)
             if state.update_poll_timer == poll_cb then
                 state.update_poll_timer = nil
@@ -1744,7 +1829,7 @@ local function start_update_poll_timer(port, ugen)
             return
         end
 
-        if attempts >= UPDATE_POLL_MAX_ATTEMPTS then
+        if attempts >= UPDATE_POLL_MAX_ATTEMPTS or is_update_check_timed_out() then
             remove_managed_timer(poll_cb)
             if state.update_poll_timer == poll_cb then
                 state.update_poll_timer = nil
@@ -1754,10 +1839,15 @@ local function start_update_poll_timer(port, ugen)
     end
 
     state.update_poll_timer = poll_cb
-    add_managed_timer(poll_cb, UPDATE_POLL_INTERVAL_MS)
+    if not add_managed_timer(poll_cb, UPDATE_POLL_INTERVAL_MS) then
+        state.update_poll_timer = nil
+        handle_update_check_failure()
+        return false
+    end
+    return true
 end
 
-local function request_async_update_check(force_refresh)
+local function request_async_update_check(force_refresh, is_manual)
     if state.unloaded or not is_supported_platform() or state.busy then
         return false
     end
@@ -1768,6 +1858,8 @@ local function request_async_update_check(force_refresh)
     local port = state.active_port
     local ugen = bump_update_generation()
     state.update_checking = true
+    state.update_check_started_at = os.time()
+    state.update_manual_pending = is_manual == true
     if not (state.update_info.update_available and state.update_info.latest_version) then
         state.update_info.status = "checking"
     end
@@ -1778,7 +1870,7 @@ local function request_async_update_check(force_refresh)
         return false
     end
     if outcome == "in_progress" then
-        start_update_poll_timer(port, ugen)
+        return start_update_poll_timer(port, ugen)
     end
     return true
 end
@@ -1790,7 +1882,7 @@ local function on_server_ready_for_update_check()
     if is_self_update_disabled_locally() then
         return
     end
-    request_async_update_check(false)
+    request_async_update_check(false, false)
 end
 
 local function start_periodic_update_timer()
@@ -1810,6 +1902,7 @@ local function start_periodic_update_timer()
             end
             return
         end
+        enforce_update_check_timeout()
         if state.busy or state.update_checking then
             return
         end
@@ -1818,7 +1911,7 @@ local function start_periodic_update_timer()
         end
         local now = os.time()
         if state.update_info.last_check_ts == 0 or (now - state.update_info.last_check_ts) >= UPDATE_CHECK_INTERVAL_SEC then
-            request_async_update_check(false)
+            request_async_update_check(false, false)
         end
     end
     state.update_periodic_timer = tick_cb
@@ -1829,6 +1922,7 @@ local function format_update_status_text()
     if not is_supported_platform() then
         return "現在バージョン: 非対応 OS（Windows / macOS のみ対応）"
     end
+    enforce_update_check_timeout()
     local info = state.update_info
     local mode = info.install_mode
     local ver = info.current_version
@@ -1882,21 +1976,37 @@ local function apply_update_status_property(prop)
             pcall(obs.obs_property_text_set_info_type, prop, info_type)
         end
     end
+    state.update_ui_dirty = false
 end
 
 local function refresh_update_status_on_properties_open()
     if state.unloaded or not is_supported_platform() or state.busy then
         return
     end
+    enforce_update_check_timeout()
+    local was_checking = state.update_checking or (state.update_info.status == "checking")
+    local prev_status = state.update_info.status
     local mode = state.update_checking and "poll" or false
     local ok, outcome = fetch_updater_status(state.active_port, mode, false)
-    if ok and outcome ~= "in_progress" then
+    if not ok then
+        if was_checking or state.update_checking or state.update_info.status == "checking" then
+            stop_update_poll_timer()
+            handle_update_check_failure()
+        end
+        return
+    end
+    if outcome ~= "in_progress" then
         stop_update_poll_timer()
     end
-    if ok and outcome == "unfetched" and not is_self_update_disabled_locally() and not state.update_checking then
-        request_async_update_check(false)
-    elseif ok and outcome == "in_progress" and not state.update_poll_timer then
-        start_update_poll_timer(state.active_port, state.update_gen)
+    if outcome == "unfetched" and not was_checking and prev_status == "unknown" and state.update_info.last_check_ts == 0 and not is_self_update_disabled_locally() and not state.update_checking then
+        request_async_update_check(false, false)
+    elseif outcome == "in_progress" then
+        if is_update_check_timed_out() then
+            stop_update_poll_timer()
+            handle_update_check_failure()
+        elseif not state.update_poll_timer then
+            start_update_poll_timer(state.active_port, state.update_gen)
+        end
     end
 end
 
@@ -2230,6 +2340,8 @@ local function on_check_update_clicked(props, _prop)
         return true
     end
 
+    enforce_update_check_timeout()
+
     if state.update_checking then
         local ok, outcome = fetch_updater_status(state.active_port, "poll", false)
         if not ok then
@@ -2237,9 +2349,16 @@ local function on_check_update_clicked(props, _prop)
             handle_update_check_failure()
         elseif outcome ~= "in_progress" then
             stop_update_poll_timer()
+        elseif is_update_check_timed_out() then
+            stop_update_poll_timer()
+            handle_update_check_failure()
+        elseif not state.update_poll_timer then
+            start_update_poll_timer(state.active_port, state.update_gen)
         end
+    elseif state.update_ui_dirty then
+        -- バックグラウンド完了済みの最新状態を即座に画面へ反映する（不要な再チェックで「更新を確認中...」へ戻さない）
     else
-        request_async_update_check(true)
+        request_async_update_check(true, true)
     end
 
     if props and obs and obs.obs_properties_get then
@@ -2364,6 +2483,8 @@ local function on_frontend_event(event)
     bump_generation()
     bump_update_generation()
     state.update_checking = false
+    state.update_check_started_at = 0
+    state.update_manual_pending = false
     clear_all_timers()
 
     local port = state.active_port
@@ -2490,6 +2611,9 @@ function script_unload()
     state.busy = false
     state.busy_reason = ""
     state.update_checking = false
+    state.update_check_started_at = 0
+    state.update_manual_pending = false
+    state.update_ui_dirty = false
 
     if state.frontend_cb_registered and obs.obs_frontend_remove_event_callback then
         pcall(obs.obs_frontend_remove_event_callback, on_frontend_event)

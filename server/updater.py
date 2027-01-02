@@ -161,8 +161,9 @@ _UPDATER_LOCK = threading.RLock()
 _STATE_CORRUPT_NOTICES: dict[str, dict[str, str]] = {}
 _PREPARING_PROGRESS: dict[str, dict[str, Any]] = {}
 RELEASE_CHECK_CACHE_TTL_SEC = 120.0
+ASYNC_CHECK_STALE_TIMEOUT_SEC = 30.0
 _RELEASE_CHECK_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
-_ASYNC_CHECK_IN_PROGRESS: set[tuple[str, str, str]] = set()
+_ASYNC_CHECK_IN_PROGRESS: dict[tuple[str, str, str], float] = {}
 _ASYNC_CHECK_LAST_ERRORS: dict[tuple[str, str, str], dict[str, Any]] = {}
 
 
@@ -2416,6 +2417,23 @@ def _get_cached_release_locked(
     return None
 
 
+def _is_async_check_in_progress_locked(cache_key: tuple[str, str, str]) -> bool:
+    """`_UPDATER_LOCK` 保持中に非同期チェックが実行中かを返す（上限超過の固着を自動回収）。"""
+    started_at = _ASYNC_CHECK_IN_PROGRESS.get(cache_key)
+    if started_at is None:
+        return False
+    if (time.monotonic() - started_at) >= ASYNC_CHECK_STALE_TIMEOUT_SEC:
+        _ASYNC_CHECK_IN_PROGRESS.pop(cache_key, None)
+        _ASYNC_CHECK_LAST_ERRORS[cache_key] = {
+            "error": "更新確認がタイムアウトしました。時間をおいて再試行してください。",
+            "code": "check_timeout",
+            "transient": True,
+            "error_category": "network",
+        }
+        return False
+    return True
+
+
 def _start_async_release_check(
     *,
     cache_key: tuple[str, str, str],
@@ -2427,10 +2445,11 @@ def _start_async_release_check(
     ssl_info: dict[str, Any] | None = None,
 ) -> bool:
     """単一実行ロック付きでバックグラウンドリリース確認スレッドを起動する。"""
+    started_at = time.monotonic()
     with _UPDATER_LOCK:
-        if cache_key in _ASYNC_CHECK_IN_PROGRESS:
+        if _is_async_check_in_progress_locked(cache_key):
             return False
-        _ASYNC_CHECK_IN_PROGRESS.add(cache_key)
+        _ASYNC_CHECK_IN_PROGRESS[cache_key] = started_at
         _ASYNC_CHECK_LAST_ERRORS.pop(cache_key, None)
 
     def _worker() -> None:
@@ -2465,14 +2484,16 @@ def _start_async_release_check(
                     _ASYNC_CHECK_LAST_ERRORS.pop(cache_key, None)
                 elif error_payload is not None:
                     _ASYNC_CHECK_LAST_ERRORS[cache_key] = error_payload
-                _ASYNC_CHECK_IN_PROGRESS.discard(cache_key)
+                if _ASYNC_CHECK_IN_PROGRESS.get(cache_key) == started_at:
+                    _ASYNC_CHECK_IN_PROGRESS.pop(cache_key, None)
 
     try:
         thread = threading.Thread(target=_worker, name="obs-widgets-updater-check", daemon=True)
         thread.start()
     except Exception:
         with _UPDATER_LOCK:
-            _ASYNC_CHECK_IN_PROGRESS.discard(cache_key)
+            if _ASYNC_CHECK_IN_PROGRESS.get(cache_key) == started_at:
+                _ASYNC_CHECK_IN_PROGRESS.pop(cache_key, None)
         raise
     return True
 
@@ -2537,13 +2558,13 @@ def get_updater_status(
                     # エラー応答はキャッシュしない (T6 / ST-1)
                     check_error = exc.to_dict()
             with _UPDATER_LOCK:
-                check_in_progress = cache_key in _ASYNC_CHECK_IN_PROGRESS
+                check_in_progress = _is_async_check_in_progress_locked(cache_key)
         elif async_check:
             with _UPDATER_LOCK:
                 cached = _get_cached_release_locked(cache_key, force_refresh=force_refresh)
                 if cached is not None:
                     release_info = cached
-                    check_in_progress = cache_key in _ASYNC_CHECK_IN_PROGRESS
+                    check_in_progress = _is_async_check_in_progress_locked(cache_key)
             if release_info is None:
                 _start_async_release_check(
                     cache_key=cache_key,
@@ -2557,7 +2578,7 @@ def get_updater_status(
                 check_in_progress = True
         else:
             with _UPDATER_LOCK:
-                check_in_progress = cache_key in _ASYNC_CHECK_IN_PROGRESS
+                check_in_progress = _is_async_check_in_progress_locked(cache_key)
                 release_info = _get_cached_release_locked(cache_key, force_refresh=force_refresh)
                 if poll_async and not check_in_progress:
                     check_error = _ASYNC_CHECK_LAST_ERRORS.pop(cache_key, None)

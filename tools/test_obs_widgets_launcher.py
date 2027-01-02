@@ -653,6 +653,61 @@ class TestObsWidgetsLauncherLifecycleAndGuards(unittest.TestCase):
         props_refresh_body = _extract_lua_function_body(self.source, "refresh_update_status_on_properties_open")
         self.assertIn('state.update_checking and "poll" or false', props_refresh_body)
 
+    def test_update_check_never_sticks_in_checking_across_all_paths(self):
+        """PR #238 Gate 3 回帰: 上限到達・失敗・世代/ポート不一致・タイマー不発火・開き直しで「更新を確認中...」が固着しないこと。"""
+        # 1. 壁時計タイムアウト定数とヘルパーが存在すること
+        self.assertIn("UPDATE_CHECK_TIMEOUT_SEC = 25", self.source)
+        timeout_body = _extract_lua_function_body(self.source, "is_update_check_timed_out")
+        self.assertIn("UPDATE_CHECK_TIMEOUT_SEC", timeout_body)
+        self.assertIn("state.update_poll_timer == nil", timeout_body)
+
+        enforce_body = _extract_lua_function_body(self.source, "enforce_update_check_timeout")
+        self.assertIn("stop_update_poll_timer()", enforce_body)
+        self.assertIn("handle_update_check_failure()", enforce_body)
+
+        # 2. start_update_poll_timer: タイマー登録失敗・pcall 例外・ポート/世代不一致・壁時計上限で必ず解消されること
+        poll_body = _extract_lua_function_body(self.source, "start_update_poll_timer")
+        self.assertIn("clear_update_checking_state()", poll_body)
+        self.assertIn("pcall(function()", poll_body)
+        self.assertIn("is_update_check_timed_out()", poll_body)
+        self.assertIn("if not add_managed_timer(poll_cb, UPDATE_POLL_INTERVAL_MS) then", poll_body)
+        self.assertIn("handle_update_check_failure()", poll_body)
+
+        # 3. refresh_update_status_on_properties_open:
+        #    タイムアウト強制・HTTP 失敗時の checking 解消・エラー後 unfetched での自動再チェック抑止
+        props_refresh_body = _extract_lua_function_body(self.source, "refresh_update_status_on_properties_open")
+        self.assertIn("enforce_update_check_timeout()", props_refresh_body)
+        self.assertIn("if not ok then", props_refresh_body)
+        self.assertIn("handle_update_check_failure()", props_refresh_body)
+        self.assertIn('prev_status == "unknown"', props_refresh_body)
+        self.assertIn("state.update_info.last_check_ts == 0", props_refresh_body)
+
+        # 4. on_check_update_clicked:
+        #    タイムアウト強制・バックグラウンド完了済み結果の即時反映 (update_ui_dirty)
+        btn_body = _extract_lua_function_body(self.source, "on_check_update_clicked")
+        self.assertIn("enforce_update_check_timeout()", btn_body)
+        self.assertIn("elseif state.update_ui_dirty then", btn_body)
+        self.assertIn("is_update_check_timed_out()", btn_body)
+
+        # 5. start_periodic_update_timer: update_checking 固着時も periodic tick でタイムアウト回収できること
+        periodic_body = _extract_lua_function_body(self.source, "start_periodic_update_timer")
+        pos_enforce = periodic_body.find("enforce_update_check_timeout()")
+        pos_skip = periodic_body.find("if state.busy or state.update_checking then")
+        self.assertGreater(pos_enforce, -1)
+        self.assertLess(pos_enforce, pos_skip)
+
+        # 6. format_update_status_text / apply_update_status_property: 描画前タイムアウト強制と dirty クリア
+        fmt_body = _extract_lua_function_body(self.source, "format_update_status_text")
+        self.assertIn("enforce_update_check_timeout()", fmt_body)
+        apply_prop_body = _extract_lua_function_body(self.source, "apply_update_status_property")
+        self.assertIn("state.update_ui_dirty = false", apply_prop_body)
+
+        # 7. 手動確認完了時に「最新です」もログ出力して無言終了を防ぐこと
+        apply_body = _extract_lua_function_body(self.source, "apply_updater_status_response")
+        self.assertIn("if manual_pending then", apply_body)
+        self.assertIn("更新確認が完了しました", apply_body)
+        self.assertIn("state.update_ui_dirty = true", apply_body)
+
 
 class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
     """Lua ランチャーが依存する HTTP エンドポイント契約と curl 通信形式の実測検証。"""

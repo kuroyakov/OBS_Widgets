@@ -895,6 +895,51 @@ class TestUpdaterCore(unittest.TestCase):
             self.assertFalse(final_st["check_in_progress"])
             self.assertEqual(final_st["release"]["latest_version"], "1.4.0")
 
+    def test_async_check_stale_in_progress_recovers_with_timeout_error(self):
+        """PR #238 Gate 3 回帰: _ASYNC_CHECK_IN_PROGRESS が上限超過で滞留した場合に自動回収され、再確認できること。"""
+        import sys
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            rel = _sample_release_json("1.4.0", asset_size=1234)
+            ok_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8")})
+
+            updater._RELEASE_CHECK_CACHE.clear()
+            updater._ASYNC_CHECK_IN_PROGRESS.clear()
+            updater._ASYNC_CHECK_LAST_ERRORS.clear()
+
+            norm_base = os.path.normpath(os.path.abspath(base))
+            cache_key = (norm_base, "1.3.1", sys.platform)
+            updater._ASYNC_CHECK_IN_PROGRESS[cache_key] = time.monotonic() - (updater.ASYNC_CHECK_STALE_TIMEOUT_SEC + 5.0)
+
+            st_poll = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+            self.assertFalse(st_poll["check_in_progress"])
+            self.assertIsNotNone(st_poll["check_error"])
+            self.assertEqual(st_poll["check_error"]["code"], "check_timeout")
+            self.assertNotIn(cache_key, updater._ASYNC_CHECK_IN_PROGRESS)
+
+            # 回収後に再度非同期チェックを開始できること
+            st_retry = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                async_check=True,
+                opener=ok_opener,
+            )
+            self.assertTrue(st_retry["check_in_progress"])
+            deadline = time.monotonic() + 5.0
+            final_st = None
+            while time.monotonic() < deadline:
+                final_st = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+                if not final_st["check_in_progress"]:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final_st)
+            self.assertFalse(final_st["check_in_progress"])
+            self.assertEqual(final_st["release"]["latest_version"], "1.4.0")
+
     def test_http_api_normal_get_does_not_consume_async_error_but_poll_does(self):
         """low2 回帰: 通常 GET /api/updater/status は async エラーを消費せず、?check=poll のみが消費すること。"""
         from http.server import ThreadingHTTPServer
