@@ -954,3 +954,147 @@ test('Admin style editor: repeated saves reflect subsequent input edits and pres
   );
   assert.equal(styleBroadcasts[styleBroadcasts.length - 1].styleObj.preset, 'default');
 });
+
+test('Admin style editor: comment_viewer preset switch preserves user colors/size/opacity and renders comic tail preview', () => {
+  const adminSrc = fs.readFileSync(ADMIN_JS_PATH, 'utf8');
+
+  const presetsStart = adminSrc.indexOf('const STYLE_PRESETS = {');
+  const presetsEnd = adminSrc.indexOf('const STYLE_OPEN_URLS = {');
+  assert.ok(presetsStart > 0 && presetsEnd > presetsStart, 'STYLE_PRESETS and STYLE_FIELD_DEFS found');
+  const presetsSnippet = adminSrc.slice(presetsStart, presetsEnd);
+
+  const editorStart = adminSrc.indexOf('function getActiveStyleObj()');
+  const editorEnd = adminSrc.indexOf('async function saveActiveStyle()');
+  assert.ok(editorStart > 0 && editorEnd > editorStart, 'style editor functions found');
+  const editorSnippet = adminSrc.slice(editorStart, editorEnd);
+
+  const presetsWrap = new MockElement('div');
+  presetsWrap.id = 'style-preset-buttons';
+  const fieldsWrap = new MockElement('div');
+  fieldsWrap.id = 'style-fields-container';
+  const cssInput = new MockElement('textarea');
+  cssInput.id = 'style-custom-css';
+  const cssCount = new MockElement('span');
+  cssCount.id = 'style-css-count';
+  const stage = new MockElement('div');
+  stage.id = 'style-preview-stage';
+
+  const byId = {
+    'style-preset-buttons': presetsWrap,
+    'style-fields-container': fieldsWrap,
+    'style-custom-css': cssInput,
+    'style-css-count': cssCount,
+    'style-preview-stage': stage
+  };
+
+  const doc = {
+    createElement: (tag) => new MockElement(tag),
+    createElementNS: (_ns, tag) => new MockElement(tag),
+    createTextNode: (text) => {
+      const n = new MockElement('#text');
+      n.textContent = String(text);
+      return n;
+    },
+    getElementById: (id) => byId[id] || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  };
+
+  const state = {
+    activeStyleWidget: 'comment_viewer',
+    widgetStyles: {
+      comment_viewer: {
+        preset: 'default',
+        font_size: 24,
+        text_color: '#11ee22',
+        bg_color: '#223344',
+        bg_opacity: 0.65,
+        accent_color: '#ff00aa',
+        custom_css: '.comment-body { letter-spacing: 0.05em; }'
+      }
+    }
+  };
+
+  const ctx = vm.createContext({
+    document: doc,
+    state,
+    Math,
+    Number,
+    String,
+    Object,
+    parseInt
+  });
+  vm.runInContext(
+    `${presetsSnippet}\n${editorSnippet}\nthis.__exports = { STYLE_PRESETS, getActiveStyleObj, renderStyleEditor };`,
+    ctx,
+    { filename: 'admin-preset-preserve-slice.js' }
+  );
+  const { STYLE_PRESETS, getActiveStyleObj, renderStyleEditor } = ctx.__exports;
+
+  // Initial render (default)
+  renderStyleEditor();
+  assert.ok(stage.querySelector('.cv-preview-default'));
+  assert.equal(stage.querySelector('.cv-preview-comic'), null);
+
+  // Switch default -> comic: user settings must be preserved, preview must switch to comic speech bubble with tail
+  const comicBtn = presetsWrap.children.find((b) => b.textContent === 'コミック吹き出し');
+  assert.ok(comicBtn, 'comic preset button exists');
+  comicBtn.dispatchEvent({ type: 'click' });
+
+  const afterComic = getActiveStyleObj();
+  assert.equal(afterComic.preset, 'comic');
+  assert.equal(afterComic.font_size, 24);
+  assert.equal(afterComic.text_color, '#11ee22');
+  assert.equal(afterComic.bg_color, '#223344');
+  assert.equal(afterComic.bg_opacity, 0.65);
+  assert.equal(afterComic.accent_color, '#ff00aa');
+  assert.equal(afterComic.custom_css, '.comment-body { letter-spacing: 0.05em; }');
+
+  // Verify comic preview shape (speech bubble + tail) & preserved user colors
+  assert.equal(stage.querySelector('.cv-preview-default'), null);
+  const comicWrap = stage.querySelector('.cv-preview-comic');
+  assert.ok(comicWrap, 'comic preview wrapper rendered');
+  const bubble = comicWrap.querySelector('.comment-bubble');
+  assert.ok(bubble, 'comic bubble rendered');
+  assert.equal(bubble.style.transform, 'skewX(-10deg)');
+  assert.equal(bubble.style.borderRadius, '3px');
+  assert.equal(bubble.style.width, 'fit-content');
+  assert.equal(bubble.style.background, 'rgba(34, 51, 68, 0.65)');
+  assert.equal(bubble.style.border, '2px solid #ff00aa');
+  const body = comicWrap.querySelector('.comment-body');
+  assert.equal(body.style.color, '#11ee22');
+  assert.equal(body.style.fontSize, '24px');
+  const tail = comicWrap.querySelector('.bubble-tail');
+  assert.ok(tail, 'bubble tail svg rendered');
+  assert.equal(comicWrap.querySelector('.bubble-tail-fill').getAttribute('fill'), 'rgba(34, 51, 68, 0.65)');
+  assert.equal(comicWrap.querySelector('.bubble-tail-stroke').getAttribute('stroke'), '#ff00aa');
+
+  // Switch comic -> default: user settings must still be preserved
+  const defaultBtn = presetsWrap.children.find((b) => b.textContent === 'スタンダード');
+  assert.ok(defaultBtn, 'default preset button exists');
+  defaultBtn.dispatchEvent({ type: 'click' });
+
+  const afterDefault = getActiveStyleObj();
+  assert.equal(afterDefault.preset, 'default');
+  assert.equal(afterDefault.font_size, 24);
+  assert.equal(afterDefault.text_color, '#11ee22');
+  assert.equal(afterDefault.bg_color, '#223344');
+  assert.equal(afterDefault.bg_opacity, 0.65);
+  assert.equal(afterDefault.accent_color, '#ff00aa');
+  assert.equal(afterDefault.custom_css, '.comment-body { letter-spacing: 0.05em; }');
+  assert.ok(stage.querySelector('.cv-preview-default'));
+  assert.equal(stage.querySelector('.cv-preview-comic'), null);
+
+  // Reset to defaults still restores STYLE_PRESETS.comment_viewer.default.values
+  state.widgetStyles.comment_viewer = { ...STYLE_PRESETS.comment_viewer.default.values, custom_css: '' };
+  renderStyleEditor();
+  const afterReset = getActiveStyleObj();
+  assert.equal(afterReset.preset, 'default');
+  assert.equal(afterReset.font_size, 16);
+  assert.equal(afterReset.text_color, '#f8fafc');
+  assert.equal(afterReset.bg_color, '#0f1118');
+  assert.equal(afterReset.bg_opacity, 0.84);
+  assert.equal(afterReset.accent_color, '#a855f7');
+  assert.equal(afterReset.custom_css, '');
+});

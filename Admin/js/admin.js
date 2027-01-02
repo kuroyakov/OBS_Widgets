@@ -1481,7 +1481,11 @@
       btn.className = `chip-btn ${styleObj.preset === pkey ? 'active' : ''}`;
       btn.textContent = pdef.label;
       btn.addEventListener('click', () => {
-        Object.assign(getActiveStyleObj(), pdef.values);
+        if (wkey === 'comment_viewer') {
+          getActiveStyleObj().preset = pkey;
+        } else {
+          Object.assign(getActiveStyleObj(), pdef.values);
+        }
         renderStyleEditor();
       });
       presetsWrap.appendChild(btn);
@@ -1740,6 +1744,7 @@
         avatar.style.fontSize = '13px';
         avatar.style.fontWeight = '900';
         avatar.style.flexShrink = '0';
+        avatar.style.boxShadow = '0 2px 6px rgba(0, 0, 0, 0.6)';
         avatar.textContent = 'リ';
 
         const pill = document.createElement('div');
@@ -1751,6 +1756,7 @@
         pill.style.borderRadius = '999px';
         pill.style.border = '1.5px solid #111111';
         pill.style.transform = 'skewX(-10deg)';
+        pill.style.boxShadow = '0 2px 6px rgba(0, 0, 0, 0.5)';
 
         const user = document.createElement('span');
         user.className = 'user-name';
@@ -1776,6 +1782,7 @@
         bubble.style.padding = '6px 16px 7px 14px';
         bubble.style.marginLeft = '36px';
         bubble.style.boxShadow = '0 4px 14px rgba(0, 0, 0, 0.85)';
+        bubble.style.width = 'fit-content';
         bubble.style.maxWidth = 'calc(100% - 40px)';
 
         const msg = document.createElement('div');
@@ -1801,6 +1808,7 @@
         svg.style.height = '14px';
         svg.style.overflow = 'visible';
         svg.style.pointerEvents = 'none';
+        svg.style.filter = 'drop-shadow(0 -1px 2px rgba(0, 0, 0, 0.4))';
 
         const fillPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         fillPath.setAttribute('class', 'bubble-tail-fill');
@@ -2709,6 +2717,14 @@
         btnCommonObsNamesSave.disabled = Boolean(state.configBlockedReason || state.serverUnavailable);
       }
       state.widgetStyles = JSON.parse(JSON.stringify(cfg.widget_styles || {}));
+      const viewerTheme = cfg.viewer_settings && cfg.viewer_settings.theme;
+      if (viewerTheme === 'comic' || viewerTheme === 'default') {
+        if (!state.widgetStyles.comment_viewer || typeof state.widgetStyles.comment_viewer !== 'object') {
+          state.widgetStyles.comment_viewer = { ...STYLE_PRESETS.comment_viewer.default.values, custom_css: '', preset: viewerTheme };
+        } else if (!state.widgetStyles.comment_viewer.preset) {
+          state.widgetStyles.comment_viewer.preset = viewerTheme;
+        }
+      }
 
       if (Array.isArray(cfg.ticker_presets) && cfg.ticker_presets.length > 0) {
         state.tickerPresets = cfg.ticker_presets.map((p) => ({
