@@ -65,6 +65,12 @@ html, body {
   transform: translateY(-10px) scale(0.96);
 }
 
+.feed-item.no-pop-in,
+.theme-comic .feed-item.no-pop-in,
+.feed-item.alert-card.no-pop-in {
+  animation: none;
+}
+
 @keyframes item-pop-in {
   0% {
     opacity: 0;
@@ -411,7 +417,7 @@ body.theme-comic #viewer-stage {
 /* 2行目：コメント吹き出し（名前ピルの左端に開始位置を揃え、上部テールが左上のアバターへ突き刺さる） */
 .theme-comic .comment-bubble {
   position: relative;
-  background: #000000;
+  background: var(--cv-bg-color, #000000);
   border: 2px solid var(--cv-accent-color, #ffffff);
   border-radius: 3px;
   transform: skewX(-10deg);
@@ -432,10 +438,10 @@ body.theme-comic #viewer-stage {
 .theme-comic .comment-bubble .comment-body {
   display: block;
   transform: skewX(10deg);
-  font-size: 15px;
+  font-size: var(--cv-font-size, 15px);
   font-weight: 800;
   line-height: 1.4;
-  color: #ffffff;
+  color: var(--cv-text-color, #ffffff);
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
   letter-spacing: 0.02em;
 }
@@ -450,7 +456,7 @@ body.theme-comic #viewer-stage {
 .theme-comic .comment-bubble .bubble-tail {
   display: block;
   position: absolute;
-  top: -11px;
+  top: -13px;
   left: -14px;
   width: 28px;
   height: 14px;
@@ -459,10 +465,23 @@ body.theme-comic #viewer-stage {
   filter: drop-shadow(0 -1px 2px rgba(0, 0, 0, 0.4));
 }
 
+.theme-comic .bubble-tail .bubble-tail-fill {
+  fill: var(--cv-bg-color, #000000);
+  stroke: none;
+}
+
+.theme-comic .bubble-tail .bubble-tail-stroke {
+  fill: none;
+  stroke: var(--cv-accent-color, #ffffff);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
 /* アラートカード（チャネポ・フォロー・サブスク・ビッツ・レイド）のコミック適応 */
 .theme-comic .feed-item.alert-card {
   position: relative;
-  background: #000000;
+  background: var(--cv-bg-color, #000000);
   border: 2px solid #a855f7;
   border-radius: 3px;
   transform: skewX(-10deg);
@@ -486,17 +505,17 @@ body.theme-comic #viewer-stage {
 .theme-comic .feed-item.alert-raid       { border-color: #ef4444; }
 .theme-comic .feed-item.alert-milestone  { border-color: #f97316; }
 
-.theme-comic .feed-item.alert-redemption .bubble-tail path { stroke: #10b981; }
-.theme-comic .feed-item.alert-follow .bubble-tail path     { stroke: #ec4899; }
-.theme-comic .feed-item.alert-sub .bubble-tail path        { stroke: #a855f7; }
-.theme-comic .feed-item.alert-cheer .bubble-tail path      { stroke: #f59e0b; }
-.theme-comic .feed-item.alert-raid .bubble-tail path       { stroke: #ef4444; }
-.theme-comic .feed-item.alert-milestone .bubble-tail path  { stroke: #f97316; }
+.theme-comic .feed-item.alert-redemption .bubble-tail .bubble-tail-stroke { stroke: #10b981; }
+.theme-comic .feed-item.alert-follow .bubble-tail .bubble-tail-stroke     { stroke: #ec4899; }
+.theme-comic .feed-item.alert-sub .bubble-tail .bubble-tail-stroke        { stroke: #a855f7; }
+.theme-comic .feed-item.alert-cheer .bubble-tail .bubble-tail-stroke      { stroke: #f59e0b; }
+.theme-comic .feed-item.alert-raid .bubble-tail .bubble-tail-stroke       { stroke: #ef4444; }
+.theme-comic .feed-item.alert-milestone .bubble-tail .bubble-tail-stroke  { stroke: #f97316; }
 
 .theme-comic .feed-item.alert-card .bubble-tail {
   display: block;
   position: absolute;
-  top: -11px;
+  top: -13px;
   left: -14px;
   width: 28px;
   height: 14px;
@@ -520,25 +539,28 @@ body.theme-comic #viewer-stage {
 .theme-comic .alert-bubble-sub        { border-color: #a855f7; }
 .theme-comic .alert-bubble-follow     { border-color: #ec4899; }
 .theme-comic .alert-bubble-raid       { border-color: #ef4444; }
+.theme-comic .alert-bubble-milestone  { border-color: #f97316; }
 
-.theme-comic .alert-bubble-redemption .bubble-tail path { stroke: #10b981; }
-.theme-comic .alert-bubble-cheer .bubble-tail path      { stroke: #f59e0b; }
-.theme-comic .alert-bubble-sub .bubble-tail path        { stroke: #a855f7; }
-.theme-comic .alert-bubble-follow .bubble-tail path     { stroke: #ec4899; }
-.theme-comic .alert-bubble-raid .bubble-tail path       { stroke: #ef4444; }
+.theme-comic .alert-bubble-redemption .bubble-tail .bubble-tail-stroke { stroke: #10b981; }
+.theme-comic .alert-bubble-cheer .bubble-tail .bubble-tail-stroke      { stroke: #f59e0b; }
+.theme-comic .alert-bubble-sub .bubble-tail .bubble-tail-stroke        { stroke: #a855f7; }
+.theme-comic .alert-bubble-follow .bubble-tail .bubble-tail-stroke     { stroke: #ec4899; }
+.theme-comic .alert-bubble-raid .bubble-tail .bubble-tail-stroke       { stroke: #ef4444; }
+.theme-comic .alert-bubble-milestone .bubble-tail .bubble-tail-stroke  { stroke: #f97316; }
 
 .theme-comic .alert-action-line {
   font-size: 13px;
   font-weight: 800;
-  color: #cbd5e1;
+  color: var(--cv-text-color, #cbd5e1);
+  opacity: 0.85;
   margin-bottom: 3px;
   transform: skewX(10deg);
 }
 
 .theme-comic .alert-comment-body {
-  font-size: 16px;
+  font-size: var(--cv-font-size, 16px);
   font-weight: 800;
-  color: #ffffff;
+  color: var(--cv-text-color, #ffffff);
 }
 
 
