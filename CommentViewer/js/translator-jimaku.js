@@ -587,10 +587,15 @@ async function convertCommentToJapanese(rawText) {
 
   // 6. ステージ3: MyMemory 翻訳API フォールバック
   if (allowDirectTranslate) {
+    const mmController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const mmTimer = mmController
+      ? setTimeout(() => mmController.abort(), 5000)
+      : null;
     try {
       const langPair = `${detectedSourceLang.toLowerCase()}|ja`;
       const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=${encodeURIComponent(langPair)}`;
-      const mmRes = await fetch(mmUrl);
+      const mmFetchOpts = mmController ? { signal: mmController.signal } : {};
+      const mmRes = await fetch(mmUrl, mmFetchOpts);
       if (mmRes.ok) {
         const mmData = await mmRes.json();
         const mmText = mmData && mmData.responseData && mmData.responseData.translatedText;
@@ -609,7 +614,10 @@ async function convertCommentToJapanese(rawText) {
           return resObj;
         }
       }
-    } catch (errMm) {}
+    } catch (errMm) {
+    } finally {
+      if (mmTimer !== null) clearTimeout(mmTimer);
+    }
   }
 
   // 7. 最終フォールバック: 単語辞書でカタカナ・日本語化
