@@ -121,6 +121,39 @@ function resolveEmoteSrc(fragment) {
   return null;
 }
 
+// スタンプ(エモート)のみのコメントかを判定する単一純粋関数 (Issue #239)
+// 対象: Twitch (IRC/EventSub) のエモートのみコメント、YouTube カスタム絵文字 (type: 'emote') のみコメント
+// 対象外: テキスト混在コメント、Unicode 標準絵文字のみ、TwitCasting (type: 'emote' なし)、アラート (handleIncomingAlert)
+function isEmoteOnlyComment(fragments) {
+  if (!Array.isArray(fragments) || fragments.length === 0) return false;
+  let hasRenderableEmote = false;
+  for (const f of fragments) {
+    if (f && f.type === 'emote') {
+      if (resolveEmoteSrc(f)) {
+        hasRenderableEmote = true;
+      }
+    } else {
+      const txt = String((f && f.text) || '').trim();
+      if (txt !== '') {
+        return false;
+      }
+    }
+  }
+  return hasRenderableEmote;
+}
+
+// 通常オーバーレイでスタンプのみコメントを非表示にするかの単一ゲート (Issue #239)
+// 配信者モード (?mode=streamer) では VIEWER_MODE.allowHideEmoteOnly === false のため非表示対象外
+function shouldHideEmoteOnlyComment(fragments) {
+  if (typeof VIEWER_MODE !== 'undefined' && !VIEWER_MODE.allowHideEmoteOnly) {
+    return false;
+  }
+  if (typeof settings === 'undefined' || !settings || settings.hide_emote_only !== true) {
+    return false;
+  }
+  return isEmoteOnlyComment(fragments);
+}
+
 // アバター用フォールバックカラーパレット
 const AVATAR_PALETTE = [
   '#f97316', // オレンジ
@@ -702,17 +735,6 @@ async function processIncomingChatInternal({
   const ledgerUserId = resolveLedgerUserId(platform, userLogin, authorChannelId, userId);
   reportUserVisitAsync(platform, ledgerUserId, userName, messageId);
 
-  // Twitch でアバター未取得ならキャッシュ済みURLのみ即適用（未キャッシュ時は createUserAvatarElement で非同期取得）
-  if (platform === 'twitch' && !avatarUrl) {
-    const login = String(userLogin || userName || '').trim().toLowerCase().replace(/^@/, '');
-    if (login) {
-      const cached = getCachedTwitchAvatar(login);
-      if (cached.hit && cached.url) {
-        avatarUrl = cached.url;
-      }
-    }
-  }
-
   // 1. テキスト部分を抽出（スタンプ以外のテキスト）
   const extractedText = fragments
     .filter(f => f.type === 'text')
@@ -720,14 +742,7 @@ async function processIncomingChatInternal({
     .join(' ')
     .trim() || (rawText || '').trim();
 
-  // 2. 先に日本語へ変換する（外国語の場合はここで日本語テキストに置き換わる）
-  const japaneseResult = extractedText
-    ? await convertCommentToJapanese(extractedText)
-    : { text: '', isTranslated: false, lang: 'JA' };
-
-  const finalJapaneseText = japaneseResult.text;
-
-  // 履歴への記録 (UC-09 / Issue #131): 表示が確定したコメントを原文のまま送る
+  // 履歴への記録 (UC-09 / Issue #131): 原文のまま送る（スタンプのみ非表示時も履歴は維持）
   if (window.FeedLog) {
     const feedRec = {
       kind: 'comment',
@@ -743,6 +758,28 @@ async function processIncomingChatInternal({
     }
     FeedLog.record(feedRec);
   }
+
+  // 単一ゲート (Issue #239): スタンプのみコメントを非表示にする設定が有効な通常オーバーレイでは
+  // ここで早期 return し、アバター取得・翻訳・字幕連動・DOM描画・TTS読み上げを一括で止める
+  if (shouldHideEmoteOnlyComment(fragments)) return;
+
+  // Twitch でアバター未取得ならキャッシュ済みURLのみ即適用（未キャッシュ時は createUserAvatarElement で非同期取得）
+  if (platform === 'twitch' && !avatarUrl) {
+    const login = String(userLogin || userName || '').trim().toLowerCase().replace(/^@/, '');
+    if (login) {
+      const cached = getCachedTwitchAvatar(login);
+      if (cached.hit && cached.url) {
+        avatarUrl = cached.url;
+      }
+    }
+  }
+
+  // 2. 先に日本語へ変換する（外国語の場合はここで日本語テキストに置き換わる）
+  const japaneseResult = extractedText
+    ? await convertCommentToJapanese(extractedText)
+    : { text: '', isTranslated: false, lang: 'JA' };
+
+  const finalJapaneseText = japaneseResult.text;
 
   // 3A. 日本語変換後のテキストを使ってビュワーのカードDOMを生成・表示
   const card = document.createElement('div');

@@ -5783,6 +5783,13 @@ class UnifiedWidgetHandler(SimpleHTTPRequestHandler):
                     except ValueError as exc:
                         self.send_json({"error": str(exc)}, 400)
                         return
+            if isinstance(vs_in, dict) and "hide_emote_only" in vs_in:
+                if not isinstance(vs_in["hide_emote_only"], bool):
+                    self.send_json(
+                        {"error": "viewer_settings.hide_emote_only は真偽値 (true / false) で指定してください"},
+                        400,
+                    )
+                    return
             try:
                 config = save_twitch_config(
                     req_data,

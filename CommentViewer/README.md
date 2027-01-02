@@ -125,7 +125,8 @@ flowchart LR
 ## 使い方・カスタマイズ
 
 - **表示テーマ切替**: 管理ページ（`settings.html`）または URL パラメータ（`?theme=comic` スト6風コミック吹き出し / `?theme=default` ダークグラス）で即座に切り替えられます。
-- **管理ページ（`settings.html`）でできること**: 接続ステータス確認（Twitch / YouTube / ツイキャス / VOICEVOX / 翻訳）、読み上げ・翻訳・表示件数設定、Twitch タイトル／カテゴリ変更、YouTube 枠作成、ユーザー台帳（呼び方・メモ）、テスト発火。
+- **スタンプのみのコメントを非表示（Stamp Alert 併用向け）**: 管理ページ（`settings.html`）の「🎨 表示スタイル」→「スタンプのみのコメントを非表示（Stamp Alert 併用向け）」（`viewer_settings.hide_emote_only`、**既定 OFF**）を ON にすると、通常オーバーレイにおいて Twitch エモートまたは YouTube カスタム絵文字のみ（空白混在を含む）で構成されたコメントの表示・翻訳・字幕連動・VOICEVOX 読み上げをスキップします。テキスト付きコメント（テキスト＋スタンプ混在）・Unicode 標準絵文字のみ・ツイキャス・アラート・配信者モード（`?mode=streamer`）は非表示対象外です。なお、非表示になったコメントも重複排除・ユーザー台帳来訪記録・履歴（FeedLog）には従来どおり記録されます。
+- **管理ページ（`settings.html`）でできること**: 接続ステータス確認（Twitch / YouTube / ツイキャス / VOICEVOX / 翻訳）、読み上げ・翻訳・表示件数設定、スタンプのみコメント非表示切替、Twitch タイトル／カテゴリ変更、YouTube 枠作成、ユーザー台帳（呼び方・メモ）、テスト発火。
 - **配信者モード（`?mode=streamer`）**:
   - 配信画面には映さない配信者本人向けのダークテーマ監視・緊急操作画面です。
   - PC からは `http://localhost:8080/CommentViewer/index.html?mode=streamer`、iPad 等の LAN 端末からは `https://<PCのLAN IP または ホスト名.local>:8443/CommentViewer/index.html?mode=streamer` を開きます（HTTPS 設定は [docs/COMMON_SETUP.md](../docs/COMMON_SETUP.md#5-lan-経由ipad-等での-https-アクセス手順) を参照）。

@@ -53,6 +53,7 @@ const VIEWER_MODE = Object.freeze({
   allowStatusReport: !isStreamerMode,
   allowRemoteCommands: !isStreamerMode,
   allowUserLedger: !isStreamerMode,
+  allowHideEmoteOnly: !isStreamerMode,
   maxComments: isStreamerMode ? 300 : null,
   allowAutoHide: !isStreamerMode
 });
@@ -90,7 +91,8 @@ let settings = {
   read_alerts: true,
   translate_enabled: true,
   max_comments: 8,
-  hide_after_sec: 0
+  hide_after_sec: 0,
+  hide_emote_only: false
 };
 
 let currentAppliedTheme = null;
@@ -269,6 +271,8 @@ function setLog(text) {
  * ======================================================== */
 function applySettingsToUI(newSettings, saveRemote = true) {
   settings = Object.assign({}, settings, newSettings);
+  // T3: hide_emote_only は厳密な true のみ有効扱い（"false" や非 bool は安全側 false へ正規化）
+  settings.hide_emote_only = (settings.hide_emote_only === true);
 
   // ★重要: URLパラメータでテーマが指定されている場合は、localStorageやサーバー設定による上書きをブロックする！
   if (lockedUrlTheme) {

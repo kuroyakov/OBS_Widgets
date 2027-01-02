@@ -1442,6 +1442,7 @@ class TestWizardConfigStateDetection(_AdminServerTestBase):
                 "tts_volume": True,
                 "read_username": 1,
                 "max_comments": float("nan"),
+                "hide_emote_only": "true",
             },
             "widget_styles": {
                 "clock": {
@@ -1480,6 +1481,11 @@ class TestWizardConfigStateDetection(_AdminServerTestBase):
         self.assertTrue(detected_good["comment_viewer"])
         self.assertTrue(detected_good["clock"])
         self.assertTrue(detected_good["stamp_alert"])
+
+        # hide_emote_only は False(既定) で未変更、True のみ設定済みと判定されること
+        self.assertFalse(server_config._viewer_settings_modified({"hide_emote_only": False}))
+        self.assertFalse(server_config._viewer_settings_modified({"hide_emote_only": "true"}))
+        self.assertTrue(server_config._viewer_settings_modified({"hide_emote_only": True}))
 
 
 class TestAdminDashboardJsBehavior(unittest.TestCase):
