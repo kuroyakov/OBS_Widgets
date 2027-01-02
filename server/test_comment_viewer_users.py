@@ -318,6 +318,115 @@ class TestCommentViewerUsersHttpApi(unittest.TestCase):
         status, body = self._req("GET", "/api/comment-viewer/status")
         self.assertEqual(json.loads(body)["viewer_settings_seq"], seq_before + 1)
 
+    def test_hide_emote_only_default_compat_strict_bool_and_partial_merge(self):
+        from server import config as srv_config
+
+        # 本番定数と twitch_config.example.json の既定値確認 (T7)
+        self.assertIs(srv_config.DEFAULT_COMMENT_VIEWER_SETTINGS["hide_emote_only"], False)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "twitch_config.example.json"), "r", encoding="utf-8") as f:
+            example_cfg = json.load(f)
+        self.assertIs(example_cfg["viewer_settings"]["hide_emote_only"], False)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg_path = os.path.join(tmpdir, "twitch_config.json")
+            # 1. 既存設定ファイルに hide_emote_only キーが無い場合も既定 False で後方互換
+            initial_payload = {
+                "channel_name": "test_channel",
+                "viewer_settings": {"theme": "default", "tts_enabled": True},
+            }
+            with open(tmp_cfg_path, "w", encoding="utf-8") as f:
+                json.dump(initial_payload, f)
+
+            orig_cache = dict(srv_config._CONFIG_CACHE)
+            def _reset_cache():
+                srv_config._CONFIG_CACHE["key"] = None
+                srv_config._CONFIG_CACHE["value"] = None
+                srv_config._CONFIG_CACHE["status"] = None
+                srv_config._CONFIG_CACHE["explicit_enabled_widgets"] = None
+
+            try:
+                with mock.patch.object(srv_config, "CONFIG_FILE", tmp_cfg_path):
+                    _reset_cache()
+                    loaded = srv_config.load_twitch_config()
+                    self.assertIs(loaded["viewer_settings"]["hide_emote_only"], False)
+
+                    status, body = self._req("GET", "/api/config")
+                    self.assertEqual(status, 200)
+                    self.assertIs(json.loads(body)["viewer_settings"]["hide_emote_only"], False)
+
+                    # 2. 非 bool 破損値がファイルに入っていた場合もロード時は安全側 False (T3/T4)
+                    for corrupt_val in ("false", "true", 1, None, []):
+                        with open(tmp_cfg_path, "w", encoding="utf-8") as f:
+                            json.dump({"viewer_settings": {"hide_emote_only": corrupt_val}}, f)
+                        _reset_cache()
+                        loaded_corrupt = srv_config.load_twitch_config()
+                        self.assertIs(
+                            loaded_corrupt["viewer_settings"]["hide_emote_only"],
+                            False,
+                            f"corrupt value {corrupt_val!r} should sanitize to False",
+                        )
+
+                    # 正常な初期ファイルへ戻す
+                    with open(tmp_cfg_path, "w", encoding="utf-8") as f:
+                        json.dump(initial_payload, f)
+                    _reset_cache()
+                    with open(tmp_cfg_path, "r", encoding="utf-8") as f:
+                        before_raw = f.read()
+
+                    status, body = self._req("GET", "/api/comment-viewer/status")
+                    self.assertEqual(status, 200)
+                    seq_before = json.loads(body)["viewer_settings_seq"]
+
+                    # 3. save-config へ非 bool を渡すと 400 拒否・ファイル不変・seq 不変 (T3/T7)
+                    for bad_val in ("false", "true", 1, 0, None, []):
+                        status, err_body = self._req(
+                            "POST",
+                            "/api/twitch/save-config",
+                            {"viewer_settings": {"hide_emote_only": bad_val}},
+                        )
+                        self.assertEqual(status, 400, f"non-bool {bad_val!r} must be rejected with 400")
+                        self.assertIn("hide_emote_only", json.loads(err_body).get("error", ""))
+                        with open(tmp_cfg_path, "r", encoding="utf-8") as f:
+                            self.assertEqual(f.read(), before_raw)
+                        status, st_body = self._req("GET", "/api/comment-viewer/status")
+                        self.assertEqual(json.loads(st_body)["viewer_settings_seq"], seq_before)
+
+                    # save_twitch_config 直接呼び出しでも非 bool は ValueError で拒否されること
+                    with self.assertRaises(ValueError):
+                        srv_config.save_twitch_config(
+                            {"viewer_settings": {"hide_emote_only": "false"}},
+                            raise_on_error=True,
+                        )
+
+                    # 4. 正常 bool (True) 保存時は 200・ファイル保存・seq +1・GET /api/config に反映
+                    status, _ = self._req(
+                        "POST",
+                        "/api/twitch/save-config",
+                        {"viewer_settings": {"hide_emote_only": True}},
+                    )
+                    self.assertEqual(status, 200)
+                    status, st_body = self._req("GET", "/api/comment-viewer/status")
+                    self.assertEqual(json.loads(st_body)["viewer_settings_seq"], seq_before + 1)
+                    status, cfg_body = self._req("GET", "/api/config")
+                    self.assertEqual(status, 200)
+                    self.assertIs(json.loads(cfg_body)["viewer_settings"]["hide_emote_only"], True)
+
+                    # 5. Admin 側からの部分更新 ({ viewer_settings: { theme } }) でも hide_emote_only が保持される (T2)
+                    status, _ = self._req(
+                        "POST",
+                        "/api/twitch/save-config",
+                        {"viewer_settings": {"theme": "comic"}},
+                    )
+                    self.assertEqual(status, 200)
+                    status, cfg_body = self._req("GET", "/api/config")
+                    vs_after = json.loads(cfg_body)["viewer_settings"]
+                    self.assertEqual(vs_after["theme"], "comic")
+                    self.assertIs(vs_after["hide_emote_only"], True)
+            finally:
+                srv_config._CONFIG_CACHE.clear()
+                srv_config._CONFIG_CACHE.update(orig_cache)
+
     def test_hud_less_core_js_boots_without_errors(self):
         node_bin = shutil.which("node")
         if not node_bin:
