@@ -668,6 +668,444 @@ class TestUpdaterCore(unittest.TestCase):
             self.assertEqual(st_ok3["release"]["latest_version"], "1.4.0")
             self.assertEqual(len(ok_opener.calls), 2)
 
+            # check_remote=False still returns valid cached release without extra API calls
+            st_cached = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                check_remote=False,
+                opener=ok_opener,
+            )
+            self.assertFalse(st_cached["check_in_progress"])
+            self.assertIsNone(st_cached["check_error"])
+            self.assertIsNotNone(st_cached["release"])
+            self.assertEqual(st_cached["release"]["latest_version"], "1.4.0")
+            self.assertEqual(len(ok_opener.calls), 2)
+
+    def test_async_release_check_single_flight_cache_and_no_error_caching(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            rel = _sample_release_json("1.4.0", asset_size=1234)
+
+            updater._RELEASE_CHECK_CACHE.clear()
+            updater._ASYNC_CHECK_IN_PROGRESS.clear()
+            updater._ASYNC_CHECK_LAST_ERRORS.clear()
+
+            # 1. Single-flight async check with blocking opener
+            started = threading.Event()
+            release_gate = threading.Event()
+            calls: list[str] = []
+
+            class _BlockingOpener:
+                def open(self, req, timeout=None):
+                    url = req.full_url if hasattr(req, "full_url") else str(req)
+                    calls.append(url)
+                    started.set()
+                    release_gate.wait(timeout=5.0)
+                    return _FakeResp(json.dumps([rel]).encode("utf-8"), url)
+
+            blocking_opener = _BlockingOpener()
+            st1 = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                async_check=True,
+                opener=blocking_opener,
+            )
+            self.assertTrue(st1["check_in_progress"])
+            self.assertIsNone(st1["release"])
+            self.assertTrue(started.wait(timeout=3.0))
+
+            # Second concurrent async_check must NOT spawn a duplicate request
+            st2 = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                async_check=True,
+                opener=blocking_opener,
+            )
+            self.assertTrue(st2["check_in_progress"])
+            self.assertEqual(len(calls), 1)
+
+            # Release background worker and poll until complete
+            release_gate.set()
+            deadline = time.monotonic() + 5.0
+            final_st = None
+            while time.monotonic() < deadline:
+                final_st = updater.get_updater_status(base_dir=base, data_dir=data_dir)
+                if not final_st["check_in_progress"]:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final_st)
+            self.assertFalse(final_st["check_in_progress"])
+            self.assertIsNone(final_st["check_error"])
+            self.assertEqual(final_st["release"]["latest_version"], "1.4.0")
+            self.assertTrue(final_st["release"]["update_available"])
+            self.assertEqual(len(calls), 1)
+
+            # 2. Async check failure: normal GET must NOT consume error; poll_async=True consumes it once (ST-1 / T6 / low2)
+            updater._RELEASE_CHECK_CACHE.clear()
+            err_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: urllib.error.URLError("offline")})
+            st_err_start = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                async_check=True,
+                opener=err_opener,
+            )
+            self.assertTrue(st_err_start["check_in_progress"])
+
+            deadline = time.monotonic() + 5.0
+            normal_get = None
+            while time.monotonic() < deadline:
+                normal_get = updater.get_updater_status(base_dir=base, data_dir=data_dir)
+                if not normal_get["check_in_progress"]:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(normal_get)
+            self.assertFalse(normal_get["check_in_progress"])
+            self.assertIsNone(normal_get["check_error"])
+            self.assertIsNone(normal_get["release"])
+
+            # Explicit poll consumes the one-shot async error
+            err_poll = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+            self.assertFalse(err_poll["check_in_progress"])
+            self.assertIsNotNone(err_poll["check_error"])
+            self.assertIsNone(err_poll["release"])
+
+            # Subsequent poll must not see stale cached error
+            err_poll2 = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+            self.assertIsNone(err_poll2["check_error"])
+
+            # Retry with working opener recovers cleanly
+            ok_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8")})
+            updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                async_check=True,
+                opener=ok_opener,
+            )
+            deadline = time.monotonic() + 5.0
+            rec_poll = None
+            while time.monotonic() < deadline:
+                rec_poll = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+                if not rec_poll["check_in_progress"]:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(rec_poll)
+            self.assertIsNone(rec_poll["check_error"])
+            self.assertEqual(rec_poll["release"]["latest_version"], "1.4.0")
+
+    def test_async_check_completion_and_poll_no_toctou_result_drop(self):
+        """medium1 回帰: 非同期完了とポーリング取得の TOCTOU で結果を取りこぼさないこと。"""
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            rel = _sample_release_json("1.4.0", asset_size=1234)
+            ok_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8")})
+
+            for _ in range(40):
+                updater._RELEASE_CHECK_CACHE.clear()
+                updater._ASYNC_CHECK_IN_PROGRESS.clear()
+                updater._ASYNC_CHECK_LAST_ERRORS.clear()
+
+                gate = threading.Event()
+                orig_fetch = updater.fetch_latest_release_info
+
+                def _gated_fetch(*args, **kwargs):
+                    gate.wait(timeout=2.0)
+                    return orig_fetch(*args, **kwargs)
+
+                with mock.patch.object(updater, "fetch_latest_release_info", side_effect=_gated_fetch):
+                    st0 = updater.get_updater_status(
+                        base_dir=base,
+                        data_dir=data_dir,
+                        async_check=True,
+                        opener=ok_opener,
+                    )
+                    self.assertTrue(st0["check_in_progress"])
+                    gate.set()
+
+                    # Race poll against worker completion
+                    deadline = time.monotonic() + 5.0
+                    polled = None
+                    while time.monotonic() < deadline:
+                        polled = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+                        if not polled["check_in_progress"]:
+                            break
+                    self.assertIsNotNone(polled)
+                    self.assertFalse(polled["check_in_progress"])
+                    self.assertIsNotNone(
+                        polled["release"],
+                        "TOCTOU regression: check_in_progress became False without returning cached release",
+                    )
+                    self.assertEqual(polled["release"]["latest_version"], "1.4.0")
+
+    def test_async_check_thread_start_exception_does_not_stick_in_progress(self):
+        """low1 回帰: thread.start() 例外時に _ASYNC_CHECK_IN_PROGRESS が固着しないこと。"""
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            rel = _sample_release_json("1.4.0", asset_size=1234)
+            ok_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8")})
+
+            updater._RELEASE_CHECK_CACHE.clear()
+            updater._ASYNC_CHECK_IN_PROGRESS.clear()
+            updater._ASYNC_CHECK_LAST_ERRORS.clear()
+
+            with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                with self.assertRaises(RuntimeError):
+                    updater.get_updater_status(
+                        base_dir=base,
+                        data_dir=data_dir,
+                        async_check=True,
+                        opener=ok_opener,
+                    )
+
+            # Must not remain stuck in-progress
+            st_after = updater.get_updater_status(base_dir=base, data_dir=data_dir)
+            self.assertFalse(st_after["check_in_progress"])
+            self.assertEqual(len(updater._ASYNC_CHECK_IN_PROGRESS), 0)
+
+            # Subsequent async check succeeds cleanly
+            st_retry = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                async_check=True,
+                opener=ok_opener,
+            )
+            self.assertTrue(st_retry["check_in_progress"])
+            deadline = time.monotonic() + 5.0
+            final_st = None
+            while time.monotonic() < deadline:
+                final_st = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+                if not final_st["check_in_progress"]:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final_st)
+            self.assertFalse(final_st["check_in_progress"])
+            self.assertEqual(final_st["release"]["latest_version"], "1.4.0")
+
+    def test_async_check_stale_in_progress_recovers_with_timeout_error(self):
+        """PR #238 Gate 3 回帰: _ASYNC_CHECK_IN_PROGRESS が上限超過で滞留した場合に自動回収され、再確認できること。"""
+        import sys
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            rel = _sample_release_json("1.4.0", asset_size=1234)
+            ok_opener = _FakeOpener({updater.GITHUB_RELEASES_API_URL: json.dumps([rel]).encode("utf-8")})
+
+            updater._RELEASE_CHECK_CACHE.clear()
+            updater._ASYNC_CHECK_IN_PROGRESS.clear()
+            updater._ASYNC_CHECK_LAST_ERRORS.clear()
+
+            norm_base = os.path.normpath(os.path.abspath(base))
+            cache_key = (norm_base, "1.3.1", sys.platform)
+            updater._ASYNC_CHECK_IN_PROGRESS[cache_key] = time.monotonic() - (updater.ASYNC_CHECK_STALE_TIMEOUT_SEC + 5.0)
+
+            st_poll = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+            self.assertFalse(st_poll["check_in_progress"])
+            self.assertIsNotNone(st_poll["check_error"])
+            self.assertEqual(st_poll["check_error"]["code"], "check_timeout")
+            self.assertNotIn(cache_key, updater._ASYNC_CHECK_IN_PROGRESS)
+
+            # 回収後に再度非同期チェックを開始できること
+            st_retry = updater.get_updater_status(
+                base_dir=base,
+                data_dir=data_dir,
+                async_check=True,
+                opener=ok_opener,
+            )
+            self.assertTrue(st_retry["check_in_progress"])
+            deadline = time.monotonic() + 5.0
+            final_st = None
+            while time.monotonic() < deadline:
+                final_st = updater.get_updater_status(base_dir=base, data_dir=data_dir, poll_async=True)
+                if not final_st["check_in_progress"]:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final_st)
+            self.assertFalse(final_st["check_in_progress"])
+            self.assertEqual(final_st["release"]["latest_version"], "1.4.0")
+
+    def test_http_api_normal_get_does_not_consume_async_error_but_poll_does(self):
+        """low2 回帰: 通常 GET /api/updater/status は async エラーを消費せず、?check=poll のみが消費すること。"""
+        from http.server import ThreadingHTTPServer
+        import threading
+        import time
+        from server import handler as server_handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            updater._RELEASE_CHECK_CACHE.clear()
+            updater._ASYNC_CHECK_IN_PROGRESS.clear()
+            updater._ASYNC_CHECK_LAST_ERRORS.clear()
+
+            with (
+                mock.patch.object(server_handler, "BASE_DIR", base),
+                mock.patch.object(server_handler, "DATA_DIR", data_dir),
+                mock.patch.object(server_handler, "SELF_UPDATE_SUPPORTED", True),
+                mock.patch.object(server_handler, "INSTALL_MODE", "package"),
+                mock.patch.object(
+                    updater,
+                    "fetch_latest_release_info",
+                    side_effect=updater.UpdaterNetworkError("offline", code="network_error"),
+                ),
+            ):
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), server_handler.UnifiedWidgetHandler)
+                port = srv.server_port
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/updater/status?check=async", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                    # Wait via normal GET until background check finishes; normal GET must NOT consume check_error
+                    deadline = time.monotonic() + 5.0
+                    normal_body = None
+                    while time.monotonic() < deadline:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/updater/status", timeout=5) as resp:
+                            normal_body = json.loads(resp.read().decode("utf-8"))
+                        if not normal_body["check_in_progress"]:
+                            break
+                        time.sleep(0.02)
+                    self.assertIsNotNone(normal_body)
+                    self.assertFalse(normal_body["check_in_progress"])
+                    self.assertIsNone(normal_body["check_error"])
+
+                    # A second normal GET still does not consume the error
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/updater/status", timeout=5) as resp:
+                        normal_body2 = json.loads(resp.read().decode("utf-8"))
+                    self.assertIsNone(normal_body2["check_error"])
+
+                    # Explicit ?check=poll receives and consumes the error once
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/updater/status?check=poll", timeout=5) as resp:
+                        poll_body1 = json.loads(resp.read().decode("utf-8"))
+                    self.assertFalse(poll_body1["check_in_progress"])
+                    self.assertIsNotNone(poll_body1["check_error"])
+                    self.assertEqual(poll_body1["check_error"]["code"], "network_error")
+
+                    # Subsequent ?check=poll sees None
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/updater/status?check=poll", timeout=5) as resp:
+                        poll_body2 = json.loads(resp.read().decode("utf-8"))
+                    self.assertIsNone(poll_body2["check_error"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t.join(timeout=3)
+
+    def test_dev_and_source_suppress_async_and_remote_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_dir = _make_package_dir(os.path.join(tmp, "dev"), "1.3.1", add_git_dir=True)
+            src_dir = _make_package_dir(os.path.join(tmp, "src"), "1.3.1", add_marker=False)
+            data_dir = os.path.join(tmp, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            boom_opener = _FakeOpener({})
+
+            for label, target in (("dev", dev_dir), ("source", src_dir)):
+                for kwargs in (
+                    {"check_remote": True},
+                    {"async_check": True},
+                    {"async_check": True, "force_refresh": True},
+                ):
+                    with self.subTest(mode=label, kwargs=kwargs):
+                        st = updater.get_updater_status(
+                            base_dir=target,
+                            data_dir=data_dir,
+                            opener=boom_opener,
+                            **kwargs,
+                        )
+                        self.assertFalse(st["self_update_supported"])
+                        self.assertFalse(st["check_in_progress"])
+                        self.assertIsNone(st["release"])
+                        self.assertIsNone(st["check_error"])
+                        self.assertEqual(boom_opener.calls, [])
+
+    def test_http_api_updater_status_async_contract(self):
+        from http.server import ThreadingHTTPServer
+        import threading
+        import time
+        from server import handler as server_handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")
+            data_dir = os.path.join(tmp, "AppSupport", "OBS_Widgets", "data")
+            os.makedirs(data_dir, exist_ok=True)
+            updater._RELEASE_CHECK_CACHE.clear()
+            updater._ASYNC_CHECK_IN_PROGRESS.clear()
+            updater._ASYNC_CHECK_LAST_ERRORS.clear()
+
+            fake_release = {
+                "found": True,
+                "current_version": "1.3.1",
+                "latest_version": "1.5.0",
+                "tag_name": "obs-widgets-v1.5.0",
+                "update_available": True,
+                "asset_name": "obs-widgets-v1.5.0.zip",
+                "asset_size": 1000,
+                "download_url": "https://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.5.0/obs-widgets-v1.5.0.zip",
+                "checksums_url": "https://github.com/kuroyakov/OBS_Widgets/releases/download/obs-widgets-v1.5.0/SHA256SUMS.txt",
+                "signature_url": None,
+                "requires_bundled_python": False,
+                "html_url": "https://github.com/kuroyakov/OBS_Widgets/releases/tag/obs-widgets-v1.5.0",
+                "published_at": "2026-12-28T00:00:00Z",
+                "release_notes": "Release 1.5.0",
+                "checked_at": "2026-12-28T00:00:00Z",
+            }
+
+            with (
+                mock.patch.object(server_handler, "BASE_DIR", base),
+                mock.patch.object(server_handler, "DATA_DIR", data_dir),
+                mock.patch.object(server_handler, "SELF_UPDATE_SUPPORTED", True),
+                mock.patch.object(server_handler, "INSTALL_MODE", "package"),
+                mock.patch.object(updater, "fetch_latest_release_info", return_value=fake_release) as m_fetch,
+            ):
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), server_handler.UnifiedWidgetHandler)
+                port = srv.server_port
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    # Trigger async check
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/updater/status?check=async", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body1 = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body1["status"], "ok")
+                    self.assertEqual(body1["current_version"], "1.3.1")
+                    self.assertIn("check_in_progress", body1)
+
+                    # Poll until done
+                    deadline = time.monotonic() + 5.0
+                    body2 = None
+                    while time.monotonic() < deadline:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/updater/status", timeout=5) as resp:
+                            body2 = json.loads(resp.read().decode("utf-8"))
+                        if not body2["check_in_progress"] and body2["release"] is not None:
+                            break
+                        time.sleep(0.02)
+                    self.assertIsNotNone(body2)
+                    self.assertFalse(body2["check_in_progress"])
+                    self.assertEqual(body2["release"]["latest_version"], "1.5.0")
+                    self.assertTrue(body2["release"]["update_available"])
+                    self.assertEqual(m_fetch.call_count, 1)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t.join(timeout=3)
+
     def test_prepare_update_staging_progress_steps_are_monotonic(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = _make_package_dir(os.path.join(tmp, "obs-widgets"), "1.3.1")

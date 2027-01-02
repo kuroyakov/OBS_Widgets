@@ -555,6 +555,159 @@ class TestObsWidgetsLauncherLifecycleAndGuards(unittest.TestCase):
         shutdown_body = _extract_lua_function_body(self.source, "shutdown_server")
         self.assertIn("strip_err_prefix(err)", shutdown_body)
 
+    def test_update_display_ui_no_direct_apply_and_busy_separation(self):
+        # Issue #237: Lua画面への更新表示・直接適用禁止・state.busy分離 (ST-3)
+        self.assertNotIn("/api/updater/apply", self.source, "Lua launcher must never call /api/updater/apply")
+        self.assertNotIn("/api/updater/rollback", self.source, "Lua launcher must never call /api/updater/rollback")
+
+        props_body = _extract_lua_function_body(self.source, "script_properties")
+        self.assertIn('"update_status"', props_body)
+        self.assertIn("OBS_TEXT_INFO", props_body)
+        self.assertIn('"btn_check_update"', props_body)
+        self.assertIn("on_check_update_clicked", props_body)
+        self.assertIn("refresh_update_status_on_properties_open", props_body)
+        self.assertNotIn("state.props", props_body, "Must not cache obs_properties_t* globally")
+
+        apply_prop_body = _extract_lua_function_body(self.source, "apply_update_status_property")
+        self.assertIn("obs_property_set_description", apply_prop_body)
+        self.assertIn("obs_property_text_set_info_type", apply_prop_body)
+        self.assertIn("OBS_TEXT_INFO_WARNING", apply_prop_body)
+        self.assertIn("OBS_TEXT_INFO_NORMAL", apply_prop_body)
+
+        # ST-3: 既存のサーバー操作ボタンは state.update_checking でブロックされないこと
+        for fn in ("on_open_admin_clicked", "on_restart_clicked", "on_apply_port_clicked"):
+            body = _extract_lua_function_body(self.source, fn)
+            self.assertNotIn("update_checking", body, f"{fn} must not be blocked by state.update_checking")
+
+        # 更新チェックタイマー・応答反映は state.busy を書き換えないこと
+        for fn in ("request_async_update_check", "start_update_poll_timer", "apply_updater_status_response"):
+            body = _extract_lua_function_body(self.source, fn)
+            self.assertNotIn("state.busy =", body, f"{fn} must not mutate state.busy")
+
+        # 6時間定期チェックと世代ガード・アンロード時クリーンアップ
+        self.assertIn("UPDATE_CHECK_INTERVAL_SEC = 6 * 3600", self.source)
+        poll_body = _extract_lua_function_body(self.source, "start_update_poll_timer")
+        self.assertIn("ugen ~= state.update_gen", poll_body)
+        self.assertIn("state.unloaded", poll_body)
+
+        unload_body = _extract_lua_function_body(self.source, "script_unload")
+        self.assertIn("bump_update_generation()", unload_body)
+        self.assertIn("state.update_checking = false", unload_body)
+
+    def test_update_display_dev_source_guard_semver_and_pii_exclusion(self):
+        # 開発環境・配布外環境の表示文言と外部通信抑止
+        fmt_body = _extract_lua_function_body(self.source, "format_update_status_text")
+        self.assertIn("開発環境 / 自己更新無効", fmt_body)
+        self.assertIn("配布パッケージ以外 / 自己更新無効", fmt_body)
+        self.assertIn("管理画面から更新できます", fmt_body)
+        self.assertIn("最新です", fmt_body)
+        self.assertIn("更新を確認中...", fmt_body)
+        self.assertIn("更新確認に失敗しました", fmt_body)
+
+        # dev / source では ?check=async を送信しない
+        req_body = _extract_lua_function_body(self.source, "request_async_update_check")
+        self.assertIn("is_self_update_disabled_locally()", req_body)
+        self.assertLess(req_body.find("is_self_update_disabled_locally()"), req_body.find("fetch_updater_status"))
+
+        btn_body = _extract_lua_function_body(self.source, "on_check_update_clicked")
+        self.assertIn("is_self_update_disabled_locally()", btn_body)
+        self.assertIn("CHECK_UPDATE_DEBOUNCE_SEC", btn_body)
+        self.assertIn("return true", btn_body)
+
+        # 厳格 ASCII semver 検証と PII フィールド非抽出
+        semver_body = _extract_lua_function_body(self.source, "sanitize_semver")
+        self.assertIn("^%d+%.%d+%.%d+$", semver_body)
+
+        for forbidden_pii in ("backup_dir", "recovery_instructions", "channel_name", "streamer_name"):
+            self.assertNotIn(forbidden_pii, self.source, f"Launcher must not reference PII field: {forbidden_pii}")
+
+        # サーバー未起動時の補助読み取りは .git 存在時にマーカーを使わない
+        marker_body = _extract_lua_function_body(self.source, "read_package_marker_version")
+        self.assertIn("has_git_marker(base_dir)", marker_body)
+        self.assertIn("has_package_marker(base_dir)", marker_body)
+        self.assertIn("sanitize_semver", marker_body)
+
+        # T2: 一時失敗時に既存の「更新あり」状態を消失させない
+        apply_body = _extract_lua_function_body(self.source, "apply_updater_status_response")
+        self.assertIn("if info.update_available and info.latest_version then", apply_body)
+        fail_body = _extract_lua_function_body(self.source, "handle_update_check_failure")
+        self.assertIn("if info.update_available and info.latest_version then", fail_body)
+
+    def test_update_display_unfetched_resets_checking_and_uses_poll_mode(self):
+        """medium2 / low2 回帰: unfetched 応答時に checking 固着せず、ポーリングは ?check=poll を使うこと。"""
+        apply_body = _extract_lua_function_body(self.source, "apply_updater_status_response")
+        self.assertIn('if info.status == "checking" then', apply_body)
+        self.assertIn('info.status = "unknown"', apply_body)
+        self.assertIn("handle_update_check_failure()", apply_body)
+
+        fetch_body = _extract_lua_function_body(self.source, "fetch_updater_status")
+        self.assertIn('elseif check_mode == "poll" then', fetch_body)
+        self.assertIn("/api/updater/status?check=poll", fetch_body)
+
+        poll_body = _extract_lua_function_body(self.source, "start_update_poll_timer")
+        self.assertIn('fetch_updater_status(port, "poll", false)', poll_body)
+
+        btn_body = _extract_lua_function_body(self.source, "on_check_update_clicked")
+        self.assertIn('fetch_updater_status(state.active_port, "poll", false)', btn_body)
+
+        props_refresh_body = _extract_lua_function_body(self.source, "refresh_update_status_on_properties_open")
+        self.assertIn('state.update_checking and "poll" or false', props_refresh_body)
+
+    def test_update_check_never_sticks_in_checking_across_all_paths(self):
+        """PR #238 Gate 3 回帰: 上限到達・失敗・世代/ポート不一致・タイマー不発火・開き直しで「更新を確認中...」が固着しないこと。"""
+        # 1. 壁時計タイムアウト定数とヘルパーが存在すること
+        self.assertIn("UPDATE_CHECK_TIMEOUT_SEC = 25", self.source)
+        timeout_body = _extract_lua_function_body(self.source, "is_update_check_timed_out")
+        self.assertIn("UPDATE_CHECK_TIMEOUT_SEC", timeout_body)
+        self.assertIn("state.update_poll_timer == nil", timeout_body)
+
+        enforce_body = _extract_lua_function_body(self.source, "enforce_update_check_timeout")
+        self.assertIn("stop_update_poll_timer()", enforce_body)
+        self.assertIn("handle_update_check_failure()", enforce_body)
+
+        # 2. start_update_poll_timer: タイマー登録失敗・pcall 例外・ポート/世代不一致・壁時計上限で必ず解消されること
+        poll_body = _extract_lua_function_body(self.source, "start_update_poll_timer")
+        self.assertIn("clear_update_checking_state()", poll_body)
+        self.assertIn("pcall(function()", poll_body)
+        self.assertIn("is_update_check_timed_out()", poll_body)
+        self.assertIn("if not add_managed_timer(poll_cb, UPDATE_POLL_INTERVAL_MS) then", poll_body)
+        self.assertIn("handle_update_check_failure()", poll_body)
+
+        # 3. refresh_update_status_on_properties_open:
+        #    タイムアウト強制・HTTP 失敗時の checking 解消・エラー後 unfetched での自動再チェック抑止
+        props_refresh_body = _extract_lua_function_body(self.source, "refresh_update_status_on_properties_open")
+        self.assertIn("enforce_update_check_timeout()", props_refresh_body)
+        self.assertIn("if not ok then", props_refresh_body)
+        self.assertIn("handle_update_check_failure()", props_refresh_body)
+        self.assertIn('prev_status == "unknown"', props_refresh_body)
+        self.assertIn("state.update_info.last_check_ts == 0", props_refresh_body)
+
+        # 4. on_check_update_clicked:
+        #    タイムアウト強制・バックグラウンド完了済み結果の即時反映 (update_ui_dirty)
+        btn_body = _extract_lua_function_body(self.source, "on_check_update_clicked")
+        self.assertIn("enforce_update_check_timeout()", btn_body)
+        self.assertIn("elseif state.update_ui_dirty then", btn_body)
+        self.assertIn("is_update_check_timed_out()", btn_body)
+
+        # 5. start_periodic_update_timer: update_checking 固着時も periodic tick でタイムアウト回収できること
+        periodic_body = _extract_lua_function_body(self.source, "start_periodic_update_timer")
+        pos_enforce = periodic_body.find("enforce_update_check_timeout()")
+        pos_skip = periodic_body.find("if state.busy or state.update_checking then")
+        self.assertGreater(pos_enforce, -1)
+        self.assertLess(pos_enforce, pos_skip)
+
+        # 6. format_update_status_text / apply_update_status_property: 描画前タイムアウト強制と dirty クリア
+        fmt_body = _extract_lua_function_body(self.source, "format_update_status_text")
+        self.assertIn("enforce_update_check_timeout()", fmt_body)
+        apply_prop_body = _extract_lua_function_body(self.source, "apply_update_status_property")
+        self.assertIn("state.update_ui_dirty = false", apply_prop_body)
+
+        # 7. 手動確認完了時に「最新です」もログ出力して無言終了を防ぐこと
+        apply_body = _extract_lua_function_body(self.source, "apply_updater_status_response")
+        self.assertIn("if manual_pending then", apply_body)
+        self.assertIn("更新確認が完了しました", apply_body)
+        self.assertIn("state.update_ui_dirty = true", apply_body)
+
 
 class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
     """Lua ランチャーが依存する HTTP エンドポイント契約と curl 通信形式の実測検証。"""
@@ -933,6 +1086,254 @@ class TestObsWidgetsLauncherServerContractIntegration(unittest.TestCase):
         self.assertIsNone(code)
         self.assertIsNone(body)
         self.assertIn("[ERR-10]", err or "")
+
+    @staticmethod
+    def _lua_apply_updater_status(info: dict, body: str) -> str:
+        """obs_widgets_launcher.lua の apply_updater_status_response を忠実に再現する。"""
+        def _fail() -> str:
+            info["update_checking"] = False
+            if not (info.get("update_available") and info.get("latest_version")):
+                info["status"] = "error"
+            return "error"
+
+        trimmed = body.strip()
+        if not (trimmed.startswith("{") and trimmed.endswith("}")):
+            return _fail()
+        if not re.search(r'"status"\s*:\s*"ok"', trimmed):
+            return _fail()
+
+        def _extract_str(key: str):
+            m = re.search(rf'"{re.escape(key)}"\s*:\s*"([^"]*)"', trimmed)
+            return m.group(1) if m else None
+
+        def _extract_bool(key: str):
+            m = re.search(rf'"{re.escape(key)}"\s*:\s*(true|false)', trimmed)
+            if not m:
+                return None
+            return m.group(1) == "true"
+
+        def _semver(raw):
+            return raw if isinstance(raw, str) and re.fullmatch(r"\d+\.\d+\.\d+", raw) else None
+
+        ver = _semver(_extract_str("current_version"))
+        if ver:
+            info["current_version"] = ver
+        mode = _extract_str("install_mode")
+        if mode in ("dev", "package", "source"):
+            info["install_mode"] = mode
+        supported = _extract_bool("self_update_supported")
+        if supported is not None:
+            info["self_update_supported"] = supported
+
+        if info.get("self_update_supported") is False or info.get("install_mode") in ("dev", "source"):
+            info["update_checking"] = False
+            info["update_available"] = False
+            info["latest_version"] = None
+            info["status"] = "disabled"
+            return "disabled"
+
+        in_progress = _extract_bool("check_in_progress") is True
+        has_release = re.search(r'"release"\s*:\s*\{', trimmed) is not None
+        has_check_error = re.search(r'"check_error"\s*:\s*\{', trimmed) is not None
+
+        if in_progress:
+            info["update_checking"] = True
+            if not (info.get("update_available") and info.get("latest_version")):
+                info["status"] = "checking"
+            return "in_progress"
+
+        if has_check_error:
+            return _fail()
+
+        if has_release:
+            info["update_checking"] = False
+            latest_ver = _semver(_extract_str("latest_version"))
+            update_avail = _extract_bool("update_available") is True
+            if update_avail and latest_ver:
+                info["latest_version"] = latest_ver
+                info["update_available"] = True
+                info["status"] = "update_available"
+            else:
+                info["latest_version"] = latest_ver
+                info["update_available"] = False
+                info["status"] = "up_to_date"
+            return "done"
+
+        info["update_checking"] = False
+        if info.get("status") == "checking":
+            info["status"] = "unknown"
+        return "unfetched"
+
+    def _run_lua_style_curl_get(self, curl_bin: str, port: int, path: str):
+        cmd = (
+            f"{curl_bin} -sS --noproxy '*' --connect-timeout 1 --max-time 2 "
+            f"-w '\\n%{{http_code}}' -X 'GET' "
+            f"'http://127.0.0.1:{port}{path}' 2>/dev/null; "
+            "printf '\\n__OBS_CURL_EXIT__:%d' $?"
+        )
+        proc = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=5)
+        return self._parse_lua_curl_output(proc.stdout, popen_close_ok=True)
+
+    def test_update_status_curl_integration_real_handler_and_state_transitions(self):
+        """実 UnifiedWidgetHandler (dev) とモックサーバー (package 最新/更新あり/一時エラー) を curl で検証する。"""
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            self.skipTest("curl is not available in this environment")
+
+        # 1. 実 UnifiedWidgetHandler (開発環境 .git あり) -> dev / self_update_supported=false
+        from server.handler import UnifiedWidgetHandler
+
+        real_srv = ThreadingHTTPServer(("127.0.0.1", 0), UnifiedWidgetHandler)
+        real_port = real_srv.server_port
+        real_thread = threading.Thread(target=real_srv.serve_forever, daemon=True)
+        real_thread.start()
+        try:
+            ok, code, body, err = self._run_lua_style_curl_get(curl_bin, real_port, "/api/updater/status")
+            self.assertTrue(ok, err)
+            self.assertEqual(code, 200)
+            dev_info = {"update_available": False, "status": "unknown"}
+            outcome = self._lua_apply_updater_status(dev_info, body)
+            self.assertEqual(outcome, "disabled")
+            self.assertEqual(dev_info["install_mode"], "dev")
+            self.assertFalse(dev_info["self_update_supported"])
+            self.assertRegex(dev_info["current_version"], r"^\d+\.\d+\.\d+$")
+        finally:
+            real_srv.shutdown()
+            real_srv.server_close()
+            real_thread.join(timeout=3)
+
+        # 2. モックサーバー (package: 確認中 -> 更新あり -> 一時エラーでも更新あり維持 -> 最新へ遷移)
+        responses = {
+            "/api/updater/status?check=async": {
+                "status": "ok",
+                "current_version": "1.3.1",
+                "install_mode": "package",
+                "self_update_supported": True,
+                "check_in_progress": True,
+                "release": None,
+                "check_error": None,
+            },
+            "/api/updater/status?step=update": {
+                "status": "ok",
+                "current_version": "1.3.1",
+                "install_mode": "package",
+                "self_update_supported": True,
+                "check_in_progress": False,
+                "release": {
+                    "found": True,
+                    "current_version": "1.3.1",
+                    "latest_version": "1.4.0",
+                    "update_available": True,
+                },
+                "check_error": None,
+                "last_state": {"backup_dir": "/var/tmp/obs_widgets_backups_sample"},
+            },
+            "/api/updater/status?step=error": {
+                "status": "ok",
+                "current_version": "1.3.1",
+                "install_mode": "package",
+                "self_update_supported": True,
+                "check_in_progress": False,
+                "release": None,
+                "check_error": {"error": "network timeout", "code": "network_error", "transient": True},
+            },
+            "/api/updater/status?step=unfetched": {
+                "status": "ok",
+                "current_version": "1.3.1",
+                "install_mode": "package",
+                "self_update_supported": True,
+                "check_in_progress": False,
+                "release": None,
+                "check_error": None,
+            },
+            "/api/updater/status?step=latest": {
+                "status": "ok",
+                "current_version": "1.4.0",
+                "install_mode": "package",
+                "self_update_supported": True,
+                "check_in_progress": False,
+                "release": {
+                    "found": True,
+                    "current_version": "1.4.0",
+                    "latest_version": "1.4.0",
+                    "update_available": False,
+                },
+                "check_error": None,
+            },
+        }
+
+        class _MockUpdaterHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                payload = responses.get(self.path)
+                if payload is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        mock_srv = HTTPServer(("127.0.0.1", 0), _MockUpdaterHandler)
+        mock_port = mock_srv.server_port
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+        try:
+            pkg_info = {"update_available": False, "status": "unknown"}
+
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?check=async")
+            self.assertTrue(ok)
+            self.assertEqual(code, 200)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "in_progress")
+            self.assertTrue(pkg_info["update_checking"])
+            self.assertEqual(pkg_info["status"], "checking")
+
+            # medium2: checking 中に unfetched 応答を受けても checking 固着せず unknown へ復帰する
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=unfetched")
+            self.assertTrue(ok)
+            self.assertEqual(code, 200)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "unfetched")
+            self.assertFalse(pkg_info["update_checking"])
+            self.assertEqual(pkg_info["status"], "unknown")
+
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=update")
+            self.assertTrue(ok)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "done")
+            self.assertTrue(pkg_info["update_available"])
+            self.assertEqual(pkg_info["latest_version"], "1.4.0")
+            self.assertEqual(pkg_info["status"], "update_available")
+
+            # 既に update_available の状態で unfetched が返っても既存表示を保持する
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=unfetched")
+            self.assertTrue(ok)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "unfetched")
+            self.assertFalse(pkg_info["update_checking"])
+            self.assertEqual(pkg_info["status"], "update_available")
+
+            # T2: 一時エラーでも既存の「更新あり」状態を保持
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=error")
+            self.assertTrue(ok)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "error")
+            self.assertFalse(pkg_info["update_checking"])
+            self.assertTrue(pkg_info["update_available"])
+            self.assertEqual(pkg_info["latest_version"], "1.4.0")
+            self.assertEqual(pkg_info["status"], "update_available")
+
+            # 最新バージョン到達後は up_to_date へ更新
+            ok, code, body, _ = self._run_lua_style_curl_get(curl_bin, mock_port, "/api/updater/status?step=latest")
+            self.assertTrue(ok)
+            self.assertEqual(self._lua_apply_updater_status(pkg_info, body), "done")
+            self.assertFalse(pkg_info["update_available"])
+            self.assertEqual(pkg_info["status"], "up_to_date")
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+            mock_thread.join(timeout=3)
 
 
 if __name__ == "__main__":

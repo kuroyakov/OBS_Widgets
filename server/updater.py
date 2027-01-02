@@ -161,7 +161,10 @@ _UPDATER_LOCK = threading.RLock()
 _STATE_CORRUPT_NOTICES: dict[str, dict[str, str]] = {}
 _PREPARING_PROGRESS: dict[str, dict[str, Any]] = {}
 RELEASE_CHECK_CACHE_TTL_SEC = 120.0
+ASYNC_CHECK_STALE_TIMEOUT_SEC = 30.0
 _RELEASE_CHECK_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+_ASYNC_CHECK_IN_PROGRESS: dict[tuple[str, str, str], float] = {}
+_ASYNC_CHECK_LAST_ERRORS: dict[tuple[str, str, str], dict[str, Any]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -2400,18 +2403,115 @@ def prepare_and_launch_rollback(
         raise
 
 
+def _get_cached_release_locked(
+    cache_key: tuple[str, str, str],
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any] | None:
+    """`_UPDATER_LOCK` 保持中に有効なキャッシュ済みリリース情報を返す。"""
+    if force_refresh:
+        return None
+    entry = _RELEASE_CHECK_CACHE.get(cache_key)
+    if entry is not None and time.monotonic() < entry[0]:
+        return dict(entry[1])
+    return None
+
+
+def _is_async_check_in_progress_locked(cache_key: tuple[str, str, str]) -> bool:
+    """`_UPDATER_LOCK` 保持中に非同期チェックが実行中かを返す（上限超過の固着を自動回収）。"""
+    started_at = _ASYNC_CHECK_IN_PROGRESS.get(cache_key)
+    if started_at is None:
+        return False
+    if (time.monotonic() - started_at) >= ASYNC_CHECK_STALE_TIMEOUT_SEC:
+        _ASYNC_CHECK_IN_PROGRESS.pop(cache_key, None)
+        _ASYNC_CHECK_LAST_ERRORS[cache_key] = {
+            "error": "更新確認がタイムアウトしました。時間をおいて再試行してください。",
+            "code": "check_timeout",
+            "transient": True,
+            "error_category": "network",
+        }
+        return False
+    return True
+
+
+def _start_async_release_check(
+    *,
+    cache_key: tuple[str, str, str],
+    current_version: str,
+    base_dir: str,
+    platform: str | None = None,
+    opener: Any = None,
+    ssl_context: ssl.SSLContext | None = None,
+    ssl_info: dict[str, Any] | None = None,
+) -> bool:
+    """単一実行ロック付きでバックグラウンドリリース確認スレッドを起動する。"""
+    started_at = time.monotonic()
+    with _UPDATER_LOCK:
+        if _is_async_check_in_progress_locked(cache_key):
+            return False
+        _ASYNC_CHECK_IN_PROGRESS[cache_key] = started_at
+        _ASYNC_CHECK_LAST_ERRORS.pop(cache_key, None)
+
+    def _worker() -> None:
+        result_info: dict[str, Any] | None = None
+        error_payload: dict[str, Any] | None = None
+        try:
+            result_info = fetch_latest_release_info(
+                current_version=current_version,
+                base_dir=base_dir,
+                platform=platform,
+                opener=opener,
+                ssl_context=ssl_context,
+                ssl_info=ssl_info,
+            )
+        except UpdaterError as exc:
+            # エラー応答はキャッシュせず、直近ポーリング用に 1 回限り保持する (T6 / ST-1)
+            error_payload = exc.to_dict()
+        except Exception:
+            error_payload = {
+                "error": "更新確認中に予期しないエラーが発生しました。",
+                "code": "updater_error",
+                "transient": True,
+                "error_category": "internal",
+            }
+        finally:
+            with _UPDATER_LOCK:
+                if result_info is not None:
+                    _RELEASE_CHECK_CACHE[cache_key] = (
+                        time.monotonic() + RELEASE_CHECK_CACHE_TTL_SEC,
+                        dict(result_info),
+                    )
+                    _ASYNC_CHECK_LAST_ERRORS.pop(cache_key, None)
+                elif error_payload is not None:
+                    _ASYNC_CHECK_LAST_ERRORS[cache_key] = error_payload
+                if _ASYNC_CHECK_IN_PROGRESS.get(cache_key) == started_at:
+                    _ASYNC_CHECK_IN_PROGRESS.pop(cache_key, None)
+
+    try:
+        thread = threading.Thread(target=_worker, name="obs-widgets-updater-check", daemon=True)
+        thread.start()
+    except Exception:
+        with _UPDATER_LOCK:
+            if _ASYNC_CHECK_IN_PROGRESS.get(cache_key) == started_at:
+                _ASYNC_CHECK_IN_PROGRESS.pop(cache_key, None)
+        raise
+    return True
+
+
 def get_updater_status(
     *,
     base_dir: str | os.PathLike[str] | None = None,
     data_dir: str | os.PathLike[str] | None = None,
     check_remote: bool = False,
+    async_check: bool = False,
+    poll_async: bool = False,
     force_refresh: bool = False,
     platform: str | None = None,
     opener: Any = None,
     ssl_context: ssl.SSLContext | None = None,
     ssl_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """管理画面向けのアップデーター現在状態（＋任意で最新リリース確認）を返す。"""
+    """管理画面・Lua ランチャー向けのアップデーター現在状態（＋任意で最新リリース確認）を返す。"""
     norm_base = _norm_abs(server_config.BASE_DIR if base_dir is None else base_dir)
     norm_data = _norm_abs(server_config.DATA_DIR if data_dir is None else data_dir)
     policy = get_self_update_policy(norm_base)
@@ -2429,20 +2529,45 @@ def get_updater_status(
 
     release_info: dict[str, Any] | None = None
     check_error: dict[str, Any] | None = None
-    if check_remote and policy["self_update_supported"]:
+    check_in_progress = False
+    if policy["self_update_supported"]:
         cache_key = (norm_base, policy["current_version"], target_platform)
-        now_mono = time.monotonic()
-        cached: dict[str, Any] | None = None
-        if not force_refresh:
+
+        if check_remote:
             with _UPDATER_LOCK:
-                entry = _RELEASE_CHECK_CACHE.get(cache_key)
-                if entry is not None and now_mono < entry[0]:
-                    cached = dict(entry[1])
-        if cached is not None:
-            release_info = cached
-        else:
-            try:
-                release_info = fetch_latest_release_info(
+                cached = _get_cached_release_locked(cache_key, force_refresh=force_refresh)
+            if cached is not None:
+                release_info = cached
+            else:
+                try:
+                    release_info = fetch_latest_release_info(
+                        current_version=policy["current_version"],
+                        base_dir=norm_base,
+                        platform=platform,
+                        opener=opener,
+                        ssl_context=ssl_context,
+                        ssl_info=ssl_info,
+                    )
+                    with _UPDATER_LOCK:
+                        _RELEASE_CHECK_CACHE[cache_key] = (
+                            time.monotonic() + RELEASE_CHECK_CACHE_TTL_SEC,
+                            dict(release_info),
+                        )
+                        _ASYNC_CHECK_LAST_ERRORS.pop(cache_key, None)
+                except UpdaterError as exc:
+                    # エラー応答はキャッシュしない (T6 / ST-1)
+                    check_error = exc.to_dict()
+            with _UPDATER_LOCK:
+                check_in_progress = _is_async_check_in_progress_locked(cache_key)
+        elif async_check:
+            with _UPDATER_LOCK:
+                cached = _get_cached_release_locked(cache_key, force_refresh=force_refresh)
+                if cached is not None:
+                    release_info = cached
+                    check_in_progress = _is_async_check_in_progress_locked(cache_key)
+            if release_info is None:
+                _start_async_release_check(
+                    cache_key=cache_key,
                     current_version=policy["current_version"],
                     base_dir=norm_base,
                     platform=platform,
@@ -2450,14 +2575,13 @@ def get_updater_status(
                     ssl_context=ssl_context,
                     ssl_info=ssl_info,
                 )
-                with _UPDATER_LOCK:
-                    _RELEASE_CHECK_CACHE[cache_key] = (
-                        time.monotonic() + RELEASE_CHECK_CACHE_TTL_SEC,
-                        dict(release_info),
-                    )
-            except UpdaterError as exc:
-                # エラー応答はキャッシュしない (T6 / ST-1)
-                check_error = exc.to_dict()
+                check_in_progress = True
+        else:
+            with _UPDATER_LOCK:
+                check_in_progress = _is_async_check_in_progress_locked(cache_key)
+                release_info = _get_cached_release_locked(cache_key, force_refresh=force_refresh)
+                if poll_async and not check_in_progress:
+                    check_error = _ASYNC_CHECK_LAST_ERRORS.pop(cache_key, None)
 
     public_backups = [
         {
@@ -2504,6 +2628,7 @@ def get_updater_status(
         "can_rollback": bool(policy["self_update_supported"] and not busy and len(public_backups) > 0),
         "release": release_info,
         "check_error": check_error,
+        "check_in_progress": bool(check_in_progress),
         "last_state": public_state,
         "corrupt_state_warning": corrupt_notice,
         "backups": public_backups,
