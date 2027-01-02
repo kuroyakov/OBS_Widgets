@@ -95,8 +95,12 @@ let settings = {
   hide_emote_only: false
 };
 
+let currentAppliedTheme = null;
+
 function applyTheme(themeName) {
   const effectiveTheme = (themeName === 'comic') ? 'comic' : 'default';
+  const prevTheme = currentAppliedTheme;
+  currentAppliedTheme = effectiveTheme;
   settings.theme = effectiveTheme;
   document.body.classList.remove('theme-default', 'theme-comic');
   document.body.classList.add(`theme-${effectiveTheme}`);
@@ -106,6 +110,14 @@ function applyTheme(themeName) {
   }
   if (selTheme) {
     selTheme.value = effectiveTheme;
+  }
+  if (
+    prevTheme !== null &&
+    prevTheme !== effectiveTheme &&
+    !VIEWER_MODE.isStreamer &&
+    typeof rerenderExistingFeedForTheme === 'function'
+  ) {
+    rerenderExistingFeedForTheme(effectiveTheme);
   }
 }
 applyTheme(settings.theme);

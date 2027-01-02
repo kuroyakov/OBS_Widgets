@@ -304,8 +304,278 @@ function createBubbleTailSvg() {
   svg.setAttribute('class', 'bubble-tail');
   svg.setAttribute('viewBox', '0 0 28 14');
   svg.setAttribute('aria-hidden', 'true');
-  svg.innerHTML = '<path d="M 12,13 L 1,1 L 25,13 Z" fill="#000000" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/><line x1="12" y1="13" x2="25" y2="13" stroke="#000000" stroke-width="3"/>';
+  const fillPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  fillPath.setAttribute('class', 'bubble-tail-fill');
+  fillPath.setAttribute('d', 'M 12,11 L 1,1 L 25,11 Z');
+  const strokePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  strokePath.setAttribute('class', 'bubble-tail-stroke');
+  strokePath.setAttribute('d', 'M 12,12 L 1,1 L 25,12');
+  svg.appendChild(fillPath);
+  svg.appendChild(strokePath);
   return svg;
+}
+
+// 既存コメントカードのDOMを確定済みデータから純粋再構築する（副作用なし）
+function renderCommentCardContent(card, data, themeName, { isRerender = false } = {}) {
+  const wasFadingOut = Boolean(
+    card && card.classList && typeof card.classList.contains === 'function'
+      ? card.classList.contains('fading-out')
+      : (card && typeof card.className === 'string' && card.className.split(/\s+/).includes('fading-out'))
+  );
+  if (card && typeof card.removeChild === 'function') {
+    while (card.firstChild) {
+      card.removeChild(card.firstChild);
+    }
+  } else if (card && Array.isArray(card.children)) {
+    card.children.length = 0;
+  }
+  const classes = ['feed-item', 'comment-card'];
+  if (isRerender) classes.push('no-pop-in');
+  if (wasFadingOut) classes.push('fading-out');
+  card.className = classes.join(' ');
+
+  const effectiveTheme = (themeName === 'comic') ? 'comic' : 'default';
+  const {
+    platform,
+    userLogin,
+    userName,
+    userColor,
+    avatarUrl,
+    badges,
+    fragments,
+    japaneseResult,
+    finalJapaneseText
+  } = data;
+
+  if (effectiveTheme === 'comic') {
+    // コミック吹き出しスタイル（スト6風）
+    if (userName) {
+      const header = document.createElement('div');
+      header.className = 'comment-header';
+
+      header.appendChild(createUserAvatarElement(userName, userColor, avatarUrl, userLogin, platform));
+
+      const pill = document.createElement('div');
+      pill.className = 'author-pill';
+
+      pill.appendChild(createPlatformIconBadge(platform));
+
+      badges.forEach(b => {
+        const span = document.createElement('span');
+        span.className = `role-badge ${b.cls}`;
+        span.textContent = b.label;
+        pill.appendChild(span);
+      });
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'user-name';
+      nameEl.style.color = userColor || '#a970ff';
+      nameEl.textContent = (userName && !userName.startsWith('@')) ? `@${userName}` : userName;
+      pill.appendChild(nameEl);
+
+      if (japaneseResult.isTranslated) {
+        const langBadge = document.createElement('span');
+        langBadge.className = 'lang-badge';
+        langBadge.textContent = `🌐 ${japaneseResult.lang}→JA`;
+        pill.appendChild(langBadge);
+      }
+
+      header.appendChild(pill);
+      card.appendChild(header);
+    }
+
+    const bubble = document.createElement('div');
+    bubble.className = 'comment-bubble';
+    if (!userName) {
+      bubble.classList.add('no-header');
+    }
+
+    const body = document.createElement('div');
+    body.className = 'comment-body';
+    appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapaneseText);
+
+    bubble.appendChild(body);
+    if (userName) {
+      bubble.appendChild(createBubbleTailSvg());
+    }
+    card.appendChild(bubble);
+    return;
+  }
+
+  // 元のスタンダード（ダークグラス）スタイル
+  const header = document.createElement('div');
+  header.className = 'comment-header';
+
+  header.appendChild(createPlatformIconBadge(platform));
+
+  badges.forEach(b => {
+    const span = document.createElement('span');
+    span.className = `role-badge ${b.cls}`;
+    span.textContent = b.label;
+    header.appendChild(span);
+  });
+
+  const nameEl = document.createElement('span');
+  nameEl.className = 'user-name';
+  nameEl.style.color = userColor || '#a970ff';
+  nameEl.textContent = userName || '匿名ユーザー';
+  header.appendChild(nameEl);
+
+  if (japaneseResult.isTranslated) {
+    const langBadge = document.createElement('span');
+    langBadge.className = 'lang-badge';
+    langBadge.textContent = `🌐 ${japaneseResult.lang}→JA`;
+    header.appendChild(langBadge);
+  }
+
+  const body = document.createElement('div');
+  body.className = 'comment-body';
+  appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapaneseText);
+
+  card.appendChild(header);
+  card.appendChild(body);
+}
+
+// 既存アラートカードのDOMを確定済みデータから純粋再構築する（副作用なし）
+function renderAlertCardContent(card, data, themeName, { isRerender = false } = {}) {
+  const wasFadingOut = Boolean(
+    card && card.classList && typeof card.classList.contains === 'function'
+      ? card.classList.contains('fading-out')
+      : (card && typeof card.className === 'string' && card.className.split(/\s+/).includes('fading-out'))
+  );
+  if (card && typeof card.removeChild === 'function') {
+    while (card.firstChild) {
+      card.removeChild(card.firstChild);
+    }
+  } else if (card && Array.isArray(card.children)) {
+    card.children.length = 0;
+  }
+
+  const effectiveTheme = (themeName === 'comic') ? 'comic' : 'default';
+  const {
+    platform,
+    kind,
+    typeLabel,
+    titleText,
+    finalInputJa,
+    effectiveUserName,
+    userLogin,
+    userColor,
+    avatarUrl,
+    badges
+  } = data;
+
+  if (effectiveTheme === 'comic') {
+    const classes = ['feed-item', 'comment-card', 'alert-card-comic', `alert-${kind}`];
+    if (isRerender) classes.push('no-pop-in');
+    if (wasFadingOut) classes.push('fading-out');
+    card.className = classes.join(' ');
+
+    if (effectiveUserName) {
+      const header = document.createElement('div');
+      header.className = 'comment-header';
+
+      header.appendChild(createUserAvatarElement(effectiveUserName, userColor, avatarUrl, userLogin, platform));
+
+      const pill = document.createElement('div');
+      pill.className = 'author-pill';
+
+      pill.appendChild(createPlatformIconBadge(platform));
+
+      const alertBadge = document.createElement('span');
+      alertBadge.className = `role-badge alert-badge-${kind}`;
+      alertBadge.textContent = typeLabel;
+      pill.appendChild(alertBadge);
+
+      badges.forEach(b => {
+        const span = document.createElement('span');
+        span.className = `role-badge ${b.cls}`;
+        span.textContent = b.label;
+        pill.appendChild(span);
+      });
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'user-name';
+      nameEl.style.color = userColor || (kind === 'cheer' ? '#f59e0b' : (kind === 'redemption' ? '#10b981' : (kind === 'milestone' ? '#f97316' : '#a970ff')));
+      nameEl.textContent = (effectiveUserName && !effectiveUserName.startsWith('@')) ? `@${effectiveUserName}` : effectiveUserName;
+      pill.appendChild(nameEl);
+
+      header.appendChild(pill);
+      card.appendChild(header);
+    }
+
+    const bubble = document.createElement('div');
+    bubble.className = `comment-bubble alert-bubble alert-bubble-${kind}`;
+    if (!effectiveUserName) {
+      bubble.classList.add('no-header');
+    }
+
+    const alertActionLine = document.createElement('div');
+    alertActionLine.className = 'alert-action-line';
+    alertActionLine.textContent = titleText;
+    bubble.appendChild(alertActionLine);
+
+    if (finalInputJa) {
+      const body = document.createElement('div');
+      body.className = 'comment-body alert-comment-body';
+      body.textContent = finalInputJa;
+      bubble.appendChild(body);
+    }
+
+    if (effectiveUserName) {
+      bubble.appendChild(createBubbleTailSvg());
+    }
+    card.appendChild(bubble);
+    return;
+  }
+
+  // 元のスタンダード（ダークグラス）スタイル
+  const classes = ['feed-item', 'alert-card', `alert-${kind}`];
+  if (isRerender) classes.push('no-pop-in');
+  if (wasFadingOut) classes.push('fading-out');
+  card.className = classes.join(' ');
+
+  const top = document.createElement('div');
+  top.className = 'alert-top';
+
+  const pill = document.createElement('span');
+  pill.className = 'alert-type-label';
+  pill.appendChild(createPlatformIconBadge(platform));
+  const pillText = document.createElement('span');
+  pillText.textContent = typeLabel;
+  pill.appendChild(pillText);
+  top.appendChild(pill);
+
+  const title = document.createElement('div');
+  title.className = 'alert-title';
+  title.textContent = titleText;
+
+  card.appendChild(top);
+  card.appendChild(title);
+
+  if (finalInputJa) {
+    const msg = document.createElement('div');
+    msg.className = 'alert-message';
+    msg.textContent = finalInputJa;
+    card.appendChild(msg);
+  }
+}
+
+// テーマ切替時に表示中の既存コメント・アラートDOMを純粋再描画する（配信者モード対象外）
+function rerenderExistingFeedForTheme(themeName) {
+  if (typeof VIEWER_MODE !== 'undefined' && VIEWER_MODE.isStreamer) return;
+  if (!stage) return;
+  const effectiveTheme = (themeName === 'comic') ? 'comic' : 'default';
+  const children = Array.from(stage.children || []);
+  for (const card of children) {
+    const data = card && card._feedRenderData;
+    if (!data) continue;
+    if (data.itemKind === 'comment') {
+      renderCommentCardContent(card, data, effectiveTheme, { isRerender: true });
+    } else if (data.itemKind === 'alert') {
+      renderAlertCardContent(card, data, effectiveTheme, { isRerender: true });
+    }
+  }
 }
 
 // チャットテキストおよび絵文字要素を body に展開する共通ヘルパー
@@ -567,100 +837,28 @@ async function processIncomingChatInternal({
       card.appendChild(origEl);
     }
 
-  } else if (settings.theme === 'comic') {
-    // ========================================================
-    // コミック吹き出しスタイル（スト6風）
-    // 1行目: [アバター] [名前ピル]
-    // 2行目: [コメント吹き出し (上部テールがアバターに刺さる)]
-    // ========================================================
-    if (userName) {
-      const header = document.createElement('div');
-      header.className = 'comment-header';
-
-      header.appendChild(createUserAvatarElement(userName, userColor, avatarUrl, userLogin, platform));
-
-      const pill = document.createElement('div');
-      pill.className = 'author-pill';
-
-      pill.appendChild(createPlatformIconBadge(platform));
-
-      badges.forEach(b => {
-        const span = document.createElement('span');
-        span.className = `role-badge ${b.cls}`;
-        span.textContent = b.label;
-        pill.appendChild(span);
-      });
-
-      const nameEl = document.createElement('span');
-      nameEl.className = 'user-name';
-      nameEl.style.color = userColor || '#a970ff';
-      nameEl.textContent = (userName && !userName.startsWith('@')) ? `@${userName}` : userName;
-      pill.appendChild(nameEl);
-
-      if (japaneseResult.isTranslated) {
-        const langBadge = document.createElement('span');
-        langBadge.className = 'lang-badge';
-        langBadge.textContent = `🌐 ${japaneseResult.lang}→JA`;
-        pill.appendChild(langBadge);
-        notifyForeignCommentToJimakuChan(japaneseResult.lang);
-      }
-
-      header.appendChild(pill);
-      card.appendChild(header);
-    }
-
-    const bubble = document.createElement('div');
-    bubble.className = 'comment-bubble';
-    if (!userName) {
-      bubble.classList.add('no-header');
-    }
-
-    const body = document.createElement('div');
-    body.className = 'comment-body';
-    appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapaneseText);
-
-    bubble.appendChild(body);
-    if (userName) {
-      bubble.appendChild(createBubbleTailSvg());
-    }
-    card.appendChild(bubble);
-
   } else {
-    // ========================================================
-    // 元のスタンダード（ダークグラス）スタイル（100%完全再現）
-    // ========================================================
-    const header = document.createElement('div');
-    header.className = 'comment-header';
-
-    header.appendChild(createPlatformIconBadge(platform));
-
-    badges.forEach(b => {
-      const span = document.createElement('span');
-      span.className = `role-badge ${b.cls}`;
-      span.textContent = b.label;
-      header.appendChild(span);
-    });
-
-    const nameEl = document.createElement('span');
-    nameEl.className = 'user-name';
-    nameEl.style.color = userColor || '#a970ff';
-    nameEl.textContent = userName || '匿名ユーザー';
-    header.appendChild(nameEl);
-
+    const commentRenderData = {
+      itemKind: 'comment',
+      platform,
+      userLogin: userLogin || '',
+      userName: userName || '',
+      userColor: userColor || '',
+      avatarUrl: avatarUrl || '',
+      badges: Array.isArray(badges) ? badges.map(b => ({ label: b.label, cls: b.cls })) : [],
+      fragments: Array.isArray(fragments) ? fragments.map(f => Object.assign({}, f)) : [],
+      japaneseResult: {
+        text: finalJapaneseText,
+        isTranslated: Boolean(japaneseResult.isTranslated),
+        lang: japaneseResult.lang || 'JA'
+      },
+      finalJapaneseText
+    };
+    card._feedRenderData = commentRenderData;
+    renderCommentCardContent(card, commentRenderData, settings.theme, { isRerender: false });
     if (japaneseResult.isTranslated) {
-      const langBadge = document.createElement('span');
-      langBadge.className = 'lang-badge';
-      langBadge.textContent = `🌐 ${japaneseResult.lang}→JA`;
-      header.appendChild(langBadge);
       notifyForeignCommentToJimakuChan(japaneseResult.lang);
     }
-
-    const body = document.createElement('div');
-    body.className = 'comment-body';
-    appendChatFragmentsToBody(body, japaneseResult, fragments, finalJapaneseText);
-
-    card.appendChild(header);
-    card.appendChild(body);
   }
 
   appendFeedElement(card);
@@ -791,100 +989,22 @@ async function handleIncomingAlert({
       }
     }
 
-  } else if (settings.theme === 'comic') {
-    // ========================================================
-    // コミック吹き出しスタイル（スト6風）
-    // 1行目: [アバター] [名前ピル (プラットフォーム + 種別バッジ + ユーザー名)]
-    // 2行目: [コメント吹き出し (上部テールがアバターに刺さる)]
-    // ========================================================
-    card.className = `feed-item comment-card alert-card-comic alert-${kind}`;
-
-    if (effectiveUserName) {
-      const header = document.createElement('div');
-      header.className = 'comment-header';
-
-      header.appendChild(createUserAvatarElement(effectiveUserName, userColor, avatarUrl, userLogin, platform));
-
-      const pill = document.createElement('div');
-      pill.className = 'author-pill';
-
-      pill.appendChild(createPlatformIconBadge(platform));
-
-      const alertBadge = document.createElement('span');
-      alertBadge.className = `role-badge alert-badge-${kind}`;
-      alertBadge.textContent = typeLabel;
-      pill.appendChild(alertBadge);
-
-      badges.forEach(b => {
-        const span = document.createElement('span');
-        span.className = `role-badge ${b.cls}`;
-        span.textContent = b.label;
-        pill.appendChild(span);
-      });
-
-      const nameEl = document.createElement('span');
-      nameEl.className = 'user-name';
-      nameEl.style.color = userColor || (kind === 'cheer' ? '#f59e0b' : (kind === 'redemption' ? '#10b981' : (kind === 'milestone' ? '#f97316' : '#a970ff')));
-      nameEl.textContent = (effectiveUserName && !effectiveUserName.startsWith('@')) ? `@${effectiveUserName}` : effectiveUserName;
-      pill.appendChild(nameEl);
-
-      header.appendChild(pill);
-      card.appendChild(header);
-    }
-
-    const bubble = document.createElement('div');
-    bubble.className = `comment-bubble alert-bubble alert-bubble-${kind}`;
-    if (!effectiveUserName) {
-      bubble.classList.add('no-header');
-    }
-
-    const alertActionLine = document.createElement('div');
-    alertActionLine.className = 'alert-action-line';
-    alertActionLine.textContent = titleText;
-    bubble.appendChild(alertActionLine);
-
-    if (finalInputJa) {
-      const body = document.createElement('div');
-      body.className = 'comment-body alert-comment-body';
-      body.textContent = finalInputJa;
-      bubble.appendChild(body);
-    }
-
-    if (effectiveUserName) {
-      bubble.appendChild(createBubbleTailSvg());
-    }
-    card.appendChild(bubble);
-
   } else {
-    // ========================================================
-    // 元のスタンダード（ダークグラス）スタイル
-    // ========================================================
-    card.className = `feed-item alert-card alert-${kind}`;
-
-    const top = document.createElement('div');
-    top.className = 'alert-top';
-
-    const pill = document.createElement('span');
-    pill.className = 'alert-type-label';
-    pill.appendChild(createPlatformIconBadge(platform));
-    const pillText = document.createElement('span');
-    pillText.textContent = typeLabel;
-    pill.appendChild(pillText);
-    top.appendChild(pill);
-
-    const title = document.createElement('div');
-    title.className = 'alert-title';
-    title.textContent = titleText;
-
-    card.appendChild(top);
-    card.appendChild(title);
-
-    if (finalInputJa) {
-      const msg = document.createElement('div');
-      msg.className = 'alert-message';
-      msg.textContent = finalInputJa;
-      card.appendChild(msg);
-    }
+    const alertRenderData = {
+      itemKind: 'alert',
+      platform,
+      kind,
+      typeLabel: typeLabel || '',
+      titleText: titleText || '',
+      finalInputJa: finalInputJa || '',
+      effectiveUserName: effectiveUserName || '',
+      userLogin: userLogin || '',
+      userColor: userColor || '',
+      avatarUrl: avatarUrl || '',
+      badges: Array.isArray(badges) ? badges.map(b => ({ label: b.label, cls: b.cls })) : []
+    };
+    card._feedRenderData = alertRenderData;
+    renderAlertCardContent(card, alertRenderData, settings.theme, { isRerender: false });
   }
 
   appendFeedElement(card);

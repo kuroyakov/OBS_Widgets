@@ -203,10 +203,10 @@
     },
     {
       "type": "application",
-      "bom-ref": "pkg:github/actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+      "bom-ref": "pkg:github/actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
       "name": "actions/setup-node",
-      "version": "v7.1.0",
-      "purl": "pkg:github/actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+      "version": "v7.2.0",
+      "purl": "pkg:github/actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
       "scope": "excluded",
       "properties": [
         {

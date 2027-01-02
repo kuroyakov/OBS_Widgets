@@ -315,8 +315,9 @@ function applySettingsToForm(s) {
 }
 
 async function saveSettingsFromForm() {
+  const normalizedTheme = (selTheme && selTheme.value === 'comic') ? 'comic' : 'default';
   const next = Object.assign({}, currentSettings, {
-    theme: selTheme ? selTheme.value : 'default',
+    theme: normalizedTheme,
     hide_emote_only: chkHideEmoteOnly ? Boolean(chkHideEmoteOnly.checked) : (currentSettings.hide_emote_only === true),
     tts_enabled: chkTtsEnabled ? chkTtsEnabled.checked : true,
     translate_enabled: chkTranslateEnabled ? chkTranslateEnabled.checked : true,
@@ -342,7 +343,14 @@ async function saveSettingsFromForm() {
     const res = await authFetch(`${API_BASE}/api/twitch/save-config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ viewer_settings: next })
+      body: JSON.stringify({
+        viewer_settings: next,
+        widget_styles: {
+          comment_viewer: {
+            preset: normalizedTheme
+          }
+        }
+      })
     });
     if (res.ok) {
       setLog('💾 設定を保存し、CommentViewer 本体に反映しました');
